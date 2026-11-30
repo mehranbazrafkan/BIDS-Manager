@@ -252,11 +252,13 @@ def _channels_from_recording(source: Path) -> Optional[str]:
     ``None`` when the file cannot be opened, and the caller stubs instead.
     """
     try:
-        import mne
+        import mne  # noqa: F401 - without it there is nothing to read
     except ImportError:
         return None
     try:
-        raw = mne.io.read_raw(str(source), preload=False, verbose="ERROR")
+        from ..util.recordings import open_recording
+
+        raw = open_recording(source)
     except Exception as exc:  # noqa: BLE001 - many reader-specific failures
         log.debug("cannot read %s for channels: %s", source, exc)
         return None

@@ -96,6 +96,7 @@ class ScanWorker(QThread):
         exclusions=None,
         index_widths=None,
         classifier_config=None,
+        meg_config=None,
         drop_entities=None,
         subject_from: str = "number",
         name_entities=None,
@@ -117,6 +118,7 @@ class ScanWorker(QThread):
         self._exclusions = exclusions
         self._index_widths = index_widths
         self._classifier_config = classifier_config
+        self._meg_config = meg_config
         self._drop_entities = drop_entities
         self._subject_from = subject_from
         self._name_entities = name_entities
@@ -190,6 +192,7 @@ class ScanWorker(QThread):
                 exclusions=self._exclusions,
                 index_widths=self._index_widths,
                 classifier_config=self._classifier_config,
+                meg_config=self._meg_config,
                 drop_entities=self._drop_entities,
                 subject_from=self._subject_from,
                 name_entities=self._name_entities,

@@ -297,7 +297,6 @@ def _float32_tidy(value):
 def _meeg(path: Path, datatype: str) -> HeaderRead:
     import json
 
-    import mne
     import mne_bids
     from mne_bids.config import MANUFACTURERS
 
@@ -313,7 +312,9 @@ def _meeg(path: Path, datatype: str) -> HeaderRead:
             except Exception:  # noqa: BLE001 - fall back to the file alone
                 log.debug("read_raw_bids failed for %s", path, exc_info=True)
         if raw is None:
-            raw = mne.io.read_raw(str(path), preload=False, verbose=False)
+            from ..util.recordings import open_recording
+
+            raw = open_recording(path, verbose=False)
 
     task = _entity(path.name, "task") or ""
     manufacturer = MANUFACTURERS.get(ext, "n/a")

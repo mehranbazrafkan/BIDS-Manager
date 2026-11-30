@@ -53,6 +53,8 @@ MODALITIES = ("mri", "pet", "eeg", "meg", "nirs", "physio", "eyetrack")
 LABELS = {"mri": "MRI (DICOM)", "pet": "PET (DICOM, ECAT, blood)", "eeg": "EEG",
           "meg": "MEG", "nirs": "NIRS", "physio": "Physiology", "eyetrack": "Eye tracking"}
 SOURCEDATA = "sourcedata"
+#: The text a MaxFilter run leaves beside its output (``task_tsss.txt``).
+MAXFILTER_LOG_EXTENSIONS = (".txt", ".log")
 MANIFEST = "manifest.tsv"
 MANIFEST_COLUMNS = ("source", "destination", "size", "sha256")
 #: What a user must know before turning it on.
@@ -208,6 +210,9 @@ def recording_files(path: Path) -> list[Path]:
     elif name.endswith((".fif", ".fif.gz")):
         tail = ".fif.gz" if name.endswith(".fif.gz") else ".fif"
         split = (p.name[: -len(tail)].lower() + "-", tail)
+        # MaxFilter's console log, saved beside its output under the same
+        # name: how the file was processed (D8 of the qMRI/MEG plan).
+        wanted = [p.name[: -len(tail)] + ext for ext in MAXFILTER_LOG_EXTENSIONS]
     try:
         here = sorted(os.listdir(p.parent))
     except OSError:

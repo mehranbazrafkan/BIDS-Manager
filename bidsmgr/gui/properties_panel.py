@@ -210,6 +210,13 @@ def _preview_job(record, work_dir, sources):
     return preview_row(record, work_dir, sources)
 
 
+def _read_meg_header(path: Path, config):
+    """Read on the job runner (``recording_meta.meg_header``)."""
+    from ..recording_meta.meg_header import read_meg_header
+
+    return read_meg_header(path, config=config)
+
+
 def _row_spectrum(path) -> dict:
     """Worker side: read a source recording and take its spectrum."""
     from ..viz.compute.spectral import psd
@@ -254,6 +261,12 @@ class PropertiesPanel(QWidget):
         self._jobs = None
         self._psd_row_id: Optional[str] = None
         self._psd_generation = 0
+        # What a MEG recording says about itself (recording_meta.meg_header),
+        # read on the job runner the first time its row is shown, kept by path.
+        self._meg_facts: dict = {}
+        self._meg_reading: Optional[Path] = None
+        self._meg_generation = 0
+        self.meg_facts_box: Optional[QWidget] = None
         # The preview of what a row converts to: one at a time, on its own job.
         self._preview_row_id: Optional[str] = None
         self._preview_generation = 0
@@ -535,6 +548,9 @@ class PropertiesPanel(QWidget):
         elif datatype == "func" and suffix == "physio":
             self._body_layout.addSpacing(6)
             self._body_layout.addWidget(self._build_physio_volumes(row))
+        if datatype == "meg":
+            self._body_layout.addSpacing(6)
+            self._body_layout.addWidget(self._build_meg_facts(row))
         why = self._build_why_this_name(row)
         if why is not None:
             self._body_layout.addSpacing(6)
@@ -1512,6 +1528,173 @@ class PropertiesPanel(QWidget):
             self.dummy_volumes_physio = value
         return box
 
+    def _build_meg_facts(self, row: int) -> QWidget:
+        """What the MEG recording says about its acquisition (the system, the
+        dewar position and how it was decided, filters, head coils,
+        digitisation, MaxFilter, an empty room, a named participant), read on
+        the job runner the first time the row is shown and kept by path."""
+        from ..recording_meta.meg_header import describe
+        from .app_settings import AppSettings
+
+        path = self._resolve_source_path(row)
+        facts = self._meg_facts.get(path) if path is not None else None
+        config = AppSettings.load().meg()
+        lines = describe(facts, config, name=path.name) if hasattr(facts, "coil_freqs") else []
+        attention = sum(1 for f in lines if f.attention)
+        box = CollapsibleSection(
+            "From the recording",
+            badge=(f"{attention} to look at" if attention else
+                   "" if lines else "reading" if path is not None and facts is None else ""),
+            expanded=True,
+        )
+        self.meg_facts_box = box
+        if path is None:
+            note = QLabel("The recording is not where the scan found it: nothing to read.")
+            note.setObjectName("dlg-hint")
+            note.setWordWrap(True)
+            box.add(note)
+            return box
+        if facts is None:
+            line = QWidget()
+            h = QHBoxLayout(line)
+            h.setContentsMargins(0, 2, 0, 2)
+            h.setSpacing(8)
+            # Into the row before it spins (GUI_LOOK_AND_FEEL 4.26).
+            spinner = BusySpinner()
+            h.addWidget(spinner)
+            spinner.set_busy(True, message="")
+            what = QLabel("Reading the recording's header and head coils")
+            what.setObjectName("dlg-hint")
+            h.addWidget(what, 1)
+            box.add(line)
+            if self._meg_reading != path:
+                self._meg_reading = path
+                self._meg_generation += 1
+                self._runner().start("meg", self._meg_generation, _read_meg_header, path, config)
+            return box
+        if isinstance(facts, str):
+            note = QLabel(f"Could not read the recording: {facts}")
+            note.setObjectName("dlg-hint")
+            note.setWordWrap(True)
+            box.add(note)
+            return box
+        box.add(self._facts_grid(lines))
+        if any(f.key == "Empty room" for f in lines):
+            box.add(self._build_empty_room_place(row))
+        return box
+
+    def _facts_grid(self, lines) -> QWidget:
+        """Facts as a dim key column and values that wrap (sentences, not
+        names: eliding their middle hid the words that matter). How a value was
+        decided is its tooltip, and is shown under it for the dewar position
+        (the point of keeping the recorded value) and for anything to look at."""
+        from PyQt6.QtWidgets import QGridLayout
+
+        from .dialog_chrome import WrapLabel
+
+        grid_w = QWidget()
+        grid_w.setObjectName("meta-row")
+        grid_w.setStyleSheet("#meta-row { background: transparent; }")
+        grid = QGridLayout(grid_w)
+        grid.setContentsMargins(0, 2, 0, 2)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(4)
+        grid.setColumnStretch(1, 1)
+        pal = CUR()
+        r = 0
+        for fact in lines:
+            key = QLabel(fact.key)
+            key.setObjectName("dlg-hint")
+            key.setStyleSheet(f"color:{pal['dim']};")
+            key.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            value = WrapLabel(fact.value)
+            value.setToolTip(fact.why)
+            if fact.attention:
+                value.setStyleSheet(f"color:{pal['warning']};")
+            grid.addWidget(key, r, 0)
+            grid.addWidget(value, r, 1)
+            r += 1
+            if fact.why and (fact.attention or fact.key == "Dewar"):
+                why = WrapLabel(fact.why)
+                why.setObjectName("dlg-hint")
+                why.setStyleSheet(f"color:{pal['dim']};")
+                grid.addWidget(why, r, 1)
+                r += 1
+        return grid_w
+
+    def _on_meg_read(self, generation: int, result) -> None:
+        if generation != self._meg_generation or self._meg_reading is None:
+            return
+        self._meg_facts[self._meg_reading] = result
+        self._meg_reading = None
+        if self._row is not None and self._model is not None \
+                and self._cell(self._row, "datatype") == "meg":
+            self.set_selected_row(self._row)
+
+    def _build_empty_room_place(self, row: int) -> QWidget:
+        """Where this empty-room recording goes (D5): the participant's own
+        folder, or a shared ``sub-emptyroom/ses-<date>`` that every recording
+        of that day points to. One undoable edit of the subject and session."""
+        line = QWidget()
+        h = QHBoxLayout(line)
+        h.setContentsMargins(0, 4, 0, 2)
+        h.setSpacing(8)
+        shared = (self._model.entities(row) or {}).get("subject") == "emptyroom"
+        day = self._cell(row, "recording_time")[:10].replace("-", "")
+        owner = self._participant_of_folder(row) if shared else ""
+        # Short: Properties is 260 px wide at font scale 1.3, and a wider
+        # button widened the whole panel past its view (4.44).
+        button = QPushButton(f"Move back to sub-{owner}" if shared
+                             else "Move to sub-emptyroom")
+        button.setObjectName("tb-btn")
+        button.setToolTip(
+            ("Back into the participant's own folder, as task-noise. " if shared else
+             f"Into a shared sub-emptyroom/ses-{day} that every recording of that day "
+             "points to. ")
+            + "Every recording of the same day points to it either way "
+              "(AssociatedEmptyRoom). The default for new scans is in Settings > MEG "
+              "recordings.")
+        if not shared and not day.isdigit():
+            button.setEnabled(False)
+            button.setToolTip("The recording has no date to name the shared session by.")
+        if shared and not owner:
+            button.setEnabled(False)
+            button.setToolTip("No other recording from its folder says whose it is.")
+        button.clicked.connect(lambda _=False, r=row, back=shared, d=day:
+                               self._move_empty_room(r, back, d))
+        self.empty_room_button = button
+        h.addWidget(button)
+        h.addStretch(1)
+        return line
+
+    def _participant_of_folder(self, row: int) -> str:
+        """The subject label of the other MEG recordings scanned from the same
+        folder as ``row`` (whose empty room it was), or ""."""
+        folder = self._cell(row, "source_folder")
+        for other in range(self._model.rowCount()):
+            if other == row or self._cell(other, "source_folder") != folder \
+                    or self._cell(other, "datatype") != "meg":
+                continue
+            subject = (self._model.entities(other) or {}).get("subject", "")
+            if subject and subject != "emptyroom":
+                return subject
+        return ""
+
+    def _move_empty_room(self, row: int, back: bool, day: str) -> None:
+        if self._model is None:
+            return
+        with self._model.edit_group():
+            if back:
+                subject = self._participant_of_folder(row)
+                if not subject:
+                    return
+                self._model.set_entity(row, "subject", subject)
+                self._model.set_entity(row, "session", None)
+            else:
+                self._model.set_entity(row, "subject", "emptyroom")
+                self._model.set_entity(row, "session", day)
+        self.set_selected_row(row)
+
     def _name_row(self, key: str, name: str, tip: str) -> tuple[QWidget, QLabel]:
         """A dim key and a name that elides in its middle (the end of a BIDS
         name tells two apart), never widening the panel (4.23)."""
@@ -2065,6 +2248,9 @@ class PropertiesPanel(QWidget):
         if tag == "preview":
             self._on_preview_ready(generation, result)
             return
+        if tag == "meg":
+            self._on_meg_read(generation, result)
+            return
         if generation != self._psd_generation:
             return
         self._psd_row_id = None
@@ -2079,6 +2265,9 @@ class PropertiesPanel(QWidget):
     def _on_job_failed(self, tag: str, generation: int, msg: str) -> None:
         if tag == "preview":
             self._on_preview_failed(generation, msg)
+            return
+        if tag == "meg":
+            self._on_meg_read(generation, str(msg).splitlines()[0] if msg else "unreadable")
             return
         if generation != self._psd_generation:
             return

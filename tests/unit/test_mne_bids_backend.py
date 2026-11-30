@@ -74,13 +74,17 @@ class _FakeBIDSPath:
     forward them so the fake ``write_raw_bids`` knows where to write.
     """
 
-    def __init__(self, *, subject, session, task, run, datatype, root):
+    def __init__(self, *, subject, session, task, run, datatype, root,
+                 acquisition=None, processing=None, recording=None):
         self.subject = subject
         self.session = session
         self.task = task
         self.run = run
         self.datatype = datatype
         self.root = root
+        self.acquisition = acquisition
+        self.processing = processing
+        self.recording = recording
 
 
 def _patch_mne_bids(
@@ -140,8 +144,12 @@ def _patch_mne_bids(
             parts.append(f"ses-{bids_path.session}")
         if bids_path.task:
             parts.append(f"task-{bids_path.task}")
+        if bids_path.acquisition:
+            parts.append(f"acq-{bids_path.acquisition}")
         if bids_path.run is not None:
             parts.append(f"run-{int(bids_path.run)}")
+        if bids_path.processing:
+            parts.append(f"proc-{bids_path.processing}")
         parts.append(bids_path.datatype)
         stem = "_".join(parts)
         for ext in write_extensions:
@@ -271,6 +279,22 @@ class TestConvertSuccess:
         assert result.success is True
         names = [p.name for p in result.staged_files]
         assert any("run-2" in n for n in names)
+
+    def test_acq_and_proc_reach_the_name(self, tmp_path: Path, monkeypatch) -> None:
+        """A MaxFilter output is proc-tsss: the backend used to hand mne-bids
+        the task and run only, so the processed copy took the raw one's name."""
+        b = MneBidsBackend()
+        task = _make_task(tmp_path, datatype="meg", suffix="meg",
+                          basename="sub-001_task-rest_acq-a_proc-tsss_meg")
+        task = task.model_copy(update={"entities": {"task": "rest", "acquisition": "a",
+                                                    "processing": "tsss"}})
+        _patch_mne_bids(monkeypatch, write_extensions=(".fif", ".json"))
+        staging = tmp_path / ".tmp_bidsmgr" / "sub-001"
+        staging.mkdir(parents=True)
+        result = b.convert(task, staging)
+        assert result.success is True
+        assert {p.name for p in result.staged_files} == {
+            "sub-001_task-rest_acq-a_proc-tsss_meg.fif", "sub-001_task-rest_acq-a_proc-tsss_meg.json"}
 
     def test_meg_datatype_lands_in_meg_dir(
         self, tmp_path: Path, monkeypatch,

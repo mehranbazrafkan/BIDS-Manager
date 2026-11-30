@@ -255,18 +255,20 @@ _SPLIT_WARNING = ("dcm2niix splits a series with several echoes into one file pe
 def _mne_basename(name: str) -> str:
     """The name MNE-BIDS writes for a table name.
 
-    The backend hands it only the subject, session, task and run, the run as
-    an integer, so ``run-01`` comes out ``run-1`` and any other entity
-    (``acq-``, ``rec-``, ...) is not written.
+    The backend hands it the subject, session, task, acquisition, run,
+    processing and recording (``converter/backends/mne_bids``), the run as an
+    integer, so ``run-01`` comes out ``run-1``; any other entity is not
+    written. The order is MNE-BIDS' own.
     """
     ents = _split_name(name)
-    parts = [f"{key}-{ents[key]}" for key in ("sub", "ses", "task") if ents.get(key)]
+    parts = [f"{key}-{ents[key]}" for key in ("sub", "ses", "task", "acq") if ents.get(key)]
     run = ents.get("run", "")
     if run:
         try:
             parts.append(f"run-{int(float(run))}")
         except ValueError:
             pass
+    parts += [f"{key}-{ents[key]}" for key in ("proc", "recording") if ents.get(key)]
     return "_".join(parts + [name.rsplit("_", 1)[-1]])
 
 
@@ -1534,6 +1536,10 @@ def _eeg_fields(df, row, renamed: bool, spec, out: _Fields) -> None:
         out.put("iEEGReference", "n/a", "converter")
     if datatype == "meg":
         out.put("DewarPosition", "n/a", "converter")
+        # What the conversion then reads from the recording
+        # (``fixups.meg_sidecar``), from the facts the scan stored, by the
+        # same merge, with the empty room of the day.
+        out.apply(lambda data: _complete_meg(data, df, row, spec), "scan")
     # The conversion's enrichment writes the task protocol, on the file it
     # finds by the table's name.
     if spec is not None and task and not renamed:
@@ -1548,6 +1554,29 @@ def _eeg_fields(df, row, renamed: bool, spec, out: _Fields) -> None:
                 out.put("TaskDescription", proto.task_description, "stated")
             if proto.instructions:
                 out.put("Instructions", proto.instructions, "stated")
+
+
+def _complete_meg(data: dict, df, row, spec) -> None:
+    """``data`` (a predicted MEG sidecar) completed as ``fixups.meg_sidecar``
+    completes the written one."""
+    from ..fixups.meg_sidecar import empty_room_links, merge_meg_fields
+    from ..recording_meta.meg_header import SIDECAR_FIELDS
+
+    stored = (getattr(spec, "row_preview", {}) or {}).get(_row_id(df, row)) if spec else None
+    if not stored:
+        try:
+            stored = json.loads(_cell(df, row, "_derived_fields") or "{}")
+        except ValueError:
+            stored = {}
+    found = {k: v for k, v in (stored or {}).items() if k in SIDECAR_FIELDS}
+    link = empty_room_links(df).get(_cell(df, row, "bids_name"), "")
+    if not found and not link:
+        return
+    unknown = {k for k, v in data.items() if v == UNKNOWN}
+    merged = merge_meg_fields({k: (None if k in unknown else v) for k, v in data.items()},
+                              found, empty_room=link)
+    data.clear()
+    data.update({k: (UNKNOWN if v is None and k in unknown else v) for k, v in merged.items()})
 
 
 def _stated_line_freq(df, row, spec) -> str:

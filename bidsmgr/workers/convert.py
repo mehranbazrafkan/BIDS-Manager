@@ -97,6 +97,7 @@ class ConvertWorker(QThread):
         drop_volumes: int = 0,
         physio_layout: str = "by_rate",
         physio_align: bool = False,
+        meg_config=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -127,6 +128,7 @@ class ConvertWorker(QThread):
         self._drop_volumes = drop_volumes
         self._physio_layout = physio_layout
         self._physio_align = physio_align
+        self._meg_config = meg_config
         # Cooperative stop flag, polled by ``run_convert`` between subjects
         # and between per-subject tasks.
         self._stop = threading.Event()
@@ -180,6 +182,7 @@ class ConvertWorker(QThread):
                 drop_volumes=self._drop_volumes,
                 physio_layout=self._physio_layout,
                 physio_align=self._physio_align,
+                meg_config=self._meg_config,
                 summary=self.summary,
             )
             if rc == 130 or self._stop.is_set():

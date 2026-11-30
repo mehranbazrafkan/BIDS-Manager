@@ -82,6 +82,8 @@ KEYS = {
     "convert_physio_align": "convert/physio_align",
     # The parameter-based classifier's settings, as JSON (its own model).
     "classifier_config":  "classifier/acquisition",
+    # What is read from MEG recordings (recording_meta/meg_config.py), as JSON.
+    "meg_config": "meg/recordings",
     "convert_sourcedata_modalities": "convert/sourcedata_modalities",  # comma list
     # Scan rules (user-extensible classifier hints + series exclusions).
     # Stored as JSON-encoded lists - see ``bidsmgr.classifier.user_rules``.
@@ -277,6 +279,9 @@ class AppSettings:
     # The parameter-based classifier (classifier/acquisition/config.py), as
     # its JSON; "" is the defaults. Read through ``classifier()``.
     classifier_config: str = ""
+    # The MEG settings (recording_meta/meg_config.py), as their JSON; "" is the
+    # defaults. Read through ``meg()``.
+    meg_config: str = ""
     convert_sourcedata_modalities: str = "mri,pet,eeg,meg,nirs,physio,eyetrack"
 
     # Post-convert chain. All steps on by default: run metadata + validation
@@ -568,6 +573,7 @@ class AppSettings:
         out.convert_b0_field = _as_bool(s.value(KEYS["convert_b0_field"]),
                                         out.convert_b0_field)
         out.classifier_config = str(s.value(KEYS["classifier_config"]) or "")
+        out.meg_config = str(s.value(KEYS["meg_config"]) or "")
         from ..converter.sourcedata import FORMS as _SD_FORMS
         from ..converter.sourcedata import MODALITIES as _SD_MODALITIES
 
@@ -642,6 +648,16 @@ class AppSettings:
         wrote, so the dataset carries what the setting says.
         """
         return self.metadata_fill_scope if self.post_metadata_fill_todos else "none"
+
+    def meg(self):
+        """What is read from MEG recordings (defaults when unset or
+        unreadable)."""
+        from ..recording_meta.meg_config import MegConfig, load_json
+
+        try:
+            return load_json(self.meg_config) if self.meg_config else MegConfig()
+        except ValueError:
+            return MegConfig()
 
     def classifier(self):
         """The parameter-based classifier's settings (defaults when unset or
@@ -719,6 +735,7 @@ class AppSettings:
         s.setValue(KEYS["post_anonymise"], self.post_anonymise)
         s.setValue(KEYS["convert_sourcedata"], self.convert_sourcedata)
         s.setValue(KEYS["classifier_config"], self.classifier_config)
+        s.setValue(KEYS["meg_config"], self.meg_config)
         s.setValue(KEYS["convert_sourcedata_modalities"], self.convert_sourcedata_modalities)
         s.setValue(KEYS["scan_index_widths"], json.dumps(self.scan_index_widths))
         s.setValue(KEYS["scan_drop_entities"], json.dumps(list(self.scan_drop_entities)))

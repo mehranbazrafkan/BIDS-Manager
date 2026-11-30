@@ -2256,6 +2256,15 @@ def _apply_index_widths(df: "pd.DataFrame", widths: dict[str, int]) -> int:
     return changed
 
 
+def load_meg_config(path: Optional[Path]):
+    """The MEG settings in ``path`` (JSON), or the defaults without one."""
+    from ..recording_meta.meg_config import DEFAULT, load_json
+
+    if path is None:
+        return DEFAULT
+    return load_json(Path(path).read_text(encoding="utf-8"))
+
+
 @logged("scan", lambda a: (
     dataset_root_for(Path(a["output_tsv"]).parent),
     {"raw data": a["dicom_root"], "inventory": a["output_tsv"], "workers": a["n_jobs"],
@@ -2286,6 +2295,7 @@ def run_scan(
     drop_entities: Optional[list[str]] = None,
     subject_from: str = "number",
     name_entities: Optional[list[str]] = None,
+    meg_config=None,
 ) -> pd.DataFrame:
     """Run the full scan pipeline and return the DataFrame written to TSV.
 
@@ -2357,6 +2367,7 @@ def run_scan(
         dataset=dataset_slug,
         line_freq=line_freq,
         montage=montage,
+        meg_config=meg_config,
     )
 
     # ECAT branch: a third independent walk. ECAT is PET's non-DICOM native
@@ -2722,6 +2733,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--print-classifier-config", action="store_true",
         help="Print the parameter classifier's default settings as JSON and stop.")
+    parser.add_argument(
+        "--meg-config", type=Path, default=None, metavar="JSON",
+        help="MEG settings (JSON): how a recorded gantry angle becomes the dewar "
+             "position, when the head coils count as running, where an empty-room "
+             "recording goes (--print-meg-config writes one).")
+    parser.add_argument(
+        "--print-meg-config", action="store_true",
+        help="Print the MEG settings' defaults as JSON and stop.")
 
     add_log_arguments(parser)
     args = parser.parse_args(argv)
@@ -2730,6 +2749,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         print(ClassifierConfig().model_dump_json(indent=2))
         return 0
+    if args.print_meg_config:
+        from ..recording_meta.meg_config import MegConfig
+
+        print(MegConfig().model_dump_json(indent=2))
+        return 0
+    try:
+        meg_config = load_meg_config(args.meg_config)
+    except (OSError, ValueError) as exc:
+        parser.error(f"--meg-config could not be read: {exc}")
     from .classify import load_config
 
     try:
@@ -2814,6 +2842,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             drop_entities=drop_entities,
             subject_from=subject_from,
             name_entities=name_entities,
+            meg_config=meg_config,
             **log_keywords(args),
         )
         version = import_scan_as_version(
@@ -2843,6 +2872,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         drop_entities=drop_entities,
         subject_from=subject_from,
         name_entities=name_entities,
+        meg_config=meg_config,
         **log_keywords(args),
     )
     return 0

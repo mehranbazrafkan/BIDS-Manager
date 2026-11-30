@@ -502,10 +502,10 @@ def test_mne_bids_names_are_shown_as_written() -> None:
     rows = [_row("sub-01", "sub-01_task-rest_acq-high_run-01_eeg", "eeg", source="r.edf",
                  modality="eeg", run="01")]
     plan = plan_output(pd.DataFrame(rows))
-    data = plan.find("sub-01/eeg/sub-01_task-rest_run-1_eeg.edf")
-    assert data is not None, "MNE-BIDS keeps subject, session, task and run only"
-    assert "acq-high left out" in data.renamed and "run-1" in data.renamed
-    assert not any("acq-high" in p for p in _paths(plan))
+    data = plan.find("sub-01/eeg/sub-01_task-rest_acq-high_run-1_eeg.edf")
+    assert data is not None, "MNE-BIDS is handed acq (and proc, recording) since phase 2"
+    assert "run-1" in data.renamed, "the run is written as an integer"
+    assert not any("run-01" in p for p in _paths(plan))
 
 
 def test_fieldmaps_are_numbered_as_the_conversion_numbers_them() -> None:

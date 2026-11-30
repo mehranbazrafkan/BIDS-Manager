@@ -50,7 +50,9 @@ def read_recording(path, *, preload: bool):
 
     p = str(path)
     try:
-        return mne.io.read_raw(p, preload=preload, verbose=False)
+        from ...util.recordings import open_recording
+
+        return open_recording(p, preload=preload, verbose=False)
     except Exception as primary:
         readers = _SPECIFIC_READERS.get(full_ext(path))
         if not readers:

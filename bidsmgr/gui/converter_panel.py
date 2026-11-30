@@ -808,6 +808,7 @@ class ConverterPanel(QWidget):
             subject_from=subject_from,
             name_entities=name_entities,
             classifier_config=AppSettings.load().classifier(),
+            meg_config=AppSettings.load().meg(),
             parent=self,
         )
         worker.progress.connect(self._on_progress)
@@ -2197,6 +2198,7 @@ class ConverterPanel(QWidget):
             drop_volumes=self._app_settings.convert_drop_volumes,
             physio_layout=self._app_settings.convert_physio_layout,
             physio_align=self._app_settings.convert_physio_align,
+            meg_config=self._app_settings.meg(),
             parent=self,
         )
         worker.progress.connect(self._on_progress)

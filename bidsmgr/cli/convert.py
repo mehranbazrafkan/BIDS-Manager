@@ -373,8 +373,12 @@ def run_convert(
     physio_align: bool = False,
     compress: bool = True,
     summary: Optional["ConvertSummary"] = None,
+    meg_config=None,
 ) -> int:
     """Convert every commit-ready row in ``tsv`` to BIDS under ``bids_parent``.
+
+    ``meg_config`` (``recording_meta.meg_config.MegConfig``, default the
+    defaults) decides how MEG sidecars are completed from the recordings.
 
     ``compress`` (default True) writes NIfTI images as ``.nii.gz``; False
     writes ``.nii``. Both are valid BIDS.
@@ -490,6 +494,11 @@ def run_convert(
     if dataset:
         df = df[df["dataset"] == dataset].copy()
         left_out = left_out[left_out["dataset"] == dataset]
+    # Each MEG recording is linked to the empty room of its day, found over
+    # the whole conversion (a shared sub-emptyroom is another subject).
+    from ..fixups.meg_sidecar import empty_room_links
+
+    empty_rooms = empty_room_links(df)
 
     # Nothing is written until every row is known to want a different name.
     # The scan resolves what BIDS has an answer for and flags the rest, but a
@@ -677,6 +686,8 @@ def run_convert(
                     b0_field=b0_field,
                     sourcedata=src_options,
                     sourcedata_also=kept_too,
+                    meg_config=meg_config,
+                    empty_rooms=empty_rooms,
                 )
                 n_left_out_kept += _kept_in_sourcedata(bids_root, tasks[0].subject, kept_too)
                 if existed:
@@ -745,6 +756,8 @@ def _convert_subject(
     b0_field: bool = True,
     sourcedata: Optional[SourcedataOptions] = None,
     sourcedata_also: Sequence[ConvertTask] = (),
+    meg_config=None,
+    empty_rooms: Optional[dict[str, str]] = None,
 ) -> int:
     """Run Phases 1–3 for a single (dataset, subject, session) group, then
     keep its source data when asked, with that of ``sourcedata_also`` (the
@@ -782,6 +795,15 @@ def _convert_subject(
         # EEG/MEG sidecar/channels/events enrichment from the recording-
         # metadata spec (no-op for MRI-only subjects or when spec is None).
         n_enriched = enrich_recording_sidecars(staging, tasks, spec)
+        # MEG: what the recording says that mne-bids leaves out (dewar
+        # position, filters, model, coils, MaxFilter), the empty room of the
+        # day, and the coordinate system's landmarks and coils kept apart.
+        from ..fixups.meg_sidecar import enrich_meg_sidecars
+        from ..recording_meta.meg_config import DEFAULT as _MEG_DEFAULT
+
+        n_enriched += enrich_meg_sidecars(staging, tasks,
+                                          config=meg_config or _MEG_DEFAULT,
+                                          empty_rooms=empty_rooms)
         # PET sidecar enrichment: rename DICOM-derived keys to their BIDS
         # names, fill the radiochemistry the scanner cannot record, fix the
         # fields BIDS types as per-frame arrays, and prune the patient
@@ -879,6 +901,14 @@ def _convert_subject(
             _keep_source_data([*tasks, *sourcedata_also], sourcedata, bids_root, subj_segment,
                               source_staging, on_existing=on_existing,
                               cancel_check=cancel_check)
+        else:
+            # A MaxFilter output's log is kept even without the source data:
+            # small, and the only record of how the file was processed (D8).
+            logs = _maxfilter_logs(tasks)
+            if logs:
+                _keep_source_data(logs, SourcedataOptions.parse("copy", "meg"), bids_root,
+                                  subj_segment, source_staging, on_existing=on_existing,
+                                  cancel_check=cancel_check)
 
     except OperationCancelled:
         # User Stop, not a failure: no forensic error log. The ``finally``
@@ -1500,6 +1530,32 @@ def _rows_of(df: pd.DataFrame, dataset: str, participant: str) -> pd.DataFrame:
     if df.empty:
         return df
     return df[(df["dataset"] == dataset) & (df["participant_id"] == participant)]
+
+
+def _maxfilter_logs(tasks: Sequence[ConvertTask]) -> list[ConvertTask]:
+    """The MaxFilter logs beside this subject's processed MEG recordings, as
+    tasks of their own so ``sourcedata`` keeps them alone."""
+    from ..converter.sourcedata import MAXFILTER_LOG_EXTENSIONS
+
+    out = []
+    for task in tasks:
+        if task.datatype != "meg" or not (task.entities or {}).get("processing") \
+                or not task.source_files:
+            continue
+        source = Path(task.source_files[0])
+        stem = source.name[: -len(".fif.gz")] if source.name.lower().endswith(".fif.gz") \
+            else source.stem
+        try:
+            here = {n.lower(): n for n in os.listdir(source.parent)}
+        except OSError:
+            continue
+        for ext in MAXFILTER_LOG_EXTENSIONS:
+            real = here.get((stem + ext).lower())
+            if real is not None:
+                out.append(task.model_copy(update={"source_files": (source.parent / real,),
+                                                   "series_uid": ""}))
+                break
+    return out
 
 
 def _kept_in_sourcedata(bids_root: Path, subject: str, tasks: Sequence[ConvertTask]) -> int:
@@ -2436,6 +2492,11 @@ def _main(argv: Optional[list[str]] = None) -> int:
         help="Which source data --sourcedata keeps, comma separated, from "
              f"{', '.join(SOURCEDATA_MODALITIES)} (default: all).")
     parser.add_argument(
+        "--meg-config", type=Path, default=None, metavar="JSON",
+        help="MEG settings (JSON, as bidsmgr-scan --print-meg-config writes): how a "
+             "recorded gantry angle becomes the dewar position and when the head coils "
+             "count as running.")
+    parser.add_argument(
         "--raw-root", default=None, type=Path,
         help=(
             "Folder the scan was run against. Used as the first "
@@ -2548,6 +2609,12 @@ def _main(argv: Optional[list[str]] = None) -> int:
 
     add_log_arguments(parser)
     args = parser.parse_args(argv)
+    from .scan import load_meg_config
+
+    try:
+        meg_config = load_meg_config(args.meg_config)
+    except (OSError, ValueError) as exc:
+        parser.error(f"--meg-config could not be read: {exc}")
     # One version for the whole run, adopted before any schema question is
     # asked. Without this the flag would reach the validator alone and a
     # dataset could be filled in against one version and checked against
@@ -2627,6 +2694,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
             physio_align=args.physio_align,
             compress=not args.no_compress,
             summary=summary,
+            meg_config=meg_config,
             **log_keywords(args),
         )
         rc = _anonymise_after(rc, bids_root.parent, [bids_root.name], args)
@@ -2663,6 +2731,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
         physio_align=args.physio_align,
         compress=not args.no_compress,
         summary=summary,
+        meg_config=meg_config,
         **log_keywords(args),
     )
     names = [args.dataset] if args.dataset else _dataset_names(Path(args.tsv))

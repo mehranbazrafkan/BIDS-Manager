@@ -183,6 +183,7 @@ NAMES: dict[str, tuple[str, str]] = {
     "settings_rules":   ("mdi6.playlist-check",                 "text"),
     "settings_convert": ("mdi6.transfer-right",                 "text"),
     "settings_classify": ("mdi6.tag-search-outline",   "text"),
+    "settings_meg":     ("mdi6.head-flash-outline",             "text"),
     "settings_viewer":  ("mdi6.monitor-eye",                    "text"),
     "tracks_scroll":  ("mdi6.arrow-expand-vertical",  "text"),
     "plots":          ("mdi6.chart-multiple",         "text"),
