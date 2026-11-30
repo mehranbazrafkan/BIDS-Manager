@@ -48,6 +48,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Iterable, NamedTuple, Optional
 
 import pandas as pd
@@ -262,6 +263,14 @@ def _apply_pet_metadata_json(spec, path: Path, df) -> object:
     return spec.model_copy(update={"pet_overrides": overrides})
 
 
+@dataclass
+class ConvertSummary:
+    """What a conversion counted, filled by :func:`run_convert` when given."""
+
+    failed_subjects: int = 0
+    failed_recordings: int = 0
+
+
 @logged("convert", lambda a: (
     dataset_root_for(Path(a["tsv"]).parent)
     or (Path(a["bids_parent"]) / a["dataset"] if a["dataset"] else None),
@@ -272,6 +281,7 @@ def _apply_pet_metadata_json(spec, path: Path, df) -> object:
      "source data kept": a["sourcedata"],
      "volumes removed from functional runs": a["drop_volumes"],
      "physiology": f'{a["physio_layout"]}{", aligned to the run" if a["physio_align"] else ""}'}))
+
 def run_convert(
     tsv: Path,
     bids_parent: Path,
@@ -300,6 +310,7 @@ def run_convert(
     physio_layout: str = "by_rate",
     physio_align: bool = False,
     compress: bool = True,
+    summary: Optional["ConvertSummary"] = None,
 ) -> int:
     """Convert every commit-ready row in ``tsv`` to BIDS under ``bids_parent``.
 
@@ -314,7 +325,10 @@ def run_convert(
     n/a between a slower channel's samples); ``physio_align`` crops physiology
     to its run.
 
-    Returns 0 on success, non-zero if any subject failed.
+    Returns 0 on success, non-zero if any subject failed. A recording that
+    fails inside a subject that still commits leaves the return code 0 (the
+    GUI then runs its post-convert steps on what was written); it is counted
+    in ``summary`` when one is passed, and the command line exits 1 for it.
 
     ``recording_meta`` points at an optional recording-metadata JSON. Its
     dataset defaults supply EEG/MEG ``line_freq`` / ``montage`` when the
@@ -511,6 +525,10 @@ def run_convert(
     n_failed = 0
     n_new = 0
     n_merged = 0
+    # Tasks that failed inside a subject that still committed (e.g. one
+    # recording not found): counted apart from subjects that raised, and
+    # making the exit code non-zero like them.
+    n_task_failed = 0
     n_collision = 0
     cancelled = False
     for dataset_name, dataset_df in df.groupby("dataset"):
@@ -567,7 +585,7 @@ def run_convert(
                 bids_root / f"sub-{safe_path_component(tasks[0].subject)}"
             ).exists()
             try:
-                _convert_subject(
+                n_task_failed += _convert_subject(
                     tasks, bids_root, backends,
                     n_jobs=n_jobs, on_existing=on_existing,
                     dcm2niix_version=dcm2niix_version,
@@ -604,11 +622,16 @@ def run_convert(
         parts.append(f"{n_collision} collision(s)")
     if n_failed:
         parts.append(f"{n_failed} failed")
+    if n_task_failed:
+        parts.append(f"{n_task_failed} recording(s) failed")
     log.info("convert summary: %s", ", ".join(parts))
 
     if cancelled:
         log.warning("conversion stopped by user before all subjects were processed")
         return 130  # 128 + SIGINT, conventional "interrupted" code
+    if summary is not None:
+        summary.failed_subjects = n_failed
+        summary.failed_recordings = n_task_failed
     return 0 if n_failed == 0 else 1
 
 
@@ -633,9 +656,10 @@ def _convert_subject(
     intended_for: str = "uri",
     b0_field: bool = True,
     sourcedata: Optional[SourcedataOptions] = None,
-) -> None:
+) -> int:
     """Run Phases 1–3 for a single (dataset, subject, session) group, then
-    keep its source data when asked."""
+    keep its source data when asked. Returns how many of its tasks failed
+    (a task can fail while the subject still commits what the others made)."""
     subject = tasks[0].subject
     # Subject label is inventory-derived (user-editable). Sanitise into
     # a portable path component so a stray ``|``, ``:`` or trailing dot
@@ -646,6 +670,7 @@ def _convert_subject(
     source_staging = bids_root / ".tmp_bidsmgr" / "sourcedata" / subj_segment
 
     results: list[ConvertResult] = []
+    n_task_failed = 0
     failed_phase: Optional[str] = None
     exception_obj: Optional[BaseException] = None
 
@@ -824,6 +849,7 @@ def _convert_subject(
         if exception_obj is None:
             for r in results:
                 if not r.success:
+                    n_task_failed += 1
                     log.warning(
                         "sub-%s task %s failed: %s",
                         subject, r.task.basename, r.error,
@@ -840,6 +866,7 @@ def _convert_subject(
                             "sub-%s task %s dcm2niix stderr (tail):\n%s",
                             subject, r.task.basename, tail,
                         )
+    return n_task_failed
 
 
 def _phase1_parallel_dcm2niix(
@@ -2348,6 +2375,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
         if args.raw_root is None and seen.state in ("missing", "partial"):
             print(f"warning: {sources.describe(seen, found.root)} Pass --raw-root "
                   "<where the folder is now>, or locate it in the GUI.", file=sys.stderr)
+        summary = ConvertSummary()
         rc = run_convert(
             version.inventory,
             bids_root.parent,
@@ -2374,13 +2402,16 @@ def _main(argv: Optional[list[str]] = None) -> int:
             physio_layout=args.physio_layout.replace("-", "_"),
             physio_align=args.physio_align,
             compress=not args.no_compress,
+            summary=summary,
             **log_keywords(args),
         )
-        return _anonymise_after(rc, bids_root.parent, [bids_root.name], args)
+        rc = _anonymise_after(rc, bids_root.parent, [bids_root.name], args)
+        return _recordings_failed(rc, summary)
 
     if not args.tsv or not args.bids_parent:
         parser.error("provide tsv and bids_parent, or use --project <dataset>")
 
+    summary = ConvertSummary()
     rc = run_convert(
         Path(args.tsv),
         Path(args.bids_parent),
@@ -2407,10 +2438,24 @@ def _main(argv: Optional[list[str]] = None) -> int:
         physio_layout=args.physio_layout.replace("-", "_"),
         physio_align=args.physio_align,
         compress=not args.no_compress,
+        summary=summary,
         **log_keywords(args),
     )
     names = [args.dataset] if args.dataset else _dataset_names(Path(args.tsv))
-    return _anonymise_after(rc, Path(args.bids_parent), names, args)
+    rc = _anonymise_after(rc, Path(args.bids_parent), names, args)
+    return _recordings_failed(rc, summary)
+
+
+def _recordings_failed(rc: int, summary: ConvertSummary) -> int:
+    """The command's exit code: 1 when a recording failed even though every
+    subject committed (a script must not read a partial conversion as a
+    success). Checked after ``--anonymise``, which still runs on what was
+    written."""
+    if rc == 0 and summary.failed_recordings:
+        print(f"error: {summary.failed_recordings} recording(s) failed to convert; "
+              "see the log above", file=sys.stderr)
+        return 1
+    return rc
 
 
 def _dataset_names(tsv: Path) -> list[str]:

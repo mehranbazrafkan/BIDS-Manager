@@ -4,3 +4,6 @@
 Installers/**/*.bat -text
 Installers/**/*.sh text eol=lf
 Installers/**/*.command text eol=lf
+# The README and CHANGELOG go into Installers.zip too: a Windows checkout must
+# not turn them into CRLF, or they no longer match the zip.
+Installers/**/*.md text eol=lf

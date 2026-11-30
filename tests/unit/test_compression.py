@@ -63,7 +63,10 @@ def _dataset(tmp_path: Path) -> Path:
 
 
 def _data(path: Path) -> np.ndarray:
-    return np.asarray(nib.load(str(path)).dataobj)
+    """The image data, read into memory: a memory map of an uncompressed
+    ``.nii`` would hold the file open, and Windows refuses to move an open
+    file (``WinError 32``), so the test itself would block what it tests."""
+    return np.asarray(nib.load(str(path), mmap=False).dataobj)
 
 
 def _snapshot(root: Path) -> dict[str, bytes]:

@@ -368,15 +368,30 @@ def test_json_text_reads_as_the_file_would() -> None:
 
 
 def test_a_large_table_is_planned_quickly() -> None:
+    """Planning grows with the table, not with its square.
+
+    Measured by SCALING, not against a fixed time: 1,500 rows took 2.0 to 3.7 s
+    on the Linux and Windows test laptops against a 2 s limit that the Mac
+    passed (``active/CROSS_PLATFORM_TESTBENCH.md``). Five times the rows must
+    take well under 25 times as long (what a quadratic step would take); the
+    absolute ceiling only catches a catastrophe."""
     import time
 
-    rows = []
-    for i in range(1500):
-        rows.append(_row(f"sub-{i:04d}", f"sub-{i:04d}_task-rest_bold", "func", uid=f"u{i}"))
-    start = time.perf_counter()
-    plan = plan_output(pd.DataFrame(rows))
-    assert time.perf_counter() - start < 2.0
-    assert len(plan.files) > 4500
+    def table(n: int) -> pd.DataFrame:
+        return pd.DataFrame([_row(f"sub-{i:04d}", f"sub-{i:04d}_task-rest_bold", "func",
+                                  uid=f"u{i}") for i in range(n)])
+
+    def seconds(df: pd.DataFrame) -> float:
+        start = time.perf_counter()
+        plan_output(df)
+        return time.perf_counter() - start
+
+    plan_output(table(10))                       # schema caches warm
+    small, big = table(300), table(1500)
+    t_small, t_big = seconds(small), seconds(big)
+    assert t_big < 12 * t_small + 0.5, (t_small, t_big)
+    assert t_big < 30.0
+    assert len(plan_output(big).files) > 4500
 
 
 # ---------------------------------------------------------------------------

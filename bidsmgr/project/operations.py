@@ -539,14 +539,29 @@ def forget_history(root: Path) -> int:
 
 
 def relative(root: Path, path: Path) -> str:
-    """How the log names ``path``: relative to the dataset root.
+    """How the log names ``path``: relative to the dataset root, with ``/``
+    on every system (a path written into data is POSIX, CROSS_PLATFORM 1.1),
+    so a history written on Windows reads the same on macOS and Linux.
 
     Outside the dataset it is recorded by absolute path, so undo can still
     find it, but it will not be inside originals/."""
     try:
-        return str(Path(path).resolve().relative_to(Path(root).resolve()))
+        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
     except ValueError:
-        return str(Path(path).resolve())
+        return Path(path).resolve().as_posix()
+
+
+def record_path(text: str) -> str:
+    """A path as a record holds it, read back with ``/``.
+
+    Records written on Windows by earlier versions hold Windows separators
+    (``sub-01\\anat\\x.nii.gz``). Such a record has backslashes and no ``/``
+    at all, and a backslash is never part of a BIDS name, so it is read as a
+    separator; a record written with ``/`` is returned as it is."""
+    text = str(text or "")
+    if "\\" in text and "/" not in text:
+        return text.replace("\\", "/")
+    return text
 
 
 #: Steps about folders rather than files: not counted as files, never checked
@@ -673,8 +688,9 @@ def _restore(root: Path, op_id: str, children: list[ChildStep]) -> int:
 
 def _children(record: dict[str, Any]) -> list[ChildStep]:
     return [
-        ChildStep(kind=c["kind"], path=c["path"], existed=c["existed"],
-                  origin=c.get("origin", ""), same_as=c.get("same_as", ""))
+        ChildStep(kind=c["kind"], path=record_path(c["path"]), existed=c["existed"],
+                  origin=record_path(c.get("origin", "")),
+                  same_as=record_path(c.get("same_as", "")))
         for c in record.get("children", [])
     ]
 
@@ -765,13 +781,13 @@ def _step(root: Path, record: Optional[dict[str, Any]], check: bool) -> Optional
     for c in record.get("children", []):
         if c.get("kind") in _FOLDER_KINDS:
             continue
-        for rel in (c.get("path", ""), c.get("origin", "")):
+        for rel in (record_path(c.get("path", "")), record_path(c.get("origin", ""))):
             if rel and rel not in files:
                 files.append(rel)
     changed: tuple[str, ...] = ()
     if check and isinstance(record.get("after"), dict):
-        changed = tuple(rel for rel, state in record["after"].items()
-                        if _stat(Path(root) / rel) != state)
+        changed = tuple(record_path(rel) for rel, state in record["after"].items()
+                        if _stat(Path(root) / record_path(rel)) != state)
     return HistoryStep(label=record.get("label", ""), at=record.get("at", ""),
                        files=tuple(files), changed_since=changed)
 
@@ -856,6 +872,7 @@ __all__ = [
     "peek_redo",
     "peek_undo",
     "read_log",
+    "record_path",
     "redo_last",
     "relative",
     "run_as_operation",

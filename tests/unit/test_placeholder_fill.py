@@ -287,7 +287,7 @@ def _todos_by_level(root: Path) -> dict[str, set[str]]:
         for field in sidecar_fields_for(path, datatype, suffix, root):
             if field.value in ("TODO", ["TODO"]):
                 out.setdefault(field.level.value, set()).add(
-                    f"{path.relative_to(root)}:{field.name}"
+                    f"{path.relative_to(root).as_posix()}:{field.name}"
                 )
     return out
 
