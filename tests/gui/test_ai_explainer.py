@@ -1357,7 +1357,6 @@ class TestSettings:
         s.ai_timeout = 45
         s.ai_max_new_tokens = 512
         s.ai_device_map = "cpu"
-        s.ai_quantization = "4bit"
         s.ai_enable_thinking = True
         s.ai_temperature = 0.35
         s.ai_system_prompt = "Custom instructions."
@@ -1371,7 +1370,8 @@ class TestSettings:
         assert dialog._ai_timeout.value() == 45
         assert dialog._ai_tokens.value() == 512
         assert dialog._ai_device.currentData() == "cpu"
-        assert dialog._ai_quant.currentData() == "4bit"
+        # The Memory dropdown is gone: the model entry carries precision.
+        assert not hasattr(dialog, "_ai_quant")
         assert dialog._ai_think.isChecked()
         assert dialog._ai_temperature.value() == pytest.approx(0.35)
         assert dialog._ai_system_prompt.toPlainText() == "Custom instructions."
@@ -1398,9 +1398,7 @@ class TestSettings:
         dialog._ai_model.addItems(["first", "second"])
         dialog._ai_model.setCurrentIndex(0)
 
-        for combo in (
-            dialog._ai_model, dialog._ai_quant, dialog._ai_device,
-        ):
+        for combo in (dialog._ai_model, dialog._ai_device):
             combo.setCurrentIndex(0)
             before = combo.currentIndex()
             event = QWheelEvent(
@@ -1417,7 +1415,7 @@ class TestSettings:
             assert combo.currentIndex() == before
 
         # The event is not merely swallowed: the page underneath moves.
-        combo = dialog._ai_quant
+        combo = dialog._ai_device
         parent = combo.parentWidget()
         while parent is not None and not isinstance(parent, QScrollArea):
             parent = parent.parentWidget()
@@ -1498,9 +1496,6 @@ class TestSettings:
         dialog._ai_device.setCurrentIndex(
             dialog._ai_device.findData("cuda")
         )
-        dialog._ai_quant.setCurrentIndex(
-            dialog._ai_quant.findData("8bit")
-        )
         dialog._ai_think.setChecked(True)
         dialog._ai_temperature.setValue(1.25)
         dialog._ai_system_prompt.setPlainText("Custom instructions.")
@@ -1513,7 +1508,9 @@ class TestSettings:
         assert after.ai_python == "C:/python-agent/python.exe"
         assert after.ai_max_new_tokens == 768
         assert after.ai_device_map == "cuda"
-        assert after.ai_quantization == "8bit"
+        # Saving the page clears the legacy runtime knob; the model entry
+        # (or the agent's own default) decides the precision now.
+        assert after.ai_quantization == "none"
         assert after.ai_enable_thinking is True
         assert after.ai_temperature == pytest.approx(1.25)
         assert after.ai_system_prompt == "Custom instructions."
@@ -1590,7 +1587,7 @@ class TestSettings:
         self, qtbot,
     ):
         """A value the loader would reject can never be selected."""
-        from bidsmgr.gui.app_settings import AI_DEVICE_MAPS, AI_QUANTIZATIONS
+        from bidsmgr.gui.app_settings import AI_DEVICE_MAPS
         from bidsmgr.gui.settings_dialog import SettingsDialog
 
         dialog = SettingsDialog(AppSettings())
@@ -1599,9 +1596,8 @@ class TestSettings:
         assert tuple(dialog._ai_device.itemData(i) for i in range(
             dialog._ai_device.count()
         )) == AI_DEVICE_MAPS
-        assert tuple(dialog._ai_quant.itemData(i) for i in range(
-            dialog._ai_quant.count()
-        )) == AI_QUANTIZATIONS
+        # Memory was removed; precision belongs to the model entry.
+        assert not hasattr(dialog, "_ai_quant")
 
     def test_the_tab_is_called_AI_Agent(self, qtbot):
         from bidsmgr.gui.settings_dialog import SettingsDialog
@@ -1838,16 +1834,13 @@ class TestStartingTheAgent:
         dialog = SettingsDialog(AppSettings())
         qtbot.addWidget(dialog)
         dialog._ai_tokens.setValue(640)
-        dialog._ai_quant.setCurrentIndex(
-            dialog._ai_quant.findData("8bit")
-        )
         dialog._ai_temperature.setValue(0.2)
 
         dialog._on_save()
 
         sent = stub_agent.config
         assert sent["max_new_tokens"] == 640
-        assert sent["quantization"] == "8bit"
+        assert sent["quantization"] == "none"
         assert sent["temperature"] == pytest.approx(0.2)
         # A model the user never picked is left out rather than sent
         # blank — a blank would travel all the way to from_pretrained().
@@ -1965,6 +1958,44 @@ class TestStartingTheAgent:
         assert any(text.startswith("remote-model") for text in texts), texts
         assert not any("as configured" in text for text in texts)
 
+    def test_a_model_label_is_shown_but_the_repository_id_is_stored(
+        self, qtbot, stub_agent, fake_agent_service, tmp_path, monkeypatch,
+    ):
+        """A 4-bit row must say what it is; Save must still store the id."""
+        from bidsmgr.gui import ai_models
+        from bidsmgr.gui.settings_dialog import SettingsDialog
+
+        name = "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+        label = "Qwen3-1.7B — 4-bit (recommended)"
+        stub_agent.server.models_payload = {          # type: ignore[attr-defined]
+            "models": [{
+                "name": name,
+                "label": label,
+                "description": "Pre-quantized.",
+                "size": "1.7B",
+                "vram_gb": "~1.3 GB",
+                "downloaded": True,
+            }]
+        }
+        fake_agent_service.pretend_running(stub_agent.url)
+        _set(ai_base_url=stub_agent.url)
+        empty = tmp_path / "models"
+        empty.mkdir()
+        monkeypatch.setattr(
+            ai_models, "models_dir", lambda override="": empty,
+        )
+        dialog = SettingsDialog(AppSettings())
+        qtbot.addWidget(dialog)
+
+        dialog._refresh_agent_models()
+
+        index = dialog._ai_model.findData(name)
+        assert index >= 0
+        assert dialog._ai_model.itemText(index) == label + "  ✔"
+        assert "Repository: " + name in dialog._ai_model.itemData(
+            index, Qt.ItemDataRole.ToolTipRole,
+        )
+
     def test_a_stopped_agent_still_lists_what_is_on_disk(
         self, qtbot, dead_url, tmp_path, monkeypatch,
     ):
@@ -2015,9 +2046,6 @@ class TestStartingTheAgent:
         dialog._ai_device.setCurrentIndex(
             dialog._ai_device.findData("cuda")
         )
-        dialog._ai_quant.setCurrentIndex(
-            dialog._ai_quant.findData("none")
-        )
         dialog._ai_think.setChecked(False)
 
         dialog._refresh_agent_models()
@@ -2025,12 +2053,10 @@ class TestStartingTheAgent:
         assert dialog._ai_tokens.value() == 123
         assert dialog._ai_temperature.value() == pytest.approx(0.5)
         assert dialog._ai_device.currentData() == "cpu"
-        assert dialog._ai_quant.currentData() == "4bit"
         assert dialog._ai_think.isChecked()
 
     def test_one_bad_field_leaves_the_rest_alone(self, qtbot):
-        """A config the user half-edited by hand must not blank the
-        widgets, and the pre-quantization boolean must still mean 4bit."""
+        """A config the user half-edited by hand must not blank the widgets."""
         from bidsmgr.gui.settings_dialog import SettingsDialog
 
         dialog = SettingsDialog(AppSettings())
@@ -2046,7 +2072,6 @@ class TestStartingTheAgent:
             "enable_thinking": False,
         })
 
-        assert dialog._ai_quant.currentData() == "4bit"
         assert not dialog._ai_think.isChecked()
         assert dialog._ai_tokens.value() == 444
         assert dialog._ai_temperature.value() == pytest.approx(1.5)

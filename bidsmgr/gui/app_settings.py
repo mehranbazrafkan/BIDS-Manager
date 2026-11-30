@@ -149,7 +149,27 @@ KEYS = {
 # rejects anything else before it can reach the model) and the Settings
 # combos (which must offer exactly what the loader accepts).
 AI_DEVICE_MAPS = ("auto", "cpu", "cuda", "mps")
+#: Kept for reading settings written by older builds. The Settings tab no
+#: longer exposes it: quantization now comes from the selected model, and
+#: the app sends ``"none"`` so a stale value cannot quantize twice.
 AI_QUANTIZATIONS = ("none", "4bit", "8bit")
+
+#: Old full-precision model ids mapped to their pre-quantized bitsandbytes
+#: 4-bit equivalents. A stored "4bit" choice was made when the Memory
+#: dropdown still existed, so it is migrated to the repository that
+#: actually contains those weights instead of silently loading full size.
+AI_4BIT_REPLACEMENTS = {
+    "Qwen/Qwen3-1.7B": "unsloth/Qwen3-1.7B-unsloth-bnb-4bit",
+    "Qwen/Qwen3-4B": "unsloth/Qwen3-4B-unsloth-bnb-4bit",
+    "Qwen/Qwen3-8B": "unsloth/Qwen3-8B-unsloth-bnb-4bit",
+    "Qwen/Qwen3-14B": "unsloth/Qwen3-14B-unsloth-bnb-4bit",
+    "Qwen/Qwen2.5-1.5B-Instruct":
+        "unsloth/Qwen2.5-1.5B-Instruct-unsloth-bnb-4bit",
+    "Qwen/Qwen2-1.5B-Instruct": "unsloth/Qwen2-1.5B-Instruct-bnb-4bit",
+    "google/gemma-3-270m-it": "unsloth/gemma-3-270m-it-unsloth-bnb-4bit",
+    "google/gemma-3-1b-it": "unsloth/gemma-3-1b-it-unsloth-bnb-4bit",
+    "google/gemma-3-4b-it": "unsloth/gemma-3-4b-it-unsloth-bnb-4bit",
+}
 
 
 @dataclass
@@ -396,6 +416,9 @@ class AppSettings:
     ai_chat_log_dir: str = ""
     ai_max_new_tokens: int = 250
     ai_device_map: str = "auto"        # auto | cpu | cuda | mps
+    # Legacy only: the Memory dropdown was removed. Quantization is now a
+    # property of the selected model (pre-quantized 4-bit entries), and the
+    # payload sends "none" so a stored value cannot double-quantize one.
     ai_quantization: str = "none"      # none | 4bit | 8bit
     ai_enable_thinking: bool = False
     ai_temperature: float = 0.75       # answer variety, not "creativity"
@@ -743,6 +766,14 @@ class AppSettings:
             s.value(KEYS["ai_quantization"]), out.ai_quantization,
         ).strip().lower()
         out.ai_quantization = quant if quant in AI_QUANTIZATIONS else "none"
+        # The Memory dropdown is gone. Anyone who chose 4-bit there keeps
+        # the memory saving by moving to the matching pre-quantized model;
+        # the value itself is preserved for older builds and is sent as
+        # "none" by the current app so it cannot quantize a checkpoint twice.
+        if out.ai_quantization == "4bit":
+            out.ai_model = AI_4BIT_REPLACEMENTS.get(
+                out.ai_model, out.ai_model,
+            )
         out.ai_enable_thinking = _as_bool(
             s.value(KEYS["ai_enable_thinking"]), out.ai_enable_thinking,
         )

@@ -817,10 +817,12 @@ class TestPushingConfig:
         from bidsmgr.gui.app_settings import AppSettings
 
         s = AppSettings()
-        s.ai_model = "google/gemma-3-4b-it"
+        s.ai_model = "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
         s.ai_max_new_tokens = 512
         s.ai_device_map = "cuda"
-        s.ai_quantization = "8bit"
+        # Legacy stored value: the selected model already carries 4-bit
+        # weights, so the payload must not ask for another quantization.
+        s.ai_quantization = "4bit"
         s.ai_enable_thinking = True
         s.ai_temperature = 0.4
         s.ai_system_prompt = "Custom instructions."
@@ -828,10 +830,10 @@ class TestPushingConfig:
         s.ai_include_file_content = False
 
         assert llm_config_payload(s) == {
-            "model_name": "google/gemma-3-4b-it",
+            "model_name": "unsloth/Qwen3-1.7B-unsloth-bnb-4bit",
             "max_new_tokens": 512,
             "device_map": "cuda",
-            "quantization": "8bit",
+            "quantization": "none",
             "enable_thinking": True,
             "temperature": 0.4,
             "system_prompt": "Custom instructions.",
@@ -864,7 +866,7 @@ class TestPushingConfig:
         s.ai_include_dataset_structure = False
         s.ai_include_file_content = False
         assert mod.push_llm_config(s) is None
-        assert server.config["quantization"] == "4bit"
+        assert server.config["quantization"] == "none"
         assert server.config["max_new_tokens"] == 250
         assert server.config["system_prompt"] == "Custom instructions."
         assert server.config["include_dataset_structure"] is False

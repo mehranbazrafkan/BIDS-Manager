@@ -66,7 +66,7 @@ from ..deface import run as deface_run
 from ..classifier import user_rules
 from ..util.system_info import SystemInfo, get_system_info
 from .ai_install_panel import AiInstallPanel
-from .app_settings import AI_DEVICE_MAPS, AI_QUANTIZATIONS, AppSettings
+from .app_settings import AI_DEVICE_MAPS, AppSettings
 from .metadata_help import schema_summary
 from .typefaces import code
 
@@ -77,8 +77,8 @@ class _ScrollSafeComboBox(QComboBox):
     Settings is a long form, and the wheel is how a user moves down it.
     QComboBox otherwise treats a wheel event over the closed control as a
     value change, so merely passing over a dropdown while scrolling picks
-    a different model, memory mode or device. Once the popup is open the
-    wheel belongs to the list again.
+    a different model or device. Once the popup is open the wheel belongs
+    to the list again.
 
     Used by the AI Agent page only; the other tabs keep their existing
     behaviour.
@@ -195,11 +195,6 @@ _DEVICE_LABELS = {
     "cpu": "CPU only",
     "cuda": "NVIDIA GPU (CUDA)",
     "mps": "Apple GPU (MPS)",
-}
-_QUANT_LABELS = {
-    "none": "Default",
-    "4bit": "4-bit",
-    "8bit": "8-bit",
 }
 
 #: Flags appended to a model's name in the Model dropdown. The icon goes
@@ -1775,6 +1770,9 @@ class SettingsDialog(QDialog):
         # than the dialog). Everything else is the item's tooltip.
         self._ai_model_hint = (
             "The local model that writes the answers.\n\n"
+            "Models labelled 4-bit are pre-quantized checkpoints: they load "
+            "at that size directly, with no separate memory setting. "
+            "Qwen3-1.7B 4-bit is the recommended default for a 4 GB GPU.\n\n"
             "Hover a model for its description, size and memory use.\n\n"
             "A ✔ at the end of a name marks a model that is downloaded "
             "and ready to use offline; a ⬇ marks one whose download was "
@@ -2031,26 +2029,6 @@ class SettingsDialog(QDialog):
             "the first."
         )
         form.addRow("Answer length:", self._ai_tokens)
-
-        self._ai_quant = _ScrollSafeComboBox()
-        for value in AI_QUANTIZATIONS:
-            self._ai_quant.addItem(_QUANT_LABELS[value], value)
-        self._ai_quant.setToolTip(
-            "How the model's weights are held while it runs.\n\n"
-            "<b>Default</b> loads the model as it was published: no "
-            "compression, and no extra memory spent on a wider format "
-            "than the model ships with.\n\n"
-            "4-bit uses about a quarter of the memory and 8-bit about "
-            "half, at some cost in answer quality. Both need "
-            "bitsandbytes; without it the agent warns and loads the "
-            "default instead.\n\n"
-            "Quantizing is paid once, when the model is loaded — a few "
-            "extra seconds — and never on an individual answer. After "
-            "that it is faster, not slower.\n\n"
-            "Choose this to fit a smaller GPU (or to stop the model "
-            "being moved to swap)."
-        )
-        form.addRow("Memory:", self._ai_quant)
 
         self._ai_device = _ScrollSafeComboBox()
         for value in AI_DEVICE_MAPS:
@@ -2734,6 +2712,7 @@ class SettingsDialog(QDialog):
             name = str(entry["name"])
             self._add_model_item(
                 name,
+                label=str(entry.get("label") or name),
                 description=str(entry.get("description") or ""),
                 size=str(entry.get("size") or ""),
                 vram=str(entry.get("vram_gb") or ""),
@@ -2772,6 +2751,7 @@ class SettingsDialog(QDialog):
         self,
         name: str,
         *,
+        label: str = "",
         description: str = "",
         size: str = "",
         vram: str = "",
@@ -2779,20 +2759,26 @@ class SettingsDialog(QDialog):
         partial: bool = False,
         note: str = "",
     ) -> None:
-        """One dropdown row: the name, with everything else on hover.
+        """One dropdown row: the friendly label or model id, with details on hover.
 
         The flag has to sit in the row — a combo cannot show a tooltip
-        while it is closed — and at the *end* of the name, so the row
-        still reads as a model id. ``✔`` is downloaded and ready to use
-        offline; ``⬇`` is a download that was started and not finished,
-        which the Download button resumes from the bytes already on disk.
+        while it is closed — and at the *end* of the name. ``✔`` is
+        downloaded and ready to use offline; ``⬇`` is a download that was
+        started but not finished, which the Download button resumes from
+        the bytes already on disk.
+
+        ``name`` is always the repository id stored in the combo's data
+        role; ``label`` is only the visible text. The 4-bit entries use a
+        label so the dropdown says what they are without hiding the id.
         """
         mark = (
             _MODEL_READY_MARK if ready
             else (_MODEL_PARTIAL_MARK if partial else "")
         )
-        self._ai_model.addItem(name + mark, name)
+        row = (label or name) + mark
+        self._ai_model.addItem(row, name)
         details = [
+            f"Repository: {name}" if label and label != name else "",
             description.strip(),
             f"Size: {size}" if size else "",
             f"VRAM: {vram}" if vram else "",
@@ -2906,19 +2892,11 @@ class SettingsDialog(QDialog):
         if 0.0 <= temperature <= 2.0:
             self._ai_temperature.setValue(temperature)
 
-        for widget, key, vocabulary in (
-            (self._ai_device, "device_map", AI_DEVICE_MAPS),
-            (self._ai_quant, "quantization", AI_QUANTIZATIONS),
-        ):
-            value = str(llm.get(key) or "").strip().lower()
-            # The agent's own config may predate quantization and only
-            # carry the old boolean, which is still what it acts on.
-            if key == "quantization" and not value and llm.get("load_in_4bit"):
-                value = "4bit"
-            if value in vocabulary:
-                index = widget.findData(value)
-                if index >= 0:
-                    widget.setCurrentIndex(index)
+        value = str(llm.get("device_map") or "").strip().lower()
+        if value in AI_DEVICE_MAPS:
+            index = self._ai_device.findData(value)
+            if index >= 0:
+                self._ai_device.setCurrentIndex(index)
 
         if isinstance(llm.get("enable_thinking"), bool):
             self._ai_think.setChecked(llm["enable_thinking"])
@@ -3111,9 +3089,6 @@ class SettingsDialog(QDialog):
         self._ai_device.setCurrentIndex(
             max(0, self._ai_device.findData(s.ai_device_map))
         )
-        self._ai_quant.setCurrentIndex(
-            max(0, self._ai_quant.findData(s.ai_quantization))
-        )
         self._ai_think.setChecked(s.ai_enable_thinking)
         self._ai_temperature.setValue(float(s.ai_temperature))
         stored_prompt = str(s.ai_system_prompt or "").strip()
@@ -3271,7 +3246,10 @@ class SettingsDialog(QDialog):
         )
         s.ai_max_new_tokens = int(self._ai_tokens.value())
         s.ai_device_map = self._ai_device.currentData() or "auto"
-        s.ai_quantization = self._ai_quant.currentData() or "none"
+        # Quantization is carried by the selected model now. Clear the old
+        # runtime knob so saving Settings cannot make the agent quantize a
+        # pre-quantized checkpoint a second time.
+        s.ai_quantization = "none"
         s.ai_enable_thinking = self._ai_think.isChecked()
         s.ai_temperature = float(self._ai_temperature.value())
         # Empty is meaningful: it selects the agent's built-in prompt. Leaving

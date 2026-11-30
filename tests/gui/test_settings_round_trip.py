@@ -197,6 +197,36 @@ def test_the_colour_app_icon_is_the_default_header_logo(isolated_settings):
     assert AppSettings.load().header_logo == "mark"
 
 
+def test_a_stored_4bit_choice_moves_to_the_prequantized_checkpoint(
+    isolated_settings,
+):
+    """The Memory dropdown is gone; its intent must not become full size.
+
+    A user who chose Qwen3-1.7B with 4-bit asked for the small version.
+    Loading the full checkpoint because the dropdown disappeared would
+    silently undo that choice (and may no longer fit their GPU).
+    """
+    store = QSettings(str(isolated_settings), QSettings.Format.IniFormat)
+    store.setValue(KEYS["ai_model"], "Qwen/Qwen3-1.7B")
+    store.setValue(KEYS["ai_quantization"], "4bit")
+    store.sync()
+
+    loaded = AppSettings.load()
+
+    assert loaded.ai_model == "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+    # Kept for older builds; the current payload sends "none".
+    assert loaded.ai_quantization == "4bit"
+
+
+def test_a_full_precision_choice_is_left_alone(isolated_settings):
+    store = QSettings(str(isolated_settings), QSettings.Format.IniFormat)
+    store.setValue(KEYS["ai_model"], "Qwen/Qwen3-1.7B")
+    store.setValue(KEYS["ai_quantization"], "none")
+    store.sync()
+
+    assert AppSettings.load().ai_model == "Qwen/Qwen3-1.7B"
+
+
 def test_the_installed_interpreter_is_written_on_its_own(isolated_settings):
     """The install finishes while Settings is open, so only ``ai_python``
     is written: the rest of the page has not been saved yet, and a full

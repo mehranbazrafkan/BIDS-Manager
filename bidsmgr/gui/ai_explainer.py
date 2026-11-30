@@ -1170,12 +1170,20 @@ def llm_config_payload(settings: Any) -> dict:
 
     An empty system prompt is sent deliberately: it tells the agent to use
     its built-in prompt, which is also how the field's placeholder reads.
+
+    Quantization is always sent as ``"none"``: the selected model entry now
+    names a pre-quantized checkpoint, and a stale value from the old Memory
+    dropdown must not make the agent quantize that checkpoint again.
     """
     payload: dict[str, Any] = {
         "max_new_tokens": int(settings.ai_max_new_tokens),
         "temperature": float(settings.ai_temperature),
         "enable_thinking": bool(settings.ai_enable_thinking),
-        "quantization": str(settings.ai_quantization),
+        # Quantization is a property of the selected model now. Sending
+        # "none" also clears a value left by the old Memory dropdown, so a
+        # pre-quantized checkpoint keeps its own weights instead of being
+        # asked to quantize a second time.
+        "quantization": "none",
         "device_map": str(settings.ai_device_map),
         "system_prompt": str(
             getattr(settings, "ai_system_prompt", "") or ""
@@ -2770,7 +2778,7 @@ def hardware_text(hardware: Any) -> tuple[str, str]:
     if backend == "cuda":
         tip += (
             "\n\nThis is what <b>Automatic</b> under Device resolves to, "
-            "and where 4-bit and 8-bit memory savings come from."
+            "and where a 4-bit model's memory saving comes from."
         )
     elif backend == "mps":
         tip += (
