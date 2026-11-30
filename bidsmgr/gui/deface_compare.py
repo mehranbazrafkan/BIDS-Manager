@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .dialog_chrome import run_modal
 from ..deface import compare, status
 from .viz.compare import ComparePanes
 
@@ -115,7 +116,7 @@ class DefaceCompareDialog(QDialog):
         from .deface_revert_dialog import DefaceRevertDialog
 
         dlg = DefaceRevertDialog(self._root, [self._root / self._rel], self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         # The image on the right is now the one on the left. Re-read it rather
         # than leaving the pane showing bytes that are no longer on disk.

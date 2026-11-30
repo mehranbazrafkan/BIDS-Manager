@@ -244,6 +244,8 @@ class SidecarRow(QFrame):
 
     def _on_context_menu(self, pos) -> None:
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         apply_act = menu.addAction("Apply this field to other files")
         apply_act.setToolTip(
             "Pick which other files should carry this field and value."

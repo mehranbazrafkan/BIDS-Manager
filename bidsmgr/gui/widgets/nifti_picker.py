@@ -38,6 +38,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ..dialog_chrome import run_modal
+
 log = logging.getLogger(__name__)
 
 NIFTI_SUFFIXES = (".nii", ".nii.gz")
@@ -352,7 +354,7 @@ def ask_for_image(
 ) -> Optional[Path]:
     """Ask for one image. ``None`` if the user cancelled."""
     dialog = NiftiPickerDialog(root, title=title, start=start, parent=parent)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
+    if run_modal(dialog) != QDialog.DialogCode.Accepted:
         return None
     return dialog.chosen()
 

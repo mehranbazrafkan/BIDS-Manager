@@ -64,6 +64,9 @@ RARE_MIN_PEERS = 6
 #: ones and they number at least this share of the recordings carrying them.
 ID_LIKE_MIN = 10
 ID_LIKE_SHARE = 0.5
+#: Within one subject, a label with a run of this many digits reads as
+#: generated (a series or file number), not a protocol's word.
+_DIGIT_RUN = re.compile(r"\d{3,}")
 #: Two label values at least this similar (difflib's ratio) read as one value
 #: spelled two ways.
 SIMILAR_RATIO = 0.75
@@ -389,17 +392,30 @@ def recording_groups(df, *, level: str = "labels") -> list[RecordingGroup]:
 
 
 def _id_like(rows: list[_Row]) -> dict[str, int]:
-    """Entities whose labels differ for nearly every recording carrying them."""
+    """Entities whose labels differ for nearly every recording carrying them.
+
+    A protocol's labels recur from subject to subject and an identifier's do
+    not, so that is what decides once two subjects carry the entity. One
+    person's session cannot show it (a quantitative MRI session has a dozen
+    acquisitions, each named once: ``headT1w``, ``famp``, ``tfl3p2``), so
+    there the labels themselves must look generated (``S001R01``)."""
     values: dict[str, set] = defaultdict(set)
     carried: Counter = Counter()
+    subjects: dict[str, set] = defaultdict(set)
     for row in rows:
         for key, value in row.pairs:
             if key in _ROW_ENTITIES:
                 continue
             values[key].add(value)
             carried[key] += 1
+            subjects[key].add(row.subject)
+
+    def generated(seen: set) -> bool:
+        return sum(bool(_DIGIT_RUN.search(v)) for v in seen) >= ID_LIKE_SHARE * len(seen)
+
     return {key: len(seen) for key, seen in values.items()
-            if len(seen) >= ID_LIKE_MIN and len(seen) >= ID_LIKE_SHARE * carried[key]}
+            if len(seen) >= ID_LIKE_MIN and len(seen) >= ID_LIKE_SHARE * carried[key]
+            and (len(subjects[key]) >= 2 or generated(seen))}
 
 
 def _choose_level(level: str, columns: dict[str, int], id_like: dict[str, int]) -> str:

@@ -243,7 +243,7 @@ class RawFsPane(QWidget):
         path = self.file_of(self._tree.itemAt(pos))
         if path is None or not is_dicom_file(str(path)):
             return
-        menu = popup_menu(self._tree)
+        menu = popup_menu(self._tree, transient=True)
         menu.addAction(icons.icon("tree_dicom"), "Show the DICOM header").triggered.connect(
             lambda: self.file_activated.emit(path))
         menu.popup(self._tree.viewport().mapToGlobal(pos))

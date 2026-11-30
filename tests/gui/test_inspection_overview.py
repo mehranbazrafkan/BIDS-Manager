@@ -520,3 +520,17 @@ def test_filter_hides_the_rows_left_out(qtbot, panel) -> None:
     assert pane._leaf_for_row(1).isHidden(), "unticked in the table, gone here too"
     btn.setChecked(False)
     assert "sub-05" in shown_subjects()
+
+
+def test_the_column_chooser_widens_with_its_automatic_label(qtbot, panel) -> None:
+    """The automatic item is renamed after each count; the box was sized once,
+    on first show, and cut the longer name short at font scale 1.3."""
+    _overview_of(qtbot, panel)
+    box = panel._overview.level_box
+    box.setItemText(0, "Columns: automatic (task only)")
+    qtbot.wait(20)
+    short = box.sizeHint().width()
+    box.setItemText(0, "Columns: automatic (every label and then some more)")
+    qtbot.wait(20)
+    assert box.sizeHint().width() > short
+    assert box.sizeHint().width() >= box.fontMetrics().horizontalAdvance(box.itemText(0))

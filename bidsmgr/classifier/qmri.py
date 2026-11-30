@@ -26,7 +26,7 @@ from collections import defaultdict
 from typing import Optional
 
 from .. import schema
-from ..inventory.types import InventoryRow
+from ..inventory.types import UNCORRECTED_ISSUE_TOKEN, InventoryRow
 from .types import Classification
 
 #: A contrast an MPM set is made of, as named in protocols and in BIDS.
@@ -327,7 +327,7 @@ def name_uncorrected(rows: list[InventoryRow], chosen: dict[str, Classification]
                                    f"(the corrected reconstruction is {twin})")
             if leave_out:
                 left_out[key] = (
-                    f"uncorrected: a reconstruction without distortion correction of {twin}; "
+                    f"{UNCORRECTED_ISSUE_TOKEN} of {twin}; "
                     "left out by the setting for uncorrected reconstructions (tick it to "
                     "convert it as rec-nd)")
     return chosen

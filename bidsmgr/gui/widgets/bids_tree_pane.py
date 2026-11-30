@@ -1387,6 +1387,8 @@ class BidsTreePane(QWidget):
             return
 
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         from ..combo_popup import menu_section, round_menu
         round_menu(menu)
 

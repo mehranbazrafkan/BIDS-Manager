@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..dialog_chrome import run_modal
 from ...viz import actions as A
 from ...viz import inputmap, keynames
 from ...viz.compute import colormaps
@@ -80,7 +81,7 @@ class ColourButton(QPushButton):
     def _pick(self) -> None:
         start = QColor(self._value) if self._value else QColor("#4FC3F7")
         dlg = QColorDialog(start, self)
-        if dlg.exec() == QColorDialog.DialogCode.Accepted and dlg.currentColor().isValid():
+        if run_modal(dlg) == QColorDialog.DialogCode.Accepted and dlg.currentColor().isValid():
             self.set_value(dlg.currentColor().name())
             self.picked.emit(self._value)
 

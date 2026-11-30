@@ -277,6 +277,17 @@ def test_labels_that_look_like_identifiers() -> None:
     assert explicit.level == "labels" and len(explicit.kinds) == 12
 
 
+def test_one_persons_many_acquisitions_are_not_identifiers() -> None:
+    """A quantitative MRI session names a dozen acquisitions once each; its
+    labels are a protocol's words, not file names (phase 1b, Tina's session)."""
+    words = ["MTw", "PDw", "T1w", "headMTw", "bodyMTw", "headPDw", "bodyPDw", "headT1w",
+             "bodyT1w", "anat", "famp", "tfl3p2"]
+    rows = [_row("sub-01", f"acq-{w}_T1w", "anat") for w in words]
+    assert build_overview(pd.DataFrame(rows)).id_like == {}
+    numbered = [_row("sub-01", f"acq-S{i:03d}R01_T1w", "anat") for i in range(1, 13)]
+    assert build_overview(pd.DataFrame(numbered)).id_like == {"acq": 12}
+
+
 def test_the_automatic_level_stays_readable() -> None:
     rows = []
     for i in range(1, 4):

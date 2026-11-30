@@ -813,7 +813,7 @@ class TracesCanvas(QWidget):
         """Right-click on a segment: relabel it, or delete it."""
         from ..menus import popup_menu, submenu
 
-        menu = popup_menu(self)
+        menu = popup_menu(self, transient=True)
         relabel = submenu(menu, "Label")
         current = sigcmd.bad_spans(self.ctx.store)[index].label
         for label in sigcmd.BAD_LABELS:

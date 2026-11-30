@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_chrome import run_modal
 from ..cli._scaffold import slugify_name
 from ..cli.create import open_or_create_workspace
 from ..samples import SAMPLE_DATA_PAGE, SAMPLES
@@ -752,7 +753,7 @@ class WelcomePanel(QWidget):
         project = box.addButton("Make it a project", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(view)
-        box.exec()
+        run_modal(box)
         clicked = box.clickedButton()
         return "view" if clicked is view else "project" if clicked is project else ""
 
@@ -867,6 +868,8 @@ class WelcomePanel(QWidget):
         chosen = self.selected_recent()
         n = len(chosen)
         menu = QMenu(self)
+        from .combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         from .combo_popup import round_menu
         round_menu(menu)
         act_open = menu.addAction("Open")

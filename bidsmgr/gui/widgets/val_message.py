@@ -285,6 +285,8 @@ class ValMessage(QFrame):
         from ..combo_popup import round_menu
 
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         round_menu(menu)
         act = menu.addAction("Accept this warning...")
         act.setToolTip(

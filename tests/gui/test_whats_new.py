@@ -15,6 +15,7 @@ import time
 
 import numpy as np
 import pytest
+from PyQt6.QtWidgets import QWidget
 
 from bidsmgr.gui import news_scenes as ns
 from bidsmgr.gui import whats_new as wn
@@ -351,21 +352,84 @@ def test_every_scene_paints_at_every_moment(qtbot, isolated_settings, theme_id) 
     assert not dialog.page().canvas.is_running(), "the animation keeps running behind a closed dialog"
 
 
+class _ReferenceFrame(QWidget):
+    """What a modest frame costs on this machine: the primitives the scenes
+    use (rounded cards, thirty lines of text, six antialiased curves of 400
+    points) on a widget the size of the stage."""
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt
+        from PyQt6.QtCore import QPointF, QRectF
+        from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor("#888888"), 1.0))
+        for i in range(24):
+            p.setBrush(QColor(40 + i * 5, 60, 90))
+            p.drawRoundedRect(QRectF(10 + (i % 6) * w / 6, 10 + (i // 6) * h / 5,
+                                     w / 7, h / 7), 8, 8)
+        for i in range(30):
+            p.drawText(QPointF(20, 20 + i * h / 32),
+                       f"sub-{i:03d}_ses-01_task-rest_run-1_bold.nii.gz  {i * 1.5:.2f} s")
+        for c in range(6):
+            p.setPen(QPen(QColor(90, 150 + c * 15, 200), 1.5))
+            p.drawPolyline(QPolygonF([QPointF(x * w / 400, h / 2 + h / 6 * math.sin(x / 13 + c))
+                                      for x in range(400)]))
+        p.end()
+
+
+def _median_ms(paint, frames: int = 20) -> float:
+    took = []
+    for k in range(frames):
+        start = time.perf_counter()
+        paint(k / frames)
+        took.append((time.perf_counter() - start) * 1000)
+    return sorted(took)[frames // 2]
+
+
 def test_a_frame_is_cheap(qtbot, isolated_settings) -> None:
-    """At 60 frames a second a frame has 16 ms; every scene stays far below."""
+    """No scene costs more than twice a modest frame painted on the same
+    machine (measured at 0.7 times it on a Mac). An absolute limit failed on
+    a slower Windows laptop by 0.4 ms while every scene was fine there
+    (2026-11-30); the median keeps one late frame from deciding it."""
     dialog, page = _scenes_dialog(qtbot, (1000, 600))
     with qtbot.waitExposed(dialog):
         dialog.show()
-    for i, scene in enumerate(page.stage.scenes):
-        page.stage.set_scene(i, by_user=True)
-        page.stage.set_time(0.5)
-        page.stage.repaint()           # warm the fonts and the template
-        start = time.perf_counter()
-        for k in range(20):
-            page.stage.set_time(scene.duration * k / 20)
-            page.stage.repaint()
-        per_frame = (time.perf_counter() - start) / 20 * 1000
-        assert per_frame < 12.0, f"{scene.key}: {per_frame:.1f} ms a frame"
+    stage = page.stage
+    reference = _ReferenceFrame(dialog)
+    reference.setGeometry(stage.geometry())
+    reference.show()
+    reference.repaint()
+    budget = 2 * _median_ms(lambda _f: reference.repaint(), 40)
+    reference.hide()
+    for i, scene in enumerate(stage.scenes):
+        stage.set_scene(i, by_user=True)
+        stage.set_time(0.5)
+        stage.repaint()           # warm the fonts and the template
+
+        def paint(f, scene=scene) -> None:
+            stage.set_time(scene.duration * f)
+            stage.repaint()
+
+        per_frame = _median_ms(paint)
+        assert per_frame < budget, (
+            f"{scene.key}: {per_frame:.1f} ms a frame, a modest frame here costs "
+            f"{budget / 2:.1f} ms")
+
+
+def test_a_slow_machine_draws_half_as_often(qtbot, isolated_settings) -> None:
+    """Where a frame costs more than 12 ms the animation drops to 30 frames a
+    second rather than stutter at 60."""
+    dialog, page = _scenes_dialog(qtbot, (1000, 600))
+    with qtbot.waitExposed(dialog):
+        dialog.show()
+    stage = page.stage
+    assert stage._timer.interval() == 16
+    stage._paint_ms = 20.0
+    stage.repaint()
+    assert stage._timer.interval() == 33
 
 
 def test_the_stage_keeps_the_scenes_proportions(qtbot) -> None:

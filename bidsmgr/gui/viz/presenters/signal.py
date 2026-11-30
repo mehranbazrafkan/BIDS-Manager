@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from ...dialog_chrome import run_modal
 from ....viz.bids import full_ext, suffix_of
 from ....viz.commands import signal as sigcmd
 from ....viz.compute.filters import PRESETS, preset_of
@@ -1337,7 +1338,7 @@ class SignalPresenter:
         if src is None:
             return
         dlg = ChannelPicker(src, self.ctx.scene.traces.picks, parent=self.viewer)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        if run_modal(dlg) == QDialog.DialogCode.Accepted:
             self._run_ui("traces.pick", names=dlg.selected())
             n = len(src.picks_for("all", self.ctx.scene.traces.picks))
             self.viewer.status_message.emit(f"Showing {n} channels")
@@ -1653,7 +1654,7 @@ class SignalPresenter:
         dlg = LineStyleDialog(ts.line_width, ts.line_color or None, channel_types=types,
                               max_width=cap, traces_shown=shown, parent=self.viewer)
         self.line_dialog = dlg
-        dlg.exec()
+        run_modal(dlg)
 
     # ------------------------------------------------------------------
     # Footer

@@ -138,6 +138,17 @@ class TestSafeDicomsDirname:
     def test_unique_per_uid(self) -> None:
         assert _safe_dicoms_dirname("a") != _safe_dicoms_dirname("b")
 
+    def test_unique_per_row_when_two_rows_share_a_series(self) -> None:
+        """One series exported twice is two rows with one UID: they raced for
+        one staging folder in parallel (a vendor-set conversion was not
+        repeatable)."""
+        assert _safe_dicoms_dirname("1.2.3", "sub-01_T1w") != \
+            _safe_dicoms_dirname("1.2.3", "sub-01_run-2_T1w")
+
+    def test_rows_without_a_uid_are_told_apart_by_name(self) -> None:
+        """ECAT, EEG and MEG rows have no UID."""
+        assert _safe_dicoms_dirname("", "sub-01_pet") != _safe_dicoms_dirname("", "sub-02_pet")
+
 
 # ---------------------------------------------------------------------------
 # can_handle

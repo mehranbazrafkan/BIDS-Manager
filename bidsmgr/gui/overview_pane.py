@@ -724,6 +724,10 @@ class OverviewPane(QWidget):
         grid_title.setObjectName("section-title")
         head.addWidget(grid_title)
         self.level_box = QComboBox(head)
+        # The automatic item is renamed after every count ("Columns: automatic
+        # (every label)"), so the box follows its text, not the one it had
+        # when first shown (cut short at font scale 1.3).
+        self.level_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         for key in ("auto", *LEVELS):
             self.level_box.addItem(_level_text(key), key)
         self.level_box.setToolTip(

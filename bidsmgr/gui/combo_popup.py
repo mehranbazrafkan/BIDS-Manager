@@ -120,6 +120,22 @@ def round_menu(menu) -> None:
     menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
 
+def delete_when_hidden(menu):
+    """A menu built for one right-click, deleted once it goes away.
+
+    A menu parented to a widget otherwise stays alive as a hidden child of it
+    until the widget goes: one more for every right-click, all session long.
+    ``aboutToHide`` fires however the menu goes (an item chosen, Escape, a
+    click outside, ``close()``); ``WA_DeleteOnClose`` would not, because Qt
+    HIDES a menu when an item is chosen rather than closing it (measured
+    2026-11-30). The deletion waits for the event loop, so an action returned
+    by ``exec`` is still there for the caller, and a chosen item's slot runs
+    first. Not for a menu kept and shown again (a button's dropdown).
+    """
+    menu.aboutToHide.connect(menu.deleteLater)
+    return menu
+
+
 def add_submenu(menu, title: str):
     """``menu.addMenu(title)``, rounded like its parent.
 

@@ -199,6 +199,7 @@ class Dcm2niixDirect:
         # because their tails can carry an echo too (``_e2_inphase``).
         staged = _name_dixon(staged, task)
         staged = _name_echoes(staged, task)
+        _drop_forbidden_counts(staged)
 
         missing = _missing_expected(staged, task.expected_outputs, task.basename, output_dir)
         if missing:
@@ -282,6 +283,33 @@ class Dcm2niixDirect:
 #: FrameType: the TB1RFM ``acq`` label BIDS gives each, and the fieldmap
 #: suffix of the other naming (``rf_map_as="magnitude"``).
 RF_MAP_IMAGES = {"M": ("anat", "magnitude1"), "P": ("famp", "magnitude2")}
+
+
+#: Counts dcm2niix writes as 0 where the standard requires more than 0: a
+#: reverse-phase ASL reference has no label/control pairs (1.0.20261029 writes
+#: ``TotalAcquiredPairs: 0``, which the validator rejects). No pairs is no value.
+_POSITIVE_COUNTS = ("TotalAcquiredPairs",)
+
+
+def _drop_forbidden_counts(staged: list[Path]) -> None:
+    """Remove from the staged sidecars a count of 0 the standard forbids."""
+    for path in staged:
+        if not path.name.endswith(".json"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        gone = [k for k in _POSITIVE_COUNTS
+                if isinstance(data.get(k), (int, float)) and data[k] <= 0]
+        if gone:
+            for key in gone:
+                del data[key]
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            log.info("%s: left out %s (0, where BIDS requires more than 0)",
+                     path.name, ", ".join(gone))
 
 
 def rf_map_basename(basename: str, suffix: str, kind: str) -> str:
@@ -388,8 +416,8 @@ def split_frame_kinds(source_dir: Path, out_root: Path) -> dict[str, Path]:
     return out
 
 
-def _safe_dicoms_dirname(series_uid: str, fallback: str = "") -> str:
-    """Return the per-series staging dir name as ``_dicoms_<hash>``.
+def _safe_dicoms_dirname(series_uid: str, basename: str = "") -> str:
+    """Return the per-row staging dir name as ``_dicoms_<hash>``.
 
     The raw ``series_uid`` is unsuitable as a directory component:
 
@@ -404,14 +432,16 @@ def _safe_dicoms_dirname(series_uid: str, fallback: str = "") -> str:
     has on the order of 10² series — collision probability ≈ 2⁻⁴⁰)
     and keeps the dir at 20 chars including the ``_dicoms_`` prefix.
 
-    ``fallback`` names the row when it has no UID to hash. Only DICOM carries a
-    SeriesInstanceUID: every ECAT, EEG and MEG row has an EMPTY one, and hashing
-    the empty string gives ``da39a3ee5e6b`` for all of them, so two such rows in
-    one subject shared a staging directory and the second failed with
-    FileExistsError. Three ECAT phantoms hit exactly that.
+    The row's ``basename`` is hashed with the UID: it is unique by the time
+    a conversion starts (conversion refuses otherwise), and the UID alone is
+    not. Two rows can hold one series (the same acquisition exported twice;
+    an ECAT, EEG or MEG row has an EMPTY UID, so every one of them hashed to
+    ``da39a3ee5e6b``), and rows that shared a folder raced in parallel: the
+    second failed with FileExistsError (three ECAT phantoms), or converted the
+    other's files, so a vendor-set conversion was not repeatable.
     """
     digest = hashlib.sha1(
-        (series_uid or fallback or "").encode("utf-8")
+        f"{series_uid or ''}\n{basename or ''}".encode("utf-8")
     ).hexdigest()[:12]
     return f"_dicoms_{digest}"
 

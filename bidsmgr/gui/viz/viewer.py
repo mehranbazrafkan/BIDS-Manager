@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ..dialog_chrome import run_modal
 from ...viz.commands.render import PLANE_COMMANDS
 from ..widgets.primitives import ElidedLabel, PaneHeader
 from ..widgets.spinner import BusySpinner
@@ -522,7 +523,7 @@ class Viewer(QWidget):
         elif name == "palette":
             from .help import CommandPalette
 
-            CommandPalette(self, self.action_manager, self.action_manager.trigger).exec()
+            run_modal(CommandPalette(self, self.action_manager, self.action_manager.trigger))
         elif name == "screenshot":
             self.save_screenshot()
 

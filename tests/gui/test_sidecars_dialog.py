@@ -17,14 +17,14 @@ import nibabel as nib
 import numpy as np
 import pytest
 from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtWidgets import QMenu, QTreeWidgetItemIterator
+from PyQt6.QtWidgets import QMenu
 
 from bidsmgr.editor.sidecars import sidecar_path
 from bidsmgr.gui.sidecars_dialog import SidecarsDialog
 from bidsmgr.gui.widgets.sidecar_views import short_name
 from bidsmgr.project.operations import peek_undo, undo_last
 
-from .conftest import open_every_folder
+from .conftest import every_item, open_every_folder
 
 pytestmark = pytest.mark.gui
 
@@ -181,14 +181,8 @@ def _menu(pane, monkeypatch, name: str) -> dict:
     from bidsmgr.gui.widgets.bids_tree_pane import PATH_ROLE
 
     open_every_folder(pane._tree)
-    it = QTreeWidgetItemIterator(pane._tree)
-    item = None
-    while it.value():
-        value = it.value().data(0, PATH_ROLE)
-        if value and Path(value).name == name:
-            item = it.value()
-            break
-        it += 1
+    item = next((row for row in every_item(pane._tree)
+                 if row.data(0, PATH_ROLE) and Path(row.data(0, PATH_ROLE)).name == name), None)
     assert item is not None, name
     monkeypatch.setattr(pane._tree, "itemAt", lambda _pos: item)
     captured: dict = {}

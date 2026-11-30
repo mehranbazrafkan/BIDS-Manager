@@ -20,6 +20,8 @@ from PyQt6.QtCore import QEvent, QObject, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication, QSplitter, QTreeWidgetItem
 
+from .conftest import every_item
+
 pytestmark = pytest.mark.gui
 
 
@@ -391,16 +393,10 @@ def test_one_click_folds_a_filter_row_and_a_tick_does_not(qtbot, panel) -> None:
     for mode, tree in (("structure", pane._tree), ("recordings", pane._kinds)):
         pane.set_mode(mode)
         qtbot.wait(20)
-        from PyQt6.QtWidgets import QTreeWidgetItemIterator
-
         tree.expandAll()
-        it, item = QTreeWidgetItemIterator(tree), None
-        while it.value() is not None:
-            node = it.value()
-            if node.childCount() and node.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                item = node
-                break
-            it += 1
+        item = next((node for node in every_item(tree)
+                     if node.childCount() and node.flags() & Qt.ItemFlag.ItemIsUserCheckable),
+                    None)
         assert item is not None, f"{mode}: no foldable row with a checkbox"
         tree.collapseAll()
         parent = item.parent()
@@ -439,14 +435,10 @@ def _menu_at(qtbot, panel, tree, item) -> list[str]:
 
 
 def _first(tree, test):
-    from PyQt6.QtWidgets import QTreeWidgetItemIterator
-
     tree.expandAll()
-    it = QTreeWidgetItemIterator(tree)
-    while it.value() is not None:
-        if test(it.value()):
-            return it.value()
-        it += 1
+    for item in every_item(tree):
+        if test(item):
+            return item
     raise AssertionError("no such row")
 
 

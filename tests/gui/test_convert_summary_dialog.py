@@ -23,6 +23,7 @@ def shown(monkeypatch):
     def exec_(box):
         seen["text"] = box.text()
         seen["icon"] = box.icon()
+        seen["more"] = box.informativeText()
         return 0
 
     # The window title is not read: Qt ignores it for a message box on macOS.
@@ -59,3 +60,21 @@ def test_failed_subjects_and_recordings_are_both_said(qtbot, shown) -> None:
 def test_no_summary_is_read_as_nothing_failed(qtbot, shown) -> None:
     _show(qtbot, 0, None)
     assert shown["icon"] == QMessageBox.Icon.Information
+
+
+def test_recordings_the_scan_left_out_are_said_under_the_result(qtbot, shown) -> None:
+    """Not a failure (the icon stays), but said, with where the source is."""
+    _show(qtbot, 0, ConvertSummary(left_out={"suspected_abort": 2, "uncorrected": 1}))
+    assert shown["icon"] == QMessageBox.Icon.Information
+    assert shown["more"].startswith("The scan left out 2 stopped runs and 1 uncorrected")
+    assert "Keep in sourcedata/" in shown["more"]
+
+
+def test_kept_in_sourcedata_says_so(qtbot, shown) -> None:
+    _show(qtbot, 0, ConvertSummary(left_out={"trivial": 1}, left_out_kept=1))
+    assert shown["more"].endswith("kept in sourcedata/.")
+
+
+def test_nothing_left_out_adds_nothing(qtbot, shown) -> None:
+    _show(qtbot, 0, ConvertSummary())
+    assert shown["more"] == ""

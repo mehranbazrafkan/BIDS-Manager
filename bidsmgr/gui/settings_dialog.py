@@ -994,7 +994,9 @@ class SettingsDialog(QDialog):
             "Keep each subject's source data in the dataset's sourcedata/ folder, the "
             "place BIDS reserves for data before conversion: "
             "sourcedata/sub-<label>/[ses-<label>/]<modality>/<series>/. A manifest.tsv "
-            "per subject lists every file with its checksum.\n\nArchives are fewer "
+            "per subject lists every file with its checksum. The recordings the scan "
+            "left out (stopped runs, by-products, uncorrected reconstructions) are kept "
+            "too, so nothing is lost on its judgement.\n\nArchives are fewer "
             "files, compress DICOM well and keep paths short on Windows. The "
             "conversion is refused before it starts when the disk cannot hold them.")
         form.addRow("Keep in sourcedata/:", self._convert_sourcedata)

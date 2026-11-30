@@ -21,6 +21,7 @@ from typing import Optional
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QDialog,
     QDialogButtonBox,
     QFrame,
     QHBoxLayout,
@@ -204,6 +205,23 @@ def hint(text: str) -> QLabel:
     return label
 
 
+def run_modal(dialog: QDialog) -> int:
+    """Show a dialog built for one use, then let Qt delete it.
+
+    A dialog given a parent belongs to that parent, so dropping the Python
+    name does not free it: every Tools dialog opened in a session stayed
+    alive, hidden, with its models and preview trees, until the window
+    closed. ``deleteLater`` waits until control returns to the event loop
+    that called this, so the caller can still read the dialog's results
+    after ``exec`` returns, and a message box opened meanwhile (a nested
+    loop) does not delete it early.
+    """
+    try:
+        return dialog.exec()
+    finally:
+        dialog.deleteLater()
+
+
 __all__ = [
     "WrapLabel",
     "stat",
@@ -212,5 +230,6 @@ __all__ = [
     "build_header",
     "card",
     "hint",
+    "run_modal",
     "scrollable_body",
 ]

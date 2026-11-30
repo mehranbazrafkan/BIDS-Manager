@@ -289,9 +289,10 @@ class ClsRuns(_Section):
         "a by-product of it (a mosaic summary, a motion report), not an attempt.",
         1, 10, step=1, unit="files")
     trivial_ratio: int = _num(
-        10, "Many times more means",
-        "How many times more files the full series beside a by-product has.", 2, 100,
-        step=1, unit="times")
+        10, "Beside a series with at least",
+        "How many times the by-product's files the full series of the same name must "
+        "have for the small one to be its by-product.", 2, 100,
+        step=1, unit="times its files")
 
 
 class ClsQuantitative(_Section):

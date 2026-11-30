@@ -798,7 +798,7 @@ class DicomPane(QWidget):
         e = self.proxy.data(index.siblingAtColumn(0), ELEMENT_ROLE) if index.isValid() else None
         if e is None:
             return
-        menu = popup_menu(self.tree)
+        menu = popup_menu(self.tree, transient=True)
         hidden = self.model.hidden(e)
         value = menu.addAction("Copy value (hidden)" if hidden else "Copy value")
         value.setEnabled(not hidden and bool(e.value))
@@ -815,7 +815,7 @@ class DicomPane(QWidget):
         from .. import icons
         from ..viz.menus import popup_menu
 
-        menu = popup_menu(self.more_button)
+        menu = popup_menu(self.more_button, transient=True)
         menu.addAction(icons.icon("copy"), "Copy the header as text").triggered.connect(
             lambda: _copy(self.text_copy()))
         menu.addAction(icons.icon("export"), "Save as text...").triggered.connect(

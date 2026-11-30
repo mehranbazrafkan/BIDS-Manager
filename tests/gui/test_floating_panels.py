@@ -16,6 +16,7 @@ import time
 
 import pandas as pd
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, Qt
 from PyQt6.QtWidgets import QApplication
 
@@ -137,11 +138,11 @@ def test_a_right_click_menu_stays_open_on_a_row_not_selected(qtbot, window) -> N
         rect = conv._table.visualRect(conv._model.index(row, 3))
         conv._on_table_menu(rect.center())
         menu = conv._table_menu
-        qtbot.addWidget(menu)
         _settle(qtbot, 200)
         assert menu.isVisible(), f"row {row}: the menu closed by itself"
         assert conv._properties._row == row, "Properties follows the right-click"
         menu.close()
+        qtbot.waitUntil(lambda m=menu: sip.isdeleted(m), timeout=2000)  # one per right-click
 
 
 def test_the_log_has_one_header_and_its_buttons_travel_with_it(qtbot, window) -> None:

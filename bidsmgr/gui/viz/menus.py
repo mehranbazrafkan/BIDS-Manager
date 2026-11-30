@@ -15,15 +15,16 @@ SLICE_MENU = (
 )
 
 
-def popup_menu(parent: QWidget) -> QMenu:
+def popup_menu(parent: QWidget, *, transient: bool = False) -> QMenu:
     """A rounded popup menu (the app's recipe). Every menu the viewer opens
     is built here, and every submenu through :func:`submenu`, so none can
-    come out with square corners."""
-    from ..combo_popup import round_menu
+    come out with square corners. ``transient``: built for one right-click,
+    deleted once it goes away (``combo_popup.delete_when_hidden``)."""
+    from ..combo_popup import delete_when_hidden, round_menu
 
     menu = QMenu(parent)
     round_menu(menu)
-    return menu
+    return delete_when_hidden(menu) if transient else menu
 
 
 def submenu(menu: QMenu, title: str) -> QMenu:
@@ -40,7 +41,7 @@ def viewer_context_menu(ctx, parent: QWidget, at: QPoint) -> None:
     if viewer is None:
         return
     manager = viewer.action_manager
-    menu = popup_menu(parent)
+    menu = popup_menu(parent, transient=True)
     for action_id in SLICE_MENU:
         if not action_id:
             menu.addSeparator()

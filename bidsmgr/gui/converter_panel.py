@@ -60,6 +60,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_chrome import run_modal
 from ..inventory.rebuild import InventoryVersionError
 from ..project import Project, ScanImported, StageCompleted
 from ..workers import ConvertWorker, MetadataWorker, ScanWorker, ValidateWorker
@@ -1409,7 +1410,7 @@ class ConverterPanel(QWidget):
         """Popup to toggle every column at once, with per-column notes."""
         from .column_manager_dialog import ColumnManagerDialog
         dlg = ColumnManagerDialog(dict(self._column_visible), self)
-        if dlg.exec() == dlg.DialogCode.Accepted:
+        if run_modal(dlg) == dlg.DialogCode.Accepted:
             self.set_columns_visible(dlg.result_visibility())
             if dlg.order_was_reset():
                 self.reset_column_order()
@@ -1462,7 +1463,7 @@ class ConverterPanel(QWidget):
             eyetrack=df is not None and "modality" in df.columns
             and bool((df["modality"].astype(str) == "eyetrack").any()),
         )
-        if not dlg.exec():
+        if not run_modal(dlg):
             return
         if self._model is not None:
             # Re-flow the saved dataset defaults into every inherited row.
@@ -2161,7 +2162,7 @@ class ConverterPanel(QWidget):
         convert = box.addButton("Convert", QMessageBox.ButtonRole.AcceptRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(convert)
-        box.exec()
+        run_modal(box)
         return box.clickedButton() is convert
 
     def start_convert(self, bids_parent: Path, *, n_jobs: Optional[int] = None) -> ConvertWorker:
@@ -2264,7 +2265,14 @@ class ConverterPanel(QWidget):
             if failed:
                 text += f"\n\n{failed} recording(s) could not be converted."
             msg.setText(text)
-        msg.exec()
+        # What the scan left out (stopped runs, by-products, uncorrected
+        # reconstructions) is not a failure, but a dataset without it must
+        # not look complete either: said under the result, with where the
+        # source files are.
+        note = summary.left_out_note() if summary is not None else ""
+        if note:
+            msg.setInformativeText(note)
+        run_modal(msg)
 
     # ------------------------------------------------------------------
     # Post-convert chain
@@ -2822,7 +2830,7 @@ class ConverterPanel(QWidget):
         from . import icons
         from .viz.menus import popup_menu
 
-        menu = popup_menu(parent)
+        menu = popup_menu(parent, transient=True)
         menu.setToolTipsVisible(True)
         if len(rows) == 1:
             dicom = self._dicom_header_action(menu, rows[0])
@@ -2914,8 +2922,7 @@ class ConverterPanel(QWidget):
         people = plan_renumber(self._model.dataframe(), rows, taken,
                                width=int(width) if width else None)
         dlg = RenumberDialog(people, taken, self)
-        self._renumber_dialog = dlg
-        if dlg.exec() != dlg.DialogCode.Accepted:
+        if run_modal(dlg) != dlg.DialogCode.Accepted:
             return None
         changed = apply_renumbering(self._model, dlg.mapping())
         self.log_message.emit(f"New subject numbers: {changed} row(s) changed")
@@ -2984,7 +2991,7 @@ class ConverterPanel(QWidget):
         from .bulk_edit_dialog import BulkEditDialog
         dlg = BulkEditDialog(self._model, rows, parent=self)
         with self._model.edit_group():
-            dlg.exec()
+            run_modal(dlg)
         # A removal applies row by row, so some rows can be left alone. Say
         # so: "24 rows changed" must never quietly mean "and 6 were not".
         skipped = dlg.skipped_count()
