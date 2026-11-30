@@ -17,7 +17,6 @@ and the spectrum run as jobs (QThread, never a pool: they end in scipy).
 from __future__ import annotations
 
 import logging
-import math
 from pathlib import Path
 from typing import Any, Optional
 
@@ -450,11 +449,12 @@ class SignalPresenter:
             src = self.source
             if src is not None:
                 self.qc_tracks.set_x_range(0.0, float(src.duration))
+                from ....viz.compute.meeg_qc import flagged_segments
+
                 res = self.quality_result()
-                step = float(res["segment_s"])
                 start = float(res.get("start_time", 0.0))
-                spans = [(float(t) - start, float(t) - start + step)
-                         for t, bad in zip(res["times"], res["flagged"]) if bad]
+                # Merged: overlapping (Gaussian) windows shade once.
+                spans = [(t - start, t - start + d) for t, d in flagged_segments(res)]
                 self.qc_tracks.set_regions(spans)
                 self.qc_tracks.set_window((tr.t0, min(tr.t0 + tr.width, src.duration)))
                 cursor = self.ctx.scene.cursor.time
@@ -542,12 +542,13 @@ class SignalPresenter:
         self._traces_holder.setVisible(not on)
 
     def _describe_qc_x(self, x: float) -> str:
+        from ....viz.compute.meeg_qc import window_at
+
         res = self.quality_result()
         if res is None:
             return f"{x:.1f} s"
-        step = float(res["segment_s"])
-        lo = (x // step) * step
-        return f"{lo:.1f} to {lo + step:.1f} s"
+        lo, hi = window_at(res, x)
+        return f"{lo:.1f} to {hi:.1f} s"
 
     def _qc_go_to(self, x: float) -> None:
         tr = self.ctx.scene.traces
@@ -560,12 +561,13 @@ class SignalPresenter:
         src = self.source
         if res is None or src is None:
             return
-        step = float(res["segment_s"])
-        start = math.floor(float(x) / step) * step
+        from ....viz.compute.meeg_qc import window_at
+
+        start, end = window_at(res, x)
         self._run_ui("traces.go_to", channel=channel, onset=float(src.start_time) + start,
-                     duration=step)
+                     duration=end - start)
         self.viewer.status_message.emit(
-            f"{channel}, {start:.1f} to {start + step:.1f} s (outlined on the traces)")
+            f"{channel}, {start:.1f} to {end:.1f} s (outlined on the traces)")
 
     def _qc_area(self) -> Optional[tuple[int, int]]:
         """The QC plots' left and right edges: the traces' plot area, its

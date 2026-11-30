@@ -105,7 +105,7 @@ class TestDescribeBeats:
 
     def test_rate_over_time(self):
         b = describe_beats(np.arange(0.25, 30, 1.0), "ECG")
-        rates = rate_over_time(b, [0, 10, 20, 30, 40])
+        rates = rate_over_time(b, [5, 15, 25, 35])
         assert np.allclose(rates[:3], 60.0)
         assert np.isnan(rates[3]), "no beats near the last segment"
 
@@ -113,7 +113,7 @@ class TestDescribeBeats:
         """Two-second segments hold two or three beats: the rate comes from
         the beats around each one, not from its own few."""
         b = describe_beats(_regular_beats(64.0, seed=4, jitter=0.15), "ECG")
-        rates = rate_over_time(b, np.arange(0, SECONDS + 1, 2.0))
+        rates = rate_over_time(b, np.arange(1.0, SECONDS, 2.0))
         inside = rates[np.isfinite(rates)]
         assert inside.size > 50
         assert inside.min() > 58 and inside.max() < 71
@@ -123,7 +123,7 @@ class TestDescribeBeats:
         del times[20]                  # a missed beat: one interval of 2 s
         times += [30.55, 40.52]        # two extra: intervals of 0.05 s
         b = describe_beats(np.sort(times), "ECG")
-        rates = rate_over_time(b, np.arange(0, 61, 2.0))
+        rates = rate_over_time(b, np.arange(1.0, 60.0, 2.0))
         assert np.allclose(rates[np.isfinite(rates)], 60.0)
 
 
@@ -183,10 +183,11 @@ class TestBlinks:
 
     def test_the_rate_over_time_is_counted_around_each_segment(self):
         times = np.arange(2.0, SECONDS, 4.0)          # 15 per minute
-        rates = events_per_minute(times, np.arange(0, SECONDS + 1, 2.0))
+        centres = np.arange(1.0, SECONDS, 2.0)
+        rates = events_per_minute(times, centres, SECONDS)
         assert rates.size == 60
         assert np.all((rates > 12) & (rates < 18)), "steady, also at the ends"
-        quiet = events_per_minute(times[times < 60], np.arange(0, SECONDS + 1, 2.0))
+        quiet = events_per_minute(times[times < 60], centres, SECONDS)
         assert quiet[-1] == 0 and quiet[0] > 12
 
     def test_no_eog_channel(self):

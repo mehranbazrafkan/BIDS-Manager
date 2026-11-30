@@ -61,6 +61,8 @@ Qt-free. Runs on a worker: it reads every sample of every data channel.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -83,6 +85,9 @@ SLOPE_WINDOW_S = 4.0
 #: MaxFilter logs looked at beside a recording: at most this many, this large.
 MAXFILTER_LOGS = 50
 MAXFILTER_LOG_BYTES = 5_000_000
+#: Windows read from each recording for the SNR against the empty room, at
+#: most (spread evenly; SLOPE_WINDOW_S each).
+SNR_WINDOWS = 60
 #: Segments the channel correlations are measured in, at most (spread
 #: evenly over the recording).
 CORRELATION_SEGMENTS = 120
@@ -211,9 +216,14 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
     picks = wanted or picks
     sfreq = float(src.sfreq)
     seg = max(8, int(round(s.segment_s * sfreq)))
-    n_seg = int(src.n_times // seg)
+    # Rectangular: segments side by side. Gaussian: windows of the same
+    # length every half segment, so an event on an edge has one centred on it.
+    gaussian = s.window == "gaussian"
+    hop = seg // 2 if gaussian else seg
+    n_seg = int((src.n_times - seg) // hop + 1) if src.n_times >= seg else 0
     if n_seg < 3:
         raise ValueError(f"the recording is too short for {s.segment_s:g} s segments")
+    weights = _gaussian_weights(seg) if gaussian else None
     freqs = np.fft.rfftfreq(seg, 1.0 / sfreq)
     window = np.hanning(seg).astype(np.float32)
     lo_band, hi_band = sorted((float(s.muscle_low), float(s.muscle_high)))
@@ -252,18 +262,22 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
     slope_sum: Optional[np.ndarray] = None
     slope_count = 0
     slope_left: Optional[np.ndarray] = None
+    consumed = 0                      # samples the slope has read
     for c0 in range(0, n_seg, chunk):
         if cancel is not None and getattr(cancel, "cancelled", False):
             raise RuntimeError("cancelled")
         c1 = min(n_seg, c0 + chunk)
-        a0, a1 = c0 * seg, c1 * seg
+        a0, a1 = c0 * hop, (c1 - 1) * hop + seg
         r0, r1 = max(0, a0 - pad), min(int(src.n_times), a1 + pad)
         x = src.read(picks, r0, r1)
         if projector is not None:
             # x - U (U^T x): a few vectors, never the channels-squared matrix.
             x -= projector @ (projector.T @ x)
         if slope_ok:
-            unfiltered = np.nan_to_num(x[:, a0 - r0:a1 - r0])
+            # Each sample once: overlapping windows read some twice.
+            fresh = max(a0, consumed)
+            unfiltered = np.nan_to_num(x[:, fresh - r0:a1 - r0])
+            consumed = a1
             if slope_left is not None:
                 unfiltered = np.concatenate([slope_left, unfiltered], axis=1)
             whole = unfiltered.shape[1] // slope_len * slope_len
@@ -282,9 +296,16 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         gaps = bool(mask is not None and mask.shape == x.shape and mask.any())
         if gaps:
             x[mask] = np.nan
-        segs = x.reshape(n, c1 - c0, seg)
+        if hop == seg:
+            segs = x.reshape(n, c1 - c0, seg)
+        else:
+            segs = np.lib.stride_tricks.sliding_window_view(x, seg, axis=1)[:, ::hop]
         cols = slice(c0, c1)
-        if gaps:
+        if weights is not None:
+            std[:, cols] = _weighted_std(segs, weights)
+            with np.errstate(invalid="ignore"):
+                ptp[:, cols] = np.nanmax(segs, axis=2) - np.nanmin(segs, axis=2)
+        elif gaps:
             with np.errstate(invalid="ignore"):
                 std[:, cols] = np.nanstd(segs, axis=2)
                 ptp[:, cols] = np.nanmax(segs, axis=2) - np.nanmin(segs, axis=2)
@@ -322,8 +343,16 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         line_db = 10.0 * np.log10((mean_power[:, at].mean(axis=1) + 1e-30)
                                   / (np.median(mean_power[:, around], axis=1) + 1e-30))
     follows = np.nanmedian(corr, axis=1)
-    slopes = (_slopes(slope_sum / slope_count, sfreq, slope_len, s, line_freq)
-              if slope_ok and slope_count else None)
+    slopes = None
+    slope_method, slope_note = "", ""
+    if slope_ok and slope_count:
+        mean_power = slope_sum / slope_count
+        if s.slope_method == "specparam":
+            slopes, slope_note = _specparam_slopes(mean_power, sfreq, slope_len, s, line_freq)
+            slope_method = "specparam" if slopes is not None else ""
+        if slopes is None:
+            slopes = _slopes(mean_power, sfreq, slope_len, s, line_freq)
+            slope_method = "linear"
 
     quiet_std = np.nanpercentile(std, QUIET_PERCENTILE, axis=1)
     quiet_ptp = np.nanpercentile(ptp, QUIET_PERCENTILE, axis=1)
@@ -434,7 +463,7 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
                          and np.isfinite(slopes[1][k]) else None),
         })
 
-    times = src.start_time + np.arange(n_seg) * (seg / sfreq)
+    times = src.start_time + np.arange(n_seg) * (hop / sfreq)
     parts = []
     for t, info in per_type.items():
         rows = by_type[t]
@@ -444,12 +473,16 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
                      f"{counted['uncorrelated']} uncorrelated, {counted['line noise']} with "
                      f"line noise of {info['n']}")
     n_flag = int(flagged.sum())
-    summary = ("; ".join(parts) + f". {n_flag} of {n_seg} segments flagged "
+    # The time covered: overlapping windows counted once.
+    covered = sum(d for _t, d in flagged_segments(
+        {"segment_s": seg / sfreq, "times": times, "flagged": flagged}))
+    word = "windows" if gaussian else "segments"
+    summary = ("; ".join(parts) + f". {n_flag} of {n_seg} {word} flagged "
                # Non-breaking spaces: a wrapped title never parts a number
                # from its unit.
-               f"({100.0 * n_flag / n_seg:.0f}\u00a0%, {n_flag * seg / sfreq:.0f}\u00a0s)")
-    edges = np.arange(n_seg + 1) * (seg / sfreq)
-    extra = _recording_level(src, s, channels, edges)
+               f"({100.0 * n_flag / n_seg:.0f}\u00a0%, {covered:.0f}\u00a0s)")
+    centres = (np.arange(n_seg) * hop + seg / 2.0) / sfreq
+    extra = _recording_level(src, s, channels, centres)
     heart = extra.get("heart")
     if heart and heart.get("believed"):
         summary += f". Heart {heart['rate_bpm']:.0f} bpm, {heart['note']}"
@@ -457,11 +490,16 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         summary += f". {heart['note'][0].upper()}{heart['note'][1:]}"
     if extra.get("blinks"):
         summary += f"; {extra['blinks']['per_minute']:.0f} blinks per minute"
+    room = extra.get("empty_room") or {}
+    if room.get("median_db"):
+        summary += "; SNR over the empty room " + ", ".join(
+            f"{type_label(t)} {v:.0f}\u00a0dB" for t, v in room["median_db"].items())
     if (extra.get("head") or {}).get("far"):
         summary += f"; the head {extra['head']['mean_mm']:.0f} mm from the sensors, far"
     return {
         **extra,
-        "segment_s": seg / sfreq, "times": times, "flagged": flagged,
+        "segment_s": seg / sfreq, "step_s": hop / sfreq, "window": s.window,
+        "times": times, "flagged": flagged,
         "segment_reasons": reasons_seg, "segment_kinds": kinds_seg, "types": per_type,
         "channels": channels,
         "suggested_bads": [c["name"] for c in channels
@@ -470,8 +508,91 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         "summary": summary, "help": HELP,
         "line_freq": float(line_freq) if line is not None else None,
         "muscle_checked": muscle_ok, "settings": s.model_dump(),
+        "slope_method": slope_method, "slope_note": slope_note,
         "start_time": float(src.start_time),
     }
+
+
+def _spectral_model():
+    """specparam's model class and how to read a fit, else fooof's (its
+    predecessor, the same model), else None."""
+    try:
+        from specparam import SpectralModel
+
+        def read(model):
+            return (float(model.get_params("aperiodic", "exponent")),
+                    float(model.get_metrics("gof_rsquared")))
+
+        return lambda: SpectralModel(aperiodic_mode="fixed", max_n_peaks=6, verbose=False), read
+    except ImportError:
+        pass
+    try:
+        from fooof import FOOOF
+
+        def read(model):
+            return (float(model.get_params("aperiodic_params", "exponent")),
+                    float(model.r_squared_))
+
+        return lambda: FOOOF(aperiodic_mode="fixed", max_n_peaks=6, verbose=False), read
+    except ImportError:
+        return None
+
+
+def _specparam_slopes(power: np.ndarray, sfreq: float, length: int, s, line_freq) -> tuple:
+    """Per channel, specparam's aperiodic exponent and its fit's R squared
+    between the settings' limits, line-frequency bins bridged in log power
+    (a mains peak is not the brain's). ``(None, why)`` when neither specparam
+    nor fooof is installed."""
+    found = _spectral_model()
+    if found is None:
+        return None, ("specparam is not installed, so the exponents are the straight-line "
+                      "fit's (pip install specparam)")
+    make, read = found
+    freqs = np.fft.rfftfreq(length, 1.0 / sfreq)
+    lo, hi = float(s.slope_low_hz), float(s.slope_high_hz)
+    keep = (freqs >= lo) & (freqs <= hi)
+    f = freqs[keep]
+    logs = np.log10(power[:, keep] + 1e-300)
+    if line_freq:
+        line = np.zeros(f.size, dtype=bool)
+        for k in range(1, int(hi // float(line_freq)) + 1):
+            line |= np.abs(f - k * float(line_freq)) <= 2.0
+        if line.any() and (~line).sum() >= 2:
+            for row in logs:
+                row[line] = np.interp(f[line], f[~line], row[~line])
+    exponent = np.full(power.shape[0], np.nan)
+    r2 = np.full(power.shape[0], np.nan)
+    for k, row in enumerate(logs):
+        model = make()
+        try:
+            model.fit(f, 10.0 ** row, [lo, hi])
+            exponent[k], r2[k] = read(model)
+        except Exception:  # noqa: BLE001 - a channel the model cannot fit stays empty
+            continue
+    return (exponent, r2), ""
+
+
+def _gaussian_weights(length: int) -> np.ndarray:
+    """A Gaussian over ``length`` samples, standard deviation a quarter of it."""
+    k = np.arange(length) - (length - 1) / 2.0
+    w = np.exp(-0.5 * (k / (length / 4.0)) ** 2)
+    return w / w.sum()
+
+
+def _weighted_std(segs: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """The standard deviation of each window (last axis) under weights ``w``
+    (summing to 1); samples in a gap (NaN) left out and the rest re-weighted."""
+    valid = np.isfinite(segs)
+    if valid.all():
+        mean = segs @ w
+        return np.sqrt(np.maximum(((segs - mean[..., None]) ** 2) @ w, 0.0))
+    ww = np.where(valid, w, 0.0)
+    total = ww.sum(axis=-1)
+    x = np.where(valid, segs, 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = (x * ww).sum(axis=-1) / total
+        var = (((x - mean[..., None]) ** 2) * ww).sum(axis=-1) / total
+    return np.where(total > 0, np.sqrt(np.maximum(var, 0.0)), np.nan)
 
 
 def _slopes(power: np.ndarray, sfreq: float, length: int, s, line_freq) -> tuple:
@@ -498,13 +619,14 @@ def _slopes(power: np.ndarray, sfreq: float, length: int, s, line_freq) -> tuple
     return -slope, r2
 
 
-def _recording_level(src, s, channels: list, edges: np.ndarray) -> dict:
+def _recording_level(src, s, channels: list, centres: np.ndarray) -> dict:
     """What the QC says about the whole recording besides its channels and
     segments: heartbeats and blinks, how far the head is from the sensors,
     and the bad channels MaxFilter's log names. Each part is left out when
     the recording cannot say (no raw, no magnetometers, no digitised head, no
     log); a part that fails is said, never fatal."""
-    out: dict = {"heart": None, "blinks": None, "head": None, "maxfilter_bads": None}
+    out: dict = {"heart": None, "blinks": None, "head": None, "maxfilter_bads": None,
+                 "empty_room": None}
     raw = getattr(src, "raw", None)
     by_name = {c["name"]: c for c in channels}
     if raw is not None and s.heart:
@@ -515,7 +637,7 @@ def _recording_level(src, s, channels: list, edges: np.ndarray) -> dict:
         try:
             found = find_heart(raw)
             chosen = found.chosen
-            rate = rate_over_time(chosen, edges) if chosen else None
+            rate = rate_over_time(chosen, centres) if chosen else None
             # The range is the rate over time's (5th to 95th percentile), not
             # the single intervals': one missed beat is not a rate of 30.
             steady = rate[np.isfinite(rate)] if rate is not None else np.zeros(0)
@@ -542,7 +664,9 @@ def _recording_level(src, s, channels: list, edges: np.ndarray) -> dict:
             if eyes is not None:
                 out["blinks"] = {"channels": list(eyes.channels), "times": eyes.times,
                                  "per_minute": eyes.per_minute,
-                                 "rate": events_per_minute(eyes.times, edges)}
+                                 "rate": events_per_minute(
+                                     eyes.times, centres,
+                                     duration=float(src.n_times) / float(src.sfreq))}
         except Exception as exc:  # noqa: BLE001 - a measure that cannot run is said
             out["heart"] = {"note": f"heartbeats not measured: {exc}", "believed": False,
                             "source": "", "rate_bpm": None, "rate": None,
@@ -550,7 +674,136 @@ def _recording_level(src, s, channels: list, edges: np.ndarray) -> dict:
     if raw is not None:
         out["head"] = _head(raw, s, by_name)
         out["maxfilter_bads"] = _maxfilter_bads(getattr(src, "path", None), by_name)
+        if s.snr:
+            try:
+                out["empty_room"] = _against_empty_room(src, s, by_name)
+            except Exception as exc:  # noqa: BLE001 - a measure that cannot run is said
+                out["empty_room"] = {"note": f"not compared with the empty room: {exc}",
+                                     "name": "", "how": "", "median_db": {}}
     return out
+
+
+def empty_room_for(path) -> tuple[Optional[Path], str]:
+    """The empty-room recording to compare ``path`` with, and how it was
+    found: the sidecar's ``AssociatedEmptyRoom`` (a ``bids::`` URI or a path
+    from the dataset root), else an empty-room FIF in the same folder (by
+    the name rule the scan uses), the nearest in recording date when there
+    are several. ``(None, "")`` when there is none, or when ``path`` is
+    itself an empty room."""
+    import json
+
+    from ...recording_meta.meg_header import _EMPTY_ROOM_NAME
+
+    if path is None:
+        return None, ""
+    p = Path(path)
+    if _EMPTY_ROOM_NAME.search(p.stem.replace("_", " ")):
+        return None, ""
+    stem = re.sub(r"_split-\d+", "", p.name.split(".")[0])
+    sidecar = p.with_name(stem + ".json")
+    root = next((d for d in p.parents if (d / "dataset_description.json").is_file()), None)
+    if sidecar.is_file():
+        try:
+            linked = json.loads(sidecar.read_text(encoding="utf-8-sig")).get("AssociatedEmptyRoom")
+        except (OSError, ValueError):
+            linked = None
+        if isinstance(linked, list):
+            linked = linked[0] if linked else None
+        if isinstance(linked, str) and linked.strip():
+            text = linked.strip()
+            body = text[len("bids::"):] if text.startswith("bids::") else text
+            for base in ([root] if root is not None else []) + [p.parent]:
+                candidate = base / body
+                if candidate.exists():
+                    return candidate, "AssociatedEmptyRoom"
+    if root is not None:
+        return None, ""            # in a dataset, only a stated link counts
+    rooms = [q for q in p.parent.iterdir()
+             if q != p and q.suffix.lower() == ".fif" and q.is_file()
+             and _EMPTY_ROOM_NAME.search(q.stem.replace("_", " "))]
+    if not rooms:
+        return None, ""
+    if len(rooms) > 1:
+        rooms.sort(key=lambda q: abs(_measured(q) - _measured(p)))
+    return rooms[0], "the empty-room recording in the same folder"
+
+
+def _measured(path) -> float:
+    """A recording's measurement time in seconds (inf when unknown)."""
+    from ...util.recordings import open_recording
+
+    try:
+        when = open_recording(path, preload=False).info.get("meas_date")
+        return when.timestamp() if when is not None else float("inf")
+    except Exception:  # noqa: BLE001
+        return float("inf")
+
+
+def _welch(read, picks, n_times: int, sfreq: float, projector, low: float, high: float):
+    """Each channel's mean power density between ``low`` and ``high`` Hz,
+    from up to SNR_WINDOWS Hann windows of SLOPE_WINDOW_S spread evenly."""
+    length = int(SLOPE_WINDOW_S * sfreq)
+    if n_times < length:
+        return None
+    starts = np.unique(np.linspace(0, n_times - length,
+                                   min(SNR_WINDOWS, n_times // length)).astype(int))
+    taper = np.hanning(length)
+    freqs = np.fft.rfftfreq(length, 1.0 / sfreq)
+    band = (freqs >= low) & (freqs <= high)
+    if not band.any():
+        return None
+    total = np.zeros((len(picks), int(band.sum())))
+    for a in starts:
+        x = np.nan_to_num(read(picks, int(a), int(a) + length))
+        if projector is not None:
+            x -= projector @ (projector.T @ x)
+        x -= x.mean(axis=1, keepdims=True)
+        total += (np.abs(np.fft.rfft(x * taper, axis=1)) ** 2)[:, band]
+    # Density: the same scale whatever either recording's sampling rate.
+    return total.mean(axis=1) / (starts.size * sfreq * float((taper ** 2).sum()))
+
+
+def _against_empty_room(src, s, by_name: dict) -> Optional[dict]:
+    """Each MEG channel's power over the empty room's (dB), and the median
+    per type; None without an empty room."""
+    from ...util.recordings import open_recording
+
+    room_path, how = empty_room_for(getattr(src, "path", None))
+    if room_path is None:
+        return None
+    room = open_recording(room_path, preload=False)
+    names = [n for n, c in by_name.items() if c["type"] in ("mag", "grad")
+             and n in room.ch_names]
+    if not names:
+        return None
+    low, high = sorted((float(s.snr_low_hz), float(s.snr_high_hz)))
+    projector = _projector(src, names) if s.apply_proj else None
+    mine = _welch(src.read, [src.ch_names.index(n) for n in names], int(src.n_times),
+                  float(src.sfreq), projector, low, high)
+
+    def read_room(picks, a, b):
+        return np.asarray(room.get_data(picks=picks, start=a, stop=b), dtype=np.float64)
+
+    sfreq_room = float(room.info["sfreq"])
+    theirs = _welch(read_room, [room.ch_names.index(n) for n in names], int(room.n_times),
+                    sfreq_room, projector, low, high)
+    if mine is None or theirs is None:
+        return None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        snr = 10.0 * np.log10(mine / theirs)
+    per_type: dict[str, list] = {}
+    for name, value in zip(names, snr):
+        if np.isfinite(value):
+            by_name[name]["snr_db"] = float(value)
+            per_type.setdefault(by_name[name]["type"], []).append(float(value))
+    processed = [bool(getattr(r, "info", {}).get("proc_history")) for r in (src.raw, room)]
+    note = ""
+    if processed[0] != processed[1]:
+        note = ("processed differently: " + ("the recording" if processed[0] else "the empty room")
+                + " went through MaxFilter, the other did not")
+    return {"name": room_path.name, "how": how, "note": note,
+            "band": (low, high),
+            "median_db": {t: float(np.median(v)) for t, v in per_type.items()}}
 
 
 def _head(raw, s, by_name: dict) -> Optional[dict]:
@@ -585,8 +838,6 @@ def _maxfilter_bads(path, by_name: dict) -> Optional[list]:
     output (``task_click_tsss.txt`` for ``task_click.fif``)."""
     if path is None:
         return None
-    from pathlib import Path
-
     from ...recording_meta.meg_header import parse_maxfilter_log
 
     p = Path(path)
@@ -618,8 +869,6 @@ def _maxfilter_bads(path, by_name: dict) -> Optional[list]:
 
 def _log_names(text: str, name: str) -> bool:
     """Whether a MaxFilter log read or wrote the file ``name``."""
-    import re
-
     for match in re.finditer(r"(?:Opened|result) FIFF file\s+(\S+)", text[:20000]):
         if match.group(1).replace("\\", "/").rsplit("/", 1)[-1] == name:
             return True
@@ -667,10 +916,13 @@ def tracks(result: dict, metrics=("off", "muscle"), types=None) -> list[dict]:
     time axis (seconds from its start): one per chosen metric and channel
     type, never a metric of two types on one axis. ``types`` None: all."""
     s = result.get("settings") or {}
-    step = float(result["segment_s"])
+    seg = float(result["segment_s"])
+    # The windows' spacing: the segment length, or half of it (Gaussian).
+    step = float(result.get("step_s", seg))
     start = float(result.get("start_time", 0.0))
-    x = np.asarray(result["times"], dtype=float) - start + step / 2.0
+    x = np.asarray(result["times"], dtype=float) - start + seg / 2.0
     meta = {m[0]: m for m in METRICS}
+    word = "windows" if result.get("window") == "gaussian" else "segments"
     out = []
     for metric in metrics:
         if metric not in meta:
@@ -696,7 +948,7 @@ def tracks(result: dict, metrics=("off", "muscle"), types=None) -> list[dict]:
                 track.update(ys=[share], rule=limit,
                              y_range=(0.0, max(float(np.nanmax(share)) if share.size else 0.0,
                                                limit * 1.2) * 1.05),
-                             summary=(f"{flagged.size} segments flagged, at most "
+                             summary=(f"{flagged.size} {word} flagged, at most "
                                       f"{float(np.nanmax(share)) if share.size else 0:.0f} % "
                                       f"of {info['n']} channels off"))
             elif metric == "muscle":
@@ -769,20 +1021,33 @@ def bad_label(kinds: set) -> str:
 
 
 def flagged_segments(result: dict) -> list[tuple[float, float]]:
-    """``(onset, duration)`` of every flagged segment, neighbours merged."""
+    """``(onset, duration)`` of every flagged segment, neighbours and
+    overlapping windows merged."""
     out: list[list[float]] = []
-    step = float(result["segment_s"])
+    length = float(result["segment_s"])
     for t, bad in zip(result["times"], result["flagged"]):
         if not bad:
             continue
-        if out and abs(out[-1][0] + out[-1][1] - t) < 1e-9:
-            out[-1][1] += step
+        t = float(t)
+        if out and t <= out[-1][0] + out[-1][1] + 1e-9:
+            out[-1][1] = max(out[-1][1], t + length - out[-1][0])
         else:
-            out.append([float(t), step])
+            out.append([t, length])
     return [(a, b) for a, b in out]
+
+
+def window_at(result: dict, x: float) -> tuple[float, float]:
+    """The window whose centre is nearest ``x`` (seconds from the start of
+    the recording, as the QC plots' axis): ``(start, end)`` in the same
+    seconds. Rectangular: the segment ``x`` falls in."""
+    length = float(result["segment_s"])
+    step = float(result.get("step_s", length))
+    n = len(result["times"])
+    k = int(np.clip(np.floor((float(x) - length / 2.0) / step + 0.5), 0, max(n - 1, 0)))
+    return k * step, k * step + length
 
 
 __all__ = ["DATA_TYPES", "HELP", "METRICS", "METRIC_IDS", "RECORDING_METRICS", "TYPE_LABELS",
            "qc_events",
            "bad_label",
-           "flagged_segments", "quality", "tracks", "type_label"]
+           "flagged_segments", "quality", "tracks", "type_label", "window_at"]

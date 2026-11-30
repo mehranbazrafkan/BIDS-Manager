@@ -2486,16 +2486,19 @@ _MEEG: dict[str, Explanation] = {
             "the recording; a straight line is fitted to log10 power against log10 "
             "frequency between 0.5 and 40 Hz (settings), leaving out 2 Hz around the line "
             "frequency and its harmonics. The exponent is minus its slope; the report also "
-            "keeps the fit's R squared."),
+            "keeps the fit's R squared. The slope method setting offers specparam's "
+            "aperiodic exponent instead (needs the specparam package): the spectrum's peaks "
+            "are fitted apart from the aperiodic part, line-frequency bins bridged."),
         reading=(
             "Compare a channel with its type: one far flatter is often dominated by sensor "
             "noise, one far steeper by drifts or movement. Values of about 1 to 2 are common "
             "for brain signals; the exponent also changes with age, state and task."),
         causes="Sensor noise flattens; drifts, movement and sweat steepen.",
         caveats=(
-            "A straight-line fit: a strong alpha peak inside the range pulls it. The "
-            "specparam method, which separates peaks from the aperiodic part, is the "
-            "reference for research use."),
+            "The straight line is pulled by a strong rhythm inside the range (alpha, beta); "
+            "specparam is not. On the 2025 click task the two agreed in median (1.29 for "
+            "magnetometers) and per channel (r 0.87 to 0.89). For research use specparam "
+            "is the reference."),
         references=(_DONOGHUE, _GAO),
     ),
     "meeg.cardiac": Explanation(
@@ -2538,6 +2541,34 @@ _MEEG: dict[str, Explanation] = {
             "The head points are the scalp, not the brain, and their density varies: few "
             "points over a region place it further than it is. The head's position at the "
             "start of the recording only."),
+        references=(_GROSS,),
+    ),
+    "meeg.snr": Explanation(
+        title="SNR over the empty room",
+        short=("The channel's power over the same channel's in the empty-room recording, "
+               "in dB, between 1 and 40 Hz. Higher means more of the signal is the participant."),
+        measures=(
+            "How far the recording rises above what the sensors and the room give with "
+            "nobody in it: the brain, the body and movement against sensor and "
+            "environmental noise."),
+        computed=(
+            "The empty room the recording's AssociatedEmptyRoom names, else an empty-room "
+            "recording in the same folder (outside a dataset), the nearest in date. From "
+            "up to 60 Hann windows of 4 s spread over each recording, with the recording's "
+            "SSP projectors applied to both, the mean power density in the band (settings) "
+            "per channel; the SNR is 10 log10 of the recording's over the empty room's. "
+            "MEG channels only, matched by name."),
+        reading=(
+            "Compare channels and recordings of one system: a channel far below its type "
+            "sees mostly noise; a recording low throughout may have the head far from the "
+            "sensors or a noisy day. The median per type is given for the recording."),
+        causes=(
+            "Head position, the participant's state and movement, magnetic contamination "
+            "(dental work, implants), and on the other side the room's noise that day."),
+        caveats=(
+            "Compare like with like: a recording that went through MaxFilter against an "
+            "empty room that did not (or the reverse) is not a fair ratio, and the report "
+            "says so. An empty room from another day measures that day's room."),
         references=(_GROSS,),
     ),
     "meeg.maxfilter": Explanation(

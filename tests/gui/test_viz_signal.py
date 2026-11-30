@@ -1419,6 +1419,45 @@ class TestQualityCheck:
         tr = viewer.scene.traces
         assert 5 <= len(shown) <= 4 * tr.width, "about one line per beat, and the blinks"
 
+    def test_the_report_compares_with_the_empty_room(self, qtbot, heart_rec):
+        rng = np.random.default_rng(5)
+        info = mne.create_info([f"MEG{k:04d}" for k in range(12)], 500.0, "mag", verbose=False)
+        room = heart_rec.with_name("sub-01_task-noise_meg.fif")
+        mne.io.RawArray(2e-15 * rng.normal(0, 1, (12, 30000)), info, verbose=False).save(
+            str(room), verbose=False)
+        viewer, p = self._checked(qtbot, heart_rec)
+        dlg = p.show_quality_report()
+        qtbot.addWidget(dlg)
+        rows = {dlg.recording.item(r, 0).text(): (dlg.recording.item(r, 1).text(),
+                                                   dlg.recording.item(r, 2).text())
+                for r in range(dlg.recording.rowCount())}
+        value, how = rows["SNR over the empty room"]
+        assert value.startswith("magnetometers +") and value.endswith("dB")
+        assert how.startswith("against sub-01_task-noise_meg.fif (the empty-room recording "
+                              "in the same folder)")
+        table = dlg.channels
+        assert not table.isColumnHidden(_column(table, "SNR over empty room (dB)"))
+
+    def test_overlapping_windows_are_named_windows(self, qtbot, noisy_rec):
+        viewer = _load_signal(qtbot, _open(qtbot, _viewer(qtbot), noisy_rec, noisy_rec.parent))
+        viewer.ctx.settings.meeg_qc.window = "gaussian"
+        viewer.trigger("traces.quality")
+        p = viewer.presenter
+        qtbot.waitUntil(lambda: p.quality_result() is not None, timeout=20_000)
+        res = p.quality_result()
+        assert res["window"] == "gaussian" and res["step_s"] == pytest.approx(1.0)
+        dlg = p.show_quality_report()
+        qtbot.addWidget(dlg)
+        assert dlg.tabs.tabText(1).startswith("Windows (")
+        assert dlg.mark_flagged.text().endswith("flagged windows bad")
+        from bidsmgr.viz.commands.signal import bad_spans
+
+        dlg.mark_flagged.click()
+        viewer.qstore.flush()
+        spans = bad_spans(viewer.store)
+        assert spans and all(a.onset + a.duration < b.onset for a, b in zip(spans, spans[1:])), \
+            "overlapping windows marked as separate, non-overlapping stretches"
+
     def test_an_eeg_recording_has_no_recording_tab(self, qtbot, noisy_rec):
         viewer, p = self._checked(qtbot, noisy_rec)
         dlg = p.show_quality_report()

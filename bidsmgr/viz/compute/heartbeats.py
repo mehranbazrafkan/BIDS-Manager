@@ -217,16 +217,15 @@ def blinks(raw) -> Optional[Blinks]:
                   per_minute=float(len(times) / minutes) if minutes > 0 else 0.0)
 
 
-def rate_over_time(beats: Beats, edges, window_s: float = RATE_WINDOW_S) -> np.ndarray:
-    """The heart rate around each segment (``edges`` in seconds, n+1): the
+def rate_over_time(beats: Beats, centres, window_s: float = RATE_WINDOW_S) -> np.ndarray:
+    """The heart rate around each segment (``centres`` in seconds): the
     median of the beat-to-beat intervals whose middle is within ``window_s``
-    / 2 of the segment's centre, intervals no heart beats at (a missed or an
+    / 2 of the centre, intervals no heart beats at (a missed or an
     extra beat) left out. NaN where fewer than three remain. A segment of a
     few seconds holds two or three beats, too few for a rate of its own:
     measured on the 2025 click task, 2 s segments alone swung between 47 and
     101 bpm around a steady 64."""
-    edges = np.asarray(edges, dtype=float)
-    centres = (edges[:-1] + edges[1:]) / 2.0
+    centres = np.asarray(centres, dtype=float)
     out = np.full(centres.size, np.nan)
     t = np.asarray(beats.times, dtype=float)
     if t.size < 2:
@@ -245,17 +244,15 @@ def rate_over_time(beats: Beats, edges, window_s: float = RATE_WINDOW_S) -> np.n
     return out
 
 
-def events_per_minute(times, edges, window_s: float = BLINK_WINDOW_S,
-                      duration: float | None = None) -> np.ndarray:
-    """Events (blinks) per minute around each segment: those within
-    ``window_s`` / 2 of its centre, over the part of that window inside the
-    recording (``duration``, else the last edge)."""
-    edges = np.asarray(edges, dtype=float)
-    centres = (edges[:-1] + edges[1:]) / 2.0
+def events_per_minute(times, centres, duration: float,
+                      window_s: float = BLINK_WINDOW_S) -> np.ndarray:
+    """Events (blinks) per minute around each segment centre: those within
+    ``window_s`` / 2 of it, over the part of that window inside the
+    recording (0 to ``duration`` seconds)."""
+    centres = np.asarray(centres, dtype=float)
     t = np.sort(np.asarray(times, dtype=float))
-    end = float(edges[-1] if duration is None else duration)
-    lo = np.maximum(centres - window_s / 2.0, float(edges[0]))
-    hi = np.minimum(centres + window_s / 2.0, end)
+    lo = np.maximum(centres - window_s / 2.0, 0.0)
+    hi = np.minimum(centres + window_s / 2.0, float(duration))
     counts = np.searchsorted(t, hi, side="right") - np.searchsorted(t, lo, side="left")
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(hi > lo, counts / ((hi - lo) / 60.0), np.nan)

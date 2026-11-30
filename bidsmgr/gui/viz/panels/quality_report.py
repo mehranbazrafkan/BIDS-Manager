@@ -22,7 +22,10 @@ _VERDICT = {"noisy": "Noisy", "flat": "Flat", "uncorrelated": "Uncorrelated",
             "line noise": "Line noise"}
 #: The explanation (``qc.explain``) each row of "The recording" carries.
 _RECORDING_HELP = {"Heart rate": "plot.meeg.heart", "Blinks": "plot.meeg.blinks",
-                   "Head to sensors": "meeg.head", "MaxFilter's bad channels": "meeg.maxfilter"}
+                   "Head to sensors": "meeg.head", "MaxFilter's bad channels": "meeg.maxfilter",
+                   "SNR over the empty room": "meeg.snr"}
+#: How a channel type is named in a value.
+_LABEL = {"mag": "magnetometers", "grad": "gradiometers"}
 
 
 def _hover(key: str) -> str:
@@ -64,6 +67,10 @@ class QualityReport(QDialog):
                          "frequency (PowerLineFrequency).")
         if result.get("projected"):
             notes.append("The recording's SSP projectors were applied first.")
+        if result.get("slope_method") == "specparam":
+            notes.append("Spectral exponents from specparam's aperiodic fit.")
+        if result.get("slope_note"):
+            notes.append(result["slope_note"][0].upper() + result["slope_note"][1:] + ".")
         how = QLabel(" ".join([HELP["channels"], HELP["reading"], *notes]))
         how.setObjectName("dialog-subtitle")
         how.setWordWrap(True)
@@ -73,7 +80,10 @@ class QualityReport(QDialog):
         self.segments = self._segment_table(result)
         self.tabs.addTab(self.channels, f"Channels ({len(result['suggested_bads'])} suggested)")
         flagged = int(sum(bool(v) for v in result["flagged"]))
-        self.tabs.addTab(self.segments, f"Segments ({flagged} flagged)")
+        # Overlapping (Gaussian) windows are named as windows; marked bad they
+        # merge into stretches.
+        unit = "windows" if result.get("window") == "gaussian" else "segments"
+        self.tabs.addTab(self.segments, f"{unit.capitalize()} ({flagged} flagged)")
         self.recording = self._recording_table(result)
         if self.recording.rowCount():
             self.tabs.addTab(self.recording, "The recording")
@@ -92,7 +102,7 @@ class QualityReport(QDialog):
         self.mark_suggested.clicked.connect(
             lambda: self.mark_channels.emit(list(result["suggested_bads"])))
         row.addWidget(self.mark_suggested)
-        self.mark_flagged = QPushButton(f"Mark the {flagged} flagged segments bad")
+        self.mark_flagged = QPushButton(f"Mark the {flagged} flagged {unit} bad")
         self.mark_flagged.setObjectName("tb-btn")
         self.mark_flagged.setEnabled(flagged > 0)
         self.mark_flagged.clicked.connect(self.mark_segments.emit)
@@ -139,6 +149,8 @@ class QualityReport(QDialog):
             ("Cardiac field", lambda c: number("{:.2f}")(c.get("cardiac")), "meeg.cardiac",
              True),
             ("Head (mm)", lambda c: number("{:.0f}")(c.get("head_mm")), "meeg.head", True),
+            ("SNR over empty room (dB)", lambda c: number("{:+.1f}")(c.get("snr_db")),
+             "meeg.snr", True),
             ("MaxFilter", lambda c: "bad" if c.get("maxfilter_bad") else "", "meeg.maxfilter",
              True),
         ]
@@ -207,6 +219,19 @@ class QualityReport(QDialog):
             if head.get("far"):
                 value += ", far from the sensors"
             rows.append(("Head to sensors", value, how))
+        room = result.get("empty_room")
+        if room:
+            if room.get("median_db"):
+                low, high = room["band"]
+                value = ", ".join(f"{_LABEL.get(t, t)} {v:+.0f} dB"
+                                  for t, v in room["median_db"].items())
+                how = (f"against {room['name']} ({room['how']}), median per type, "
+                       f"{low:g} to {high:g} Hz")
+                if room.get("note"):
+                    how += f"; {room['note']}"
+            else:
+                value, how = "not compared", room.get("note", "")
+            rows.append(("SNR over the empty room", value, how))
         bads = result.get("maxfilter_bads")
         if bads is not None:
             both = sorted(set(bads) & set(result.get("suggested_bads") or ()))

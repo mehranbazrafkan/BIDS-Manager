@@ -208,6 +208,17 @@ class MeegQcSettings(_Section):
     segment_s: float = Field(
         2.0, title="Segment length", **_hint(range=(0.5, 30.0), step=0.5, unit="s"),
         description="The recording is checked in segments (epochs) of this length.")
+    window: Literal["rectangular", "gaussian"] = Field(
+        "rectangular", title="Segment window",
+        description="Rectangular: segments side by side, every sample counted once, as "
+                    "they are marked bad. Gaussian: windows of the segment length every "
+                    "half segment, each weighted by a Gaussian (standard deviation a "
+                    "quarter of the segment), so an event on the edge between two "
+                    "segments has a window centred on it instead of half in each. The "
+                    "peak-to-peak range is taken over the whole window, as a range "
+                    "cannot be weighted.",
+        **_hint(labels={"rectangular": "Rectangular (side by side)",
+                        "gaussian": "Gaussian (overlapping)"}))
     highpass_hz: float = Field(
         1.0, title="Ignore drifts below", **_hint(range=(0.0, 20.0), step=0.1, unit="Hz",
                                                  zero="Off"),
@@ -294,10 +305,31 @@ class MeegQcSettings(_Section):
                     "windows of the signal before the high-pass above; line-frequency "
                     "peaks left out). Reported as the exponent: larger means steeper, more "
                     "low-frequency power against high.")
+    slope_method: Literal["linear", "specparam"] = Field(
+        "linear", title="Slope method",
+        description="Straight line: a least-squares line through log power against log "
+                    "frequency (no extra package). specparam: the aperiodic exponent of "
+                    "specparam's model, which fits rhythmic peaks (alpha, beta) apart from "
+                    "the aperiodic part instead of letting them pull the line; it needs "
+                    "the specparam (or its predecessor fooof) package, and without it the "
+                    "straight line is used and the report says so.",
+        **_hint(labels={"linear": "Straight line in log-log",
+                        "specparam": "specparam aperiodic fit"}))
     slope_low_hz: float = Field(0.5, title="Slope from",
                                 **_hint(range=(0.25, 20.0), step=0.25, unit="Hz"))
     slope_high_hz: float = Field(40.0, title="Slope to",
                                  **_hint(range=(5.0, 200.0), step=5.0, unit="Hz"))
+    snr: bool = Field(
+        True, title="Compare with the empty room",
+        description="MEG: each channel's power in the band below over the same channel's "
+                    "in the empty-room recording (the one the recording's "
+                    "AssociatedEmptyRoom names, else an empty-room recording in the same "
+                    "folder), in dB, with the recording's projectors applied to both. "
+                    "Read from up to 60 windows of 4 s spread over each recording.")
+    snr_low_hz: float = Field(1.0, title="SNR band from",
+                              **_hint(range=(0.25, 100.0), step=0.25, unit="Hz"))
+    snr_high_hz: float = Field(40.0, title="SNR band to",
+                               **_hint(range=(2.0, 400.0), step=1.0, unit="Hz"))
     head_far_mm: float = Field(
         45.0, title="Head far from the sensors beyond", **_hint(range=(20.0, 100.0), step=1.0,
                                                                unit="mm"),
