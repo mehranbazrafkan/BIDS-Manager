@@ -49,6 +49,15 @@ def test_every_plot_map_and_group_is_explained() -> None:
     assert groups <= known
 
 
+def test_every_meeg_plot_and_channel_measure_is_explained() -> None:
+    from bidsmgr.viz.compute.meeg_qc import METRICS
+
+    for metric, _name, _unit, _note in METRICS:
+        assert explain.lookup(f"plot.meeg.{metric}") is not None, metric
+    for measure in ("level", "follows", "line_noise", "slope", "cardiac", "head", "maxfilter"):
+        assert explain.lookup(f"meeg.{measure}") is not None, measure
+
+
 def test_the_texts_follow_the_house_style() -> None:
     for key, e in explain.ENTRIES.items():
         for name in ("title", "short", "measures", "computed", "reading", "causes",

@@ -310,6 +310,11 @@ class TraceFocus(_Model):
     duration: float = 0.0
 
 
+#: Where the traces' events come from: chosen, or "auto" (the events table,
+#: else the trigger channel, with the annotations); "heartbeats and blinks"
+#: is what the QC found (``viz.data.signal.QC_EVENTS``).
+EventSource = Literal["auto", "events.tsv", "stim", "annotations", "heartbeats and blinks"]
+
 class TracesState(_Model):
     """How a signal is shown: which stretch, which channels, how scaled,
     how filtered. ``t0`` and ``width`` are seconds of RECORDING time."""
@@ -330,7 +335,7 @@ class TracesState(_Model):
     lp: Optional[float] = None
     notch: Optional[float] = None
     events: bool = False
-    event_source: Literal["auto", "events.tsv", "stim", "annotations"] = "auto"
+    event_source: EventSource = "auto"
     #: Scale each page to itself (off: one amplitude per channel type for
     #: the whole recording, so pages compare).
     page_scale: bool = False

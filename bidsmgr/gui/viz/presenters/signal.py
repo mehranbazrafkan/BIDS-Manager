@@ -1121,6 +1121,14 @@ class SignalPresenter:
         elif tag == "quality":
             self.viewer.loading_changed.emit(False, "")
             self._quality = result
+            if self.source is not None:
+                from ....viz.compute.meeg_qc import qc_events
+
+                # The beats and blinks become an event source (Events menu,
+                # and Show events for a recording with none of its own).
+                self.source.events_qc = qc_events(result)
+                self.sync_widgets()
+                self.viewer.refresh_actions()
             self._sync_quality()
             self.controls.sync()
             self.viewer.status_message.emit(f"QC: {result['summary']}")

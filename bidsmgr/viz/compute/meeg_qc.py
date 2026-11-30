@@ -78,6 +78,11 @@ TYPE_LABELS = {"mag": "MEG mag", "grad": "MEG grad", "eeg": "EEG", "seeg": "SEEG
                "ecog": "ECoG", "dbs": "DBS"}
 #: Values (channels x samples) read and filtered at once: about 80 MB.
 CHUNK_VALUES = 10_000_000
+#: Welch window of the spectral slope (seconds): long enough for 0.5 Hz.
+SLOPE_WINDOW_S = 4.0
+#: MaxFilter logs looked at beside a recording: at most this many, this large.
+MAXFILTER_LOGS = 50
+MAXFILTER_LOG_BYTES = 5_000_000
 #: Segments the channel correlations are measured in, at most (spread
 #: evenly over the recording).
 CORRELATION_SEGMENTS = 120
@@ -240,6 +245,13 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
     corr_every = max(1, n_seg // CORRELATION_SEGMENTS)
     corr = np.full((n, n_seg), np.nan)
     chunk = max(1, int(CHUNK_VALUES // max(n * seg, 1)))
+    # The spectral slope: Welch spectra of SLOPE_WINDOW_S windows of the
+    # signal BEFORE the high-pass (which would bend the slope's low end).
+    slope_ok = bool(s.slope and sfreq / 2.0 > float(s.slope_high_hz) > float(s.slope_low_hz))
+    slope_len = int(SLOPE_WINDOW_S * sfreq)
+    slope_sum: Optional[np.ndarray] = None
+    slope_count = 0
+    slope_left: Optional[np.ndarray] = None
     for c0 in range(0, n_seg, chunk):
         if cancel is not None and getattr(cancel, "cancelled", False):
             raise RuntimeError("cancelled")
@@ -250,6 +262,19 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         if projector is not None:
             # x - U (U^T x): a few vectors, never the channels-squared matrix.
             x -= projector @ (projector.T @ x)
+        if slope_ok:
+            unfiltered = np.nan_to_num(x[:, a0 - r0:a1 - r0])
+            if slope_left is not None:
+                unfiltered = np.concatenate([slope_left, unfiltered], axis=1)
+            whole = unfiltered.shape[1] // slope_len * slope_len
+            if whole:
+                windows = unfiltered[:, :whole].reshape(n, -1, slope_len)
+                windows = windows - windows.mean(axis=2, keepdims=True)
+                taper = np.hanning(slope_len)
+                p = (np.abs(np.fft.rfft(windows * taper, axis=2)) ** 2).sum(axis=1)
+                slope_sum = p if slope_sum is None else slope_sum + p
+                slope_count += windows.shape[1]
+            slope_left = unfiltered[:, whole:]
         if highpass:
             x = _highpass(np.nan_to_num(x), sfreq, highpass)
         x = x[:, a0 - r0:a1 - r0]
@@ -297,6 +322,8 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         line_db = 10.0 * np.log10((mean_power[:, at].mean(axis=1) + 1e-30)
                                   / (np.median(mean_power[:, around], axis=1) + 1e-30))
     follows = np.nanmedian(corr, axis=1)
+    slopes = (_slopes(slope_sum / slope_count, sfreq, slope_len, s, line_freq)
+              if slope_ok and slope_count else None)
 
     quiet_std = np.nanpercentile(std, QUIET_PERCENTILE, axis=1)
     quiet_ptp = np.nanpercentile(ptp, QUIET_PERCENTILE, axis=1)
@@ -378,12 +405,15 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         loud = (s.use_std and std_z[k] > s.noisy_z) or (s.use_ptp and ptp_z[k] > s.noisy_z)
         # A channel that follows the others of its type is picking up real
         # fields (the brain, the heart, the room), however large; one that
-        # does not, at a normal level, is broken in a quieter way.
-        alone = bool(s.min_correlation > 0 and np.isfinite(follows[k])
-                     and follows[k] < s.min_correlation)
+        # does not, at a normal level, is broken in a quieter way. Judged for
+        # EEG (PREP's measure) and for MEG only when asked: gradiometers do
+        # not follow each other, so the measure condemned nearly all of them.
+        judged = bool(s.min_correlation > 0 and np.isfinite(follows[k])
+                      and (types[k] not in ("mag", "grad") or s.correlation_meg))
+        alone = bool(judged and follows[k] < s.min_correlation)
         if flat[k]:
             reasons.append("flat")
-        elif loud and (alone or s.min_correlation <= 0 or not np.isfinite(follows[k])):
+        elif loud and (alone or not judged):
             reasons.append("noisy")
         elif alone:
             reasons.append("uncorrelated")
@@ -398,6 +428,10 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
             "follows": float(follows[k]) if np.isfinite(follows[k]) else None,
             "loud": bool(loud),
             "reasons": reasons,
+            "slope": (float(slopes[0][k]) if slopes is not None and np.isfinite(slopes[0][k])
+                      else None),
+            "slope_r2": (float(slopes[1][k]) if slopes is not None
+                         and np.isfinite(slopes[1][k]) else None),
         })
 
     times = src.start_time + np.arange(n_seg) * (seg / sfreq)
@@ -411,8 +445,22 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
                      f"line noise of {info['n']}")
     n_flag = int(flagged.sum())
     summary = ("; ".join(parts) + f". {n_flag} of {n_seg} segments flagged "
-               f"({100.0 * n_flag / n_seg:.0f} %, {n_flag * seg / sfreq:.0f} s)")
+               # Non-breaking spaces: a wrapped title never parts a number
+               # from its unit.
+               f"({100.0 * n_flag / n_seg:.0f}\u00a0%, {n_flag * seg / sfreq:.0f}\u00a0s)")
+    edges = np.arange(n_seg + 1) * (seg / sfreq)
+    extra = _recording_level(src, s, channels, edges)
+    heart = extra.get("heart")
+    if heart and heart.get("believed"):
+        summary += f". Heart {heart['rate_bpm']:.0f} bpm, {heart['note']}"
+    elif heart:
+        summary += f". {heart['note'][0].upper()}{heart['note'][1:]}"
+    if extra.get("blinks"):
+        summary += f"; {extra['blinks']['per_minute']:.0f} blinks per minute"
+    if (extra.get("head") or {}).get("far"):
+        summary += f"; the head {extra['head']['mean_mm']:.0f} mm from the sensors, far"
     return {
+        **extra,
         "segment_s": seg / sfreq, "times": times, "flagged": flagged,
         "segment_reasons": reasons_seg, "segment_kinds": kinds_seg, "types": per_type,
         "channels": channels,
@@ -424,6 +472,158 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         "muscle_checked": muscle_ok, "settings": s.model_dump(),
         "start_time": float(src.start_time),
     }
+
+
+def _slopes(power: np.ndarray, sfreq: float, length: int, s, line_freq) -> tuple:
+    """Per channel, the spectral exponent (minus the slope of log10 power on
+    log10 frequency between the settings' limits, line-frequency peaks left
+    out) and the fit's R squared."""
+    freqs = np.fft.rfftfreq(length, 1.0 / sfreq)
+    band = (freqs >= float(s.slope_low_hz)) & (freqs <= float(s.slope_high_hz))
+    if line_freq:
+        for k in range(1, int(float(s.slope_high_hz) // float(line_freq)) + 1):
+            band &= np.abs(freqs - k * float(line_freq)) > 2.0
+    if band.sum() < 4:
+        nan = np.full(power.shape[0], np.nan)
+        return nan, nan
+    x = np.log10(freqs[band])
+    y = np.log10(power[:, band] + 1e-300)
+    xc = x - x.mean()
+    slope = (y - y.mean(axis=1, keepdims=True)) @ xc / (xc @ xc)
+    fit = y.mean(axis=1, keepdims=True) + slope[:, None] * xc
+    residual = ((y - fit) ** 2).sum(axis=1)
+    total = ((y - y.mean(axis=1, keepdims=True)) ** 2).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r2 = 1.0 - residual / total
+    return -slope, r2
+
+
+def _recording_level(src, s, channels: list, edges: np.ndarray) -> dict:
+    """What the QC says about the whole recording besides its channels and
+    segments: heartbeats and blinks, how far the head is from the sensors,
+    and the bad channels MaxFilter's log names. Each part is left out when
+    the recording cannot say (no raw, no magnetometers, no digitised head, no
+    log); a part that fails is said, never fatal."""
+    out: dict = {"heart": None, "blinks": None, "head": None, "maxfilter_bads": None}
+    raw = getattr(src, "raw", None)
+    by_name = {c["name"]: c for c in channels}
+    if raw is not None and s.heart:
+        from .heartbeats import blinks as find_blinks
+        from .heartbeats import events_per_minute, rate_over_time
+        from .heartbeats import heart as find_heart
+
+        try:
+            found = find_heart(raw)
+            chosen = found.chosen
+            rate = rate_over_time(chosen, edges) if chosen else None
+            # The range is the rate over time's (5th to 95th percentile), not
+            # the single intervals': one missed beat is not a rate of 30.
+            steady = rate[np.isfinite(rate)] if rate is not None else np.zeros(0)
+            low, high = ((float(np.percentile(steady, 5)), float(np.percentile(steady, 95)))
+                         if steady.size else
+                         (chosen.low_bpm, chosen.high_bpm) if chosen else (None, None))
+            out["heart"] = None if not found.searched else {
+                "note": found.note, "believed": chosen is not None,
+                "source": chosen.source if chosen else "",
+                "rate_bpm": chosen.rate_bpm if chosen else None,
+                "low_bpm": low, "high_bpm": high,
+                "beats": chosen.times if chosen else np.zeros(0),
+                # A cross-check of two believed series; beside an ECG with no
+                # rhythm it says nothing.
+                "rate": rate,
+                "agreement": (found.agreement if found.ecg is not None and found.ecg.believed
+                              and found.synthetic is not None and found.synthetic.believed
+                              else None),
+            }
+            for name, value in found.field.items():
+                if name in by_name:
+                    by_name[name]["cardiac"] = value
+            eyes = find_blinks(raw)
+            if eyes is not None:
+                out["blinks"] = {"channels": list(eyes.channels), "times": eyes.times,
+                                 "per_minute": eyes.per_minute,
+                                 "rate": events_per_minute(eyes.times, edges)}
+        except Exception as exc:  # noqa: BLE001 - a measure that cannot run is said
+            out["heart"] = {"note": f"heartbeats not measured: {exc}", "believed": False,
+                            "source": "", "rate_bpm": None, "rate": None,
+                            "beats": np.zeros(0), "agreement": None}
+    if raw is not None:
+        out["head"] = _head(raw, s, by_name)
+        out["maxfilter_bads"] = _maxfilter_bads(getattr(src, "path", None), by_name)
+    return out
+
+
+def _head(raw, s, by_name: dict) -> Optional[dict]:
+    from ..data.sensors import head_distances, sensor_geometry
+
+    try:
+        geometry = sensor_geometry(raw.info)
+    except Exception:  # noqa: BLE001
+        return None
+    found = head_distances(geometry, "mag") or head_distances(geometry, "grad")
+    if found is None:
+        return None
+    group_of = {sensor.name: sensor.group for sensor in geometry.sensors}
+    by_group = {group_of[n]: d for n, d in zip(found.names, found.distances)}
+    for name, channel in by_name.items():
+        distance = by_group.get(group_of.get(name, -2))
+        if distance is not None:
+            channel["head_mm"] = float(distance * 1000.0)
+    mean_mm = found.mean_m * 1000.0
+    return {"closest_mm": found.closest_m * 1000.0, "furthest_mm": found.furthest_m * 1000.0,
+            "mean_mm": mean_mm,
+            "below_helmet_top_mm": (None if found.below_helmet_top_m is None
+                                    else found.below_helmet_top_m * 1000.0),
+            "far": bool(mean_mm > float(s.head_far_mm))}
+
+
+def _maxfilter_bads(path, by_name: dict) -> Optional[list]:
+    """The static bad channels named by a MaxFilter log beside the recording,
+    marked on the channels; None without one. A log counts when it names
+    this recording as the file MaxFilter read or the file it wrote: its
+    autobad scan describes the raw recording, and the log is saved beside the
+    output (``task_click_tsss.txt`` for ``task_click.fif``)."""
+    if path is None:
+        return None
+    from pathlib import Path
+
+    from ...recording_meta.meg_header import parse_maxfilter_log
+
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        candidates = sorted(q for q in p.parent.iterdir()
+                            if q.suffix.lower() in (".txt", ".log") and q.is_file()
+                            and q.stat().st_size < MAXFILTER_LOG_BYTES)[:MAXFILTER_LOGS]
+    except OSError:
+        return None
+    for log in candidates:
+        try:
+            text = log.read_text(errors="replace")
+        except OSError:
+            continue
+        if not _log_names(text, p.name):
+            continue
+        plain = {n.replace(" ", ""): n for n in by_name}
+        out = []
+        for bad in parse_maxfilter_log(text).bad_channels:
+            name = plain.get(bad)
+            if name is not None:
+                by_name[name]["maxfilter_bad"] = True
+                out.append(name)
+        return out
+    return None
+
+
+def _log_names(text: str, name: str) -> bool:
+    """Whether a MaxFilter log read or wrote the file ``name``."""
+    import re
+
+    for match in re.finditer(r"(?:Opened|result) FIFF file\s+(\S+)", text[:20000]):
+        if match.group(1).replace("\\", "/").rsplit("/", 1)[-1] == name:
+            return True
+    return False
 
 
 #: The plots the QC panel can show, per channel type, in their default
@@ -448,7 +648,17 @@ METRICS: tuple[tuple[str, str, str, str], ...] = (
      "level, on a log2 scale from a quarter (dark) to four times (light). A bright row is "
      "a channel that is often off; a bright column, a moment many channels were. Click a "
      "cell to see that channel in that segment on the traces."),
+    ("heart", "heart rate", "bpm",
+     "The heart rate over time, from the beats found in the ECG channel, or in the mean of "
+     "the magnetometers when there is no ECG or it gives no steady rhythm: the median "
+     "beat-to-beat interval within 5 s either side of each segment, missed and extra beats "
+     "left out. Gaps are where too few beats were found."),
+    ("blinks", "blinks", "per minute",
+     "Blinks found in the EOG channels, counted within 15 s either side of each segment, "
+     "as a rate per minute."),
 )
+#: The metrics of the whole recording, drawn once rather than per channel type.
+RECORDING_METRICS = ("heart", "blinks")
 METRIC_IDS = tuple(m[0] for m in METRICS)
 
 
@@ -466,6 +676,11 @@ def tracks(result: dict, metrics=("off", "muscle"), types=None) -> list[dict]:
         if metric not in meta:
             continue
         _mid, name, unit, note = meta[metric]
+        if metric in RECORDING_METRICS:
+            track = _recording_track(result, metric, name, unit, note, x, step)
+            if track is not None:
+                out.append(track)
+            continue
         for t, info in result["types"].items():
             if types and t not in types:
                 continue
@@ -474,7 +689,7 @@ def tracks(result: dict, metrics=("off", "muscle"), types=None) -> list[dict]:
             track = {"id": f"{metric}:{t}", "title": f"{label}: {name}", "unit": unit,
                      "kind": "line", "x": x, "ticks": flagged, "colour": t,
                      "movable": True, "closable": True, "note": note, "near": step / 2.0,
-                     "fmt": "{:.3g}"}
+                     "fmt": "{:.3g}", "explain": f"plot.meeg.{metric}"}
             if metric == "off":
                 share = np.asarray(info["share"], dtype=float) * 100.0
                 limit = float(s.get("segment_share", 0.2)) * 100.0
@@ -507,6 +722,43 @@ def tracks(result: dict, metrics=("off", "muscle"), types=None) -> list[dict]:
     return out
 
 
+def _recording_track(result: dict, metric: str, name: str, unit: str, note: str,
+                     x: np.ndarray, step: float) -> Optional[dict]:
+    """The heart or blink rate as one track (None when not measured)."""
+    part = result.get(metric) or {}
+    values = part.get("rate")
+    if values is None:
+        return None
+    values = np.asarray(values, dtype=float)
+    if values.size != x.size or not np.isfinite(values).any():
+        return None
+    if metric == "heart":
+        summary = (f"{part['rate_bpm']:.0f} bpm ({part['low_bpm']:.0f} to {part['high_bpm']:.0f}), "
+                   f"{part['note']}")
+        colour = "ecg"
+    else:
+        summary = f"{part['per_minute']:.1f} per minute, from {', '.join(part['channels'])}"
+        colour = "eog"
+    return {"id": metric, "title": name.capitalize(), "unit": unit, "kind": "line", "x": x,
+            "ys": [values], "ticks": np.empty(0), "colour": colour, "movable": True,
+            "closable": True, "note": note, "near": step / 2.0, "fmt": "{:.3g}",
+            "summary": summary, "explain": f"plot.meeg.{metric}"}
+
+
+def qc_events(result: dict) -> list:
+    """The heartbeats and blinks of a QC result as events (seconds from the
+    recording's first sample), for the traces' event source."""
+    from ..data.events import Event
+
+    out = []
+    heart = result.get("heart") or {}
+    if heart.get("believed"):
+        out += [Event(float(t), 0.0, "heartbeat", "qc") for t in heart.get("beats", ())]
+    blinks = result.get("blinks") or {}
+    out += [Event(float(t), 0.0, "blink", "qc") for t in blinks.get("times", ())]
+    return sorted(out, key=lambda e: e.onset)
+
+
 def bad_label(kinds: set) -> str:
     """The BAD_ label a flagged segment gets, by why it was flagged."""
     if "muscle" in kinds:
@@ -530,5 +782,7 @@ def flagged_segments(result: dict) -> list[tuple[float, float]]:
     return [(a, b) for a, b in out]
 
 
-__all__ = ["DATA_TYPES", "HELP", "METRICS", "METRIC_IDS", "TYPE_LABELS", "bad_label",
+__all__ = ["DATA_TYPES", "HELP", "METRICS", "METRIC_IDS", "RECORDING_METRICS", "TYPE_LABELS",
+           "qc_events",
+           "bad_label",
            "flagged_segments", "quality", "tracks", "type_label"]

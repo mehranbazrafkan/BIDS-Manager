@@ -245,6 +245,14 @@ class MeegQcSettings(_Section):
                     "follows them is picking up real fields and is not called noisy; one "
                     "below this, at a normal level, is called uncorrelated. 0 judges by "
                     "level alone.")
+    correlation_meg: bool = Field(
+        False, title="Judge MEG channels by correlation too",
+        description="The correlation measure is PREP's, an EEG measure. Planar "
+                    "gradiometers measure local field gradients and do not follow each "
+                    "other, and after the SSP projectors magnetometers often do not either: "
+                    "judged by it, MNE's Vectorview sample had 203 of 204 gradiometers "
+                    "'uncorrelated' and the Oldenburg click task 249 of 306 MEG channels. "
+                    "Off, MEG channels are judged by their level alone.")
     line_db: float = Field(
         10.0, title="Line noise above", **_hint(range=(1.0, 40.0), step=1.0, unit="dB"),
         description="A channel has LINE NOISE when its power at the line frequency is "
@@ -272,6 +280,32 @@ class MeegQcSettings(_Section):
     muscle_z: float = Field(
         4.0, title="Muscle above", **_hint(range=(1.0, 20.0), step=0.5, unit="z"),
         description="A segment is flagged for muscle when its type's mean z is above this.")
+    heart: bool = Field(
+        True, title="Find heartbeats and blinks",
+        description="Heartbeats from the ECG channel, or from the mean of the "
+                    "magnetometers when there is none or it gives no steady rhythm (MNE's "
+                    "QRS detector); a series is believed only when most beat intervals are "
+                    "regular. Blinks from the EOG channels. Shown as rates over time and, "
+                    "per channel, the size of its beat-locked average (the cardiac field).")
+    slope: bool = Field(
+        True, title="Measure the spectral slope",
+        description="Per channel, the slope of the power spectrum in log-log between the "
+                    "two frequencies below (a straight-line fit, from Welch spectra of 4 s "
+                    "windows of the signal before the high-pass above; line-frequency "
+                    "peaks left out). Reported as the exponent: larger means steeper, more "
+                    "low-frequency power against high.")
+    slope_low_hz: float = Field(0.5, title="Slope from",
+                                **_hint(range=(0.25, 20.0), step=0.25, unit="Hz"))
+    slope_high_hz: float = Field(40.0, title="Slope to",
+                                 **_hint(range=(5.0, 200.0), step=5.0, unit="Hz"))
+    head_far_mm: float = Field(
+        45.0, title="Head far from the sensors beyond", **_hint(range=(20.0, 100.0), step=1.0,
+                                                               unit="mm"),
+        description="MEG with a digitised head: the head is reported as far from the "
+                    "sensors when the mean distance from each magnetometer to the nearest "
+                    "head point is above this (the Oldenburg TRIUX recordings sit at 36 mm, "
+                    "MNE's Vectorview sample at 38 mm). The field falls fast with distance, "
+                    "so a head far from the helmet gives a weaker signal.")
 
 
 class VizSettings(_Section):

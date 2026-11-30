@@ -10,7 +10,7 @@ from typing import Literal, Optional, TYPE_CHECKING
 
 from . import command
 from ..compute.filters import FilterSpec, validate
-from ..scene import Span
+from ..scene import EventSource, Span
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..store import SceneStore
@@ -638,8 +638,7 @@ def events_show(store: "SceneStore", value: Optional[bool] = None) -> set[str]:
 
 @command("events.source", "Choose where events come from", category="Events")
 def events_source(store: "SceneStore",
-                  which: Literal["auto", "events.tsv", "stim", "annotations"] = "auto"
-                  ) -> set[str]:
+                  which: EventSource = "auto") -> set[str]:
     tr = store.scene.traces
     if tr.event_source == which:
         return set()

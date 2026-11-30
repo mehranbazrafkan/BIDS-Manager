@@ -1219,6 +1219,11 @@ class TestAnnotating:
             (10.0, 2.5, "BAD_eye")]
 
 
+def _column(table, header: str) -> int:
+    return next(c for c in range(table.columnCount())
+                if table.horizontalHeaderItem(c).text() == header)
+
+
 class TestQualityCheck:
     """Q: the quality check, computed when first switched on, as lanes under
     the traces, markers beside flagged channels and a report."""
@@ -1315,7 +1320,7 @@ class TestQualityCheck:
         dlg = p.show_quality_report()
         qtbot.addWidget(dlg)
         assert dlg.channels.item(0, 0).text() == "E2"
-        assert "Noisy" in dlg.channels.item(0, 7).text()
+        assert "Noisy" in dlg.channels.item(0, _column(dlg.channels, "Verdict")).text()
         dlg.mark_suggested.click()
         viewer.qstore.flush()
         assert viewer.scene.traces.bads == ["E2"]
@@ -1346,6 +1351,83 @@ class TestQualityCheck:
         controls.section("signal.qc").restore_defaults()
         assert viewer.ctx.settings.meeg_qc.noisy_z == 3.0
         assert controls._qc_controls["segment_s"].get() == pytest.approx(2.0)
+
+    @pytest.fixture
+    def heart_rec(self, tmp_path):
+        """Magnetometers carrying a heartbeat, an ECG channel with no rhythm
+        (a loose electrode) and an EOG channel with blinks."""
+        from tests.unit.test_heartbeats import _recording
+
+        raw, _beats = _recording(72.0, ecg="random", eog=np.arange(3.0, 119.0, 4.0))
+        path = tmp_path / "sub-01_task-rest_meg.fif"
+        raw.save(str(path), verbose=False)
+        return path
+
+    def test_the_report_tells_the_recording_as_a_whole(self, qtbot, heart_rec):
+        viewer, p = self._checked(qtbot, heart_rec)
+        dlg = p.show_quality_report()
+        qtbot.addWidget(dlg)
+        assert "Heart 72 bpm, from the magnetometers; ECG003 gives no steady rhythm" in \
+            dlg.findChild(QLabel, "dialog-title").text()
+        tabs = [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())]
+        assert tabs[2] == "The recording"
+        rows = {dlg.recording.item(r, 0).text(): dlg.recording.item(r, 1).text()
+                for r in range(dlg.recording.rowCount())}
+        assert rows["Heart rate"].startswith("72 bpm")
+        assert rows["Blinks"].endswith("per minute")
+        assert "Head to sensors" not in rows, "no digitised head: not measured"
+        assert "MaxFilter's bad channels" not in rows, "no MaxFilter log beside it"
+        table = dlg.channels
+        shown = [table.horizontalHeaderItem(c).text() for c in range(table.columnCount())
+                 if not table.isColumnHidden(c)]
+        assert "Spectral exponent" in shown and "Cardiac field" in shown
+        assert "Head (mm)" not in shown and "MaxFilter" not in shown
+        cardiac = _column(table, "Cardiac field")
+        assert table.horizontalHeaderItem(cardiac).toolTip().startswith(
+            "How strongly the heartbeat shows")
+        assert table.horizontalHeaderItem(_column(table, "Follows its type")).toolTip(), \
+            "every measure explains itself"
+        field = {table.item(r, 0).text(): float(table.item(r, cardiac).text())
+                 for r in range(table.rowCount())}
+        assert field["MEG0011"] > field["MEG0000"], "the heart's share rises with the gain"
+
+    def test_heart_and_blinks_have_plots(self, qtbot, heart_rec):
+        viewer, p = self._checked(qtbot, heart_rec)
+        p._qc_metric_actions["heart"].trigger()
+        p._qc_metric_actions["blinks"].trigger()
+        viewer.qstore.flush()
+        ids = p.qc_tracks.track_ids()
+        assert ids[-2:] == ["heart", "blinks"] and "heart:mag" not in ids
+        assert p.qc_tracks.card("heart").title.text() == "Heart rate (bpm)"
+
+    def test_the_beats_and_blinks_can_be_shown_as_events(self, qtbot, heart_rec):
+        from bidsmgr.viz.data.signal import QC_EVENTS
+
+        viewer, p = self._checked(qtbot, heart_rec)
+        combo = p.event_source
+        assert combo.findData(QC_EVENTS) >= 0, "offered once QC has run"
+        assert viewer.scene.traces.event_source == "auto"
+        assert viewer.action("events.toggle").isEnabled(), "a recording with no events of its own"
+        viewer.trigger("events.toggle")
+        combo.setCurrentIndex(combo.findData(QC_EVENTS))
+        viewer.qstore.flush()
+        assert viewer.scene.traces.event_source == QC_EVENTS
+        traces = _traces(viewer)
+        qtbot.waitUntil(lambda: any(line.isVisible() for line in traces._event_lines),
+                        timeout=5_000)
+        shown = [line for line in traces._event_lines if line.isVisible()]
+        tr = viewer.scene.traces
+        assert 5 <= len(shown) <= 4 * tr.width, "about one line per beat, and the blinks"
+
+    def test_an_eeg_recording_has_no_recording_tab(self, qtbot, noisy_rec):
+        viewer, p = self._checked(qtbot, noisy_rec)
+        dlg = p.show_quality_report()
+        qtbot.addWidget(dlg)
+        assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())][-1].startswith(
+            "Segments"), "no heart, no blinks, no head, no MaxFilter: nothing to tell"
+        table = dlg.channels
+        assert table.isColumnHidden(_column(table, "Cardiac field"))
+        assert not table.isColumnHidden(_column(table, "Spectral exponent"))
 
     def test_qc_settings_opens_the_column_at_qc(self, qtbot, noisy_rec):
         viewer, p = self._checked(qtbot, noisy_rec)

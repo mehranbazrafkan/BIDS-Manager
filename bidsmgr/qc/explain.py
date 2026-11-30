@@ -3,7 +3,8 @@
 One entry per measure of the anatomical and diffusion checks
 (``bidsmgr.qc.anat``, ``bidsmgr.qc.dwi``), per group of the measures table,
 per QC plot under a time course (``viz.compute.qc.QC_ROWS`` and
-``DWI_QC_ROWS``) and per BOLD quality map. ``short`` is the hover text; the
+``DWI_QC_ROWS``), per BOLD quality map, and per MEG/EEG QC plot and channel
+measure (``viz.compute.meeg_qc``). ``short`` is the hover text; the
 other fields fill the info popup. Every statement about how a value is made
 follows the code that makes it; thresholds name their default and the
 Settings section that changes them.
@@ -2238,9 +2239,333 @@ _BOLD_MAPS: dict[str, Explanation] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# MEG and EEG: the QC plots under the traces and the report's channel measures
+# (``viz.compute.meeg_qc``, ``viz.compute.heartbeats``)
+# ---------------------------------------------------------------------------
+
+_MNE = "Gramfort et al. 2013, Front Neurosci"
+_PREP = "Bigdely-Shamlo et al. 2015, Front Neuroinform"
+_MUTHU = "Muthukumaraswamy 2013, Front Hum Neurosci"
+_TSSS = "Taulu and Simola 2006, Phys Med Biol"
+_GROSS = "Gross et al. 2013, NeuroImage"
+_DONOGHUE = "Donoghue et al. 2020, Nat Neurosci"
+_GAO = "Gao, Peterson and Voytek 2017, NeuroImage"
+_BENTIVOGLIO = "Bentivoglio et al. 1997, Mov Disord"
+
+_MEEG_TYPES = (
+    "Every measure is taken within ONE channel type (magnetometers, gradiometers, EEG): "
+    "types measure different things in different units, so a channel is only compared "
+    "with channels of its own type.")
+_MEEG_SEGMENTS = (
+    "The recording is cut into segments of 2 s by default, after a 1 Hz high-pass that "
+    "keeps slow drifts out and with the recording's SSP projectors applied (Settings > "
+    "Quality control > MEG and EEG QC, or the QC section of the advanced controls).")
+
+_MEEG: dict[str, Explanation] = {
+    "plot.meeg.off": Explanation(
+        title="Channels off",
+        short=("The share of this type's channels that are far from their own usual level "
+               "in each segment. Low is better; above the dashed line a segment is flagged."),
+        measures=(
+            "How much of the sensor array misbehaves at once: movement, a jump, a loose "
+            "reference or an outside disturbance show as many channels off together."),
+        computed=(
+            _MEEG_SEGMENTS + " In each segment each channel's standard deviation and "
+            "peak-to-peak range are divided by that channel's median over the recording; "
+            "a channel is off when either ratio is above 4 or below a quarter (the factor "
+            "is a setting). Flat channels are left out, as they are off everywhere and say "
+            "nothing about when. " + _MEEG_TYPES),
+        reading=(
+            "Near zero most of the time. The dashed line is 20 % by default: a segment "
+            "where at least that share of one type's channels is off is flagged and can be "
+            "marked bad (Mark as bad). Short peaks are events; a raised stretch is a "
+            "restless or disturbed part of the recording."),
+        causes=(
+            "Head or body movement, jaw and eye movement, a SQUID jump, a door, a lift or a "
+            "vehicle outside, stimulation equipment, a loose electrode."),
+        caveats=(
+            "Relative to this recording: a recording that is noisy throughout flags little, "
+            "because each channel is compared with its own usual level. Segments are "
+            "fixed, so an event on a segment edge counts half in each."),
+        references=(_MNE,),
+    ),
+    "plot.meeg.muscle": Explanation(
+        title="Muscle",
+        short=("How much of each segment's power lies in the muscle band (110 to 140 Hz), "
+               "against the rest of the recording. Above the dashed line is likely muscle."),
+        measures="Bursts of muscle activity: jaw clenching, swallowing, frowning, neck tension.",
+        computed=(
+            _MEEG_SEGMENTS + " For each channel and segment, the band's share of the power "
+            "above 1 Hz (Hann-windowed spectrum), on a log scale; each channel's values are "
+            "z-scored over time with a robust spread, and the type's channels are averaged. "
+            "After MNE's annotate_muscle_zscore, but as a share, so that a broadband burst "
+            "such as movement, which raises every band alike, is not called muscle. "
+            + _MEEG_TYPES),
+        reading=(
+            "Around zero is the recording's usual. The dashed line is 4 z by default; "
+            "segments above it are flagged as muscle and marked BAD_muscle."),
+        causes="Jaw clenching, chewing, swallowing, talking, frowning, neck and shoulder tension.",
+        caveats=(
+            "Needs a sampling rate above twice the band's top (above 280 Hz for the default "
+            "band); without it the plot is not drawn. Line-frequency harmonics inside the "
+            "band raise it evenly and do not flag segments."),
+        references=(_MNE, _MUTHU),
+    ),
+    "plot.meeg.std": Explanation(
+        title="Standard deviation",
+        short=("The typical channel's standard deviation in each segment, over its own usual "
+               "level. 1 is usual; the dashed line is the factor that marks a channel off."),
+        measures="How loud the type is in each segment compared with the rest of the recording.",
+        computed=(
+            _MEEG_SEGMENTS + " Each channel's standard deviation in the segment is divided "
+            "by its median over the recording, and the median over the type's channels (flat "
+            "ones left out) is drawn. " + _MEEG_TYPES),
+        reading=(
+            "Flat around 1. Rises are louder stretches: movement, artefacts, or a change of "
+            "task or state."),
+        causes="Movement, muscle, outside disturbances, a change in the participant's state.",
+        caveats=(
+            "A median over channels: a disturbance on a few channels barely moves it. The "
+            "channel map shows each channel."),
+        references=(_MNE,),
+    ),
+    "plot.meeg.ptp": Explanation(
+        title="Peak-to-peak range",
+        short=("The typical channel's peak-to-peak range in each segment, over its own usual "
+               "range. A jump or a pop shows here far more than in the standard deviation."),
+        measures="Brief large excursions: jumps, pops and spikes.",
+        computed=(
+            _MEEG_SEGMENTS + " As the standard deviation plot, with the range between the "
+            "segment's largest and smallest value. " + _MEEG_TYPES),
+        reading=(
+            "Flat around 1. A peak here with little in the standard deviation is a brief "
+            "event (QC calls such a flagged segment a jump, BAD_jump)."),
+        causes="SQUID jumps, electrode pops, cable movement, stimulation pulses.",
+        caveats="A single sample can set the range: a spike of one sample counts in full.",
+        references=(_MNE,),
+    ),
+    "plot.meeg.map": Explanation(
+        title="Channel map",
+        short=("Every channel of this type (rows) in every segment (columns), coloured by its "
+               "standard deviation over its own usual level. Light is louder than usual."),
+        measures="Which channels misbehave, and when.",
+        computed=(
+            _MEEG_SEGMENTS + " Each cell is log2 of the channel's standard deviation in the "
+            "segment over its median, from a quarter (dark) to four times (light). "
+            + _MEEG_TYPES),
+        reading=(
+            "Mostly even. A light row is a channel often louder than usual, a light column "
+            "a moment when many were. Click a cell to see that channel in that segment."),
+        causes="A bad sensor or electrode (rows); movement and outside disturbances (columns).",
+        caveats=(
+            "Each row is scaled to its own channel, so a channel that is loud throughout "
+            "looks even here: the report's levels against the type show it."),
+        references=(_MNE,),
+    ),
+    "plot.meeg.heart": Explanation(
+        title="Heart rate",
+        short=("The heart rate over the recording, from the ECG channel or from the "
+               "magnetometers. A steady trace between about 50 and 100 bpm is usual at rest."),
+        measures=(
+            "The participant's heart rate, and so the heartbeats the cardiac artefact in the "
+            "MEG and EEG follows."),
+        computed=(
+            "R peaks are found by MNE's QRS detector (find_ecg_events) on the ECG channel, "
+            "and on a synthetic ECG, the mean of the magnetometers, built in 60 s pieces. A "
+            "series is believed only when at least 70 % of its beat intervals lie between "
+            "35 and 200 bpm and within a quarter of their median; the ECG is used when it "
+            "is believed, else the magnetometers. The rate around each segment is the "
+            "median interval within 5 s either side, intervals no heart beats at (a missed "
+            "or an extra beat) left out. The range given is the 5th to the 95th percentile "
+            "of that rate."),
+        reading=(
+            "Resting adults are usually between 60 and 100 bpm. Slow drifts follow state "
+            "and posture; sudden steps are often a missed or extra detection. 'No clear "
+            "heartbeat' means neither source gave a regular rhythm."),
+        causes=(
+            "A loose or badly placed ECG electrode gives peaks at random intervals; a "
+            "heartbeat weak in the magnetometers (or removed by MaxFilter's SSS, which "
+            "treats the heart as an outside source) gives none."),
+        caveats=(
+            "A screening measure: arrhythmias are not identified, and a strongly irregular "
+            "heart is reported as no clear heartbeat. The agreement shown when both sources "
+            "are believed is the share of ECG beats with a magnetometer beat within 50 ms."),
+        references=(_MNE,),
+    ),
+    "plot.meeg.blinks": Explanation(
+        title="Blinks",
+        short=("Blinks per minute over the recording, from the EOG channels. About 15 to 20 "
+               "a minute is usual at rest, fewer while reading or watching."),
+        measures="How often the participant blinked, and when.",
+        computed=(
+            "Blinks are found by MNE's find_eog_events on the EOG channels (1 to 10 Hz "
+            "filtered peaks). The rate around each segment counts the blinks within 15 s "
+            "either side, over the part of that window inside the recording."),
+        reading=(
+            "Spontaneous blinking at rest is about 17 a minute on average, during "
+            "conversation more and during reading far fewer (Bentivoglio 1997). A rising "
+            "rate over a session often follows tiredness."),
+        causes="Fatigue, dry eyes, the task, attention, and eye movements read as blinks.",
+        caveats=(
+            "Large eye movements on the vertical EOG can be counted as blinks. Without EOG "
+            "channels nothing is measured."),
+        references=(_MNE, _BENTIVOGLIO),
+    ),
+    "meeg.level": Explanation(
+        title="Level against its type",
+        short=("How loud the channel is, in robust standard deviations from the other "
+               "channels of its type. Near zero is usual; above 3 with nothing shared is noisy."),
+        measures="Channels much louder (noisy) or much quieter (flat) than their type.",
+        computed=(
+            _MEEG_SEGMENTS + " Each channel's quiet level is the 20th percentile of its "
+            "per-segment standard deviation (and peak-to-peak range), so that intermittent "
+            "artefacts such as blinks do not condemn it. The z is the log of that level "
+            "against the type's median, in robust standard deviations (at least 0.1 in log "
+            "units). Noisy: above 3 by default and, for EEG, not following the other "
+            "channels; flat: below a hundredth of the type's median. " + _MEEG_TYPES),
+        reading=(
+            "Between about -2 and 2 is usual. Suggested bad channels are the noisy, flat "
+            "and uncorrelated ones."),
+        causes="A broken sensor, a bad electrode contact, a channel near a source of noise.",
+        caveats=(
+            "Relative to this recording: when most channels are noisy the noisy ones look "
+            "usual. A loud channel that follows its type (EEG) is picking up a real field "
+            "and is not called noisy."),
+        references=(_PREP, _MNE),
+    ),
+    "meeg.follows": Explanation(
+        title="Follows its type",
+        short=("How well the channel correlates with the other channels of its type. An EEG "
+               "channel at a normal level that follows nothing (below 0.6) is uncorrelated."),
+        measures="Whether a channel shares the signals its neighbours of the same type see.",
+        computed=(
+            "In up to 120 segments spread over the recording, the 98th percentile of the "
+            "channel's absolute correlation with the other channels of its type, then the "
+            "median over segments: the PREP pipeline's measure. Judged for EEG; for MEG "
+            "only when asked (Settings > Quality control > MEG and EEG QC), because planar "
+            "gradiometers measure local gradients and do not follow each other."),
+        reading=(
+            "Close to 1 for EEG channels that share the brain's and the reference's "
+            "signals. A low value at a normal level is a channel recording something of "
+            "its own: often a bad contact."),
+        causes="A bad electrode contact, a bridged or broken channel, a mislabelled channel.",
+        caveats=(
+            "For MEG it is shown but not judged by default: with it, MNE's Vectorview "
+            "sample had 203 of 204 gradiometers uncorrelated."),
+        references=(_PREP,),
+    ),
+    "meeg.line_noise": Explanation(
+        title="Line noise",
+        short=("The power at the line frequency over the power around it, against the "
+               "channel's type, in dB. Above 10 dB over its type the channel has line noise."),
+        measures="Mains interference picked up by one channel more than by its type.",
+        computed=(
+            "From the segments' Hann-windowed spectra averaged over the recording: the "
+            "mean power within 0.6 Hz of the line frequency over the median power 1.5 to "
+            "6 Hz away, in dB, minus the type's median of the same. Needs the recording's "
+            "PowerLineFrequency."),
+        reading=(
+            "Around zero is the type's usual. A channel well above its type has line "
+            "noise: usually better filtered (a notch) than dropped, so it is not among the "
+            "suggested bad channels."),
+        causes="A poor electrode contact, an unshielded cable, a device near the sensor.",
+        caveats="Not checked when the recording states no line frequency.",
+        references=(_MNE,),
+    ),
+    "meeg.slope": Explanation(
+        title="Spectral exponent",
+        short=("How steeply the channel's power spectrum falls with frequency (the exponent "
+               "of a 1/f^x fit). Compared with its type, much flatter often means sensor noise."),
+        measures=(
+            "The aperiodic slope of the spectrum, the part of the power that is not in "
+            "rhythms: brain signals fall with frequency, white sensor noise does not."),
+        computed=(
+            "Welch spectra of 4 s Hann windows of the signal as recorded (with the "
+            "projectors, before the QC high-pass, which would bend the low end), summed over "
+            "the recording; a straight line is fitted to log10 power against log10 "
+            "frequency between 0.5 and 40 Hz (settings), leaving out 2 Hz around the line "
+            "frequency and its harmonics. The exponent is minus its slope; the report also "
+            "keeps the fit's R squared."),
+        reading=(
+            "Compare a channel with its type: one far flatter is often dominated by sensor "
+            "noise, one far steeper by drifts or movement. Values of about 1 to 2 are common "
+            "for brain signals; the exponent also changes with age, state and task."),
+        causes="Sensor noise flattens; drifts, movement and sweat steepen.",
+        caveats=(
+            "A straight-line fit: a strong alpha peak inside the range pulls it. The "
+            "specparam method, which separates peaks from the aperiodic part, is the "
+            "reference for research use."),
+        references=(_DONOGHUE, _GAO),
+    ),
+    "meeg.cardiac": Explanation(
+        title="Cardiac field",
+        short=("How strongly the heartbeat shows in the channel: its beat-locked average "
+               "over how much single beats vary around it. High values are where the heart shows."),
+        measures="The size of the cardiac artefact in each channel.",
+        computed=(
+            "Up to 300 beats of the believed heart series (see Heart rate), spread over the "
+            "recording; for each channel the signal from 50 ms before to 50 ms after each R "
+            "peak, each window's mean removed. The value is the largest absolute value of "
+            "the average over the standard deviation of the single beats around it. Empty "
+            "when no heartbeat was believed."),
+        reading=(
+            "High values mark the channels where ICA or SSP will find the heart. Around 1 "
+            "or below, the heartbeat is lost in that channel's own signal."),
+        causes="The heart's position relative to the helmet or cap, and the head's position.",
+        caveats=(
+            "A ratio, not an amplitude: two channels with the same artefact differ when "
+            "their own signal does."),
+        references=(_MNE, _GROSS),
+    ),
+    "meeg.head": Explanation(
+        title="Head to sensors",
+        short=("The distance from each magnetometer to the nearest digitised head point, in "
+               "mm. The closer, the stronger the brain's field at the sensor."),
+        measures="How well the head fills the helmet.",
+        computed=(
+            "The sensors are placed in the head frame with the recording's device-to-head "
+            "transform, and each magnetometer's distance to the nearest of the digitised "
+            "head points is taken (at least 30 points are needed). The head is far when the "
+            "mean is above 45 mm (a setting); the head's top below the helmet's top is "
+            "also given."),
+        reading=(
+            "The Oldenburg TRIUX recordings sit at a mean of 36 mm, MNE's Vectorview sample "
+            "at 38 mm. A head far from the sensors gives a weaker signal, most for the "
+            "sensors furthest away."),
+        causes="A small head, a participant slumped or sitting low, a head tilted in the helmet.",
+        caveats=(
+            "The head points are the scalp, not the brain, and their density varies: few "
+            "points over a region place it further than it is. The head's position at the "
+            "start of the recording only."),
+        references=(_GROSS,),
+    ),
+    "meeg.maxfilter": Explanation(
+        title="MaxFilter's bad channels",
+        short=("The channels MaxFilter's automatic detection marked bad, read from its log "
+               "beside the recording, shown beside QC's own suggestions."),
+        measures="A second opinion on the bad channels, from the system's own software.",
+        computed=(
+            "A .txt or .log beside the recording that names it as the file MaxFilter read "
+            "or wrote; its 'Static bad channels' line, channel numbers turned into names "
+            "(113 is MEG0113)."),
+        reading=(
+            "A channel both mark is almost certainly bad. One MaxFilter dropped and QC calls "
+            "normal was probably fine for this recording; one QC flags and MaxFilter kept "
+            "is worth a look in the traces."),
+        causes="Different methods: MaxFilter judges by its field model, QC by level and spread.",
+        caveats=(
+            "Only a log saved beside the recording is read; after conversion it lives in "
+            "sourcedata/."),
+        references=(_TSSS,),
+    ),
+}
+
+
 #: Every explanation, by key: ``anat.<metric>``, ``dwi.<metric>`` (per-shell
 #: metrics as ``*`` patterns), ``group.<kind>.<group>``,
-#: ``plot.<bold|dwi>.<row id>`` and ``map.bold.<map>``.
+#: ``plot.<bold|dwi>.<row id>``, ``map.bold.<map>``, ``plot.meeg.<metric>``
+#: and ``meeg.<channel measure>``.
 ENTRIES: dict[str, Explanation] = {
     **_ANAT_GROUPS,
     **_ANAT_NOISE,
@@ -2256,6 +2581,7 @@ ENTRIES: dict[str, Explanation] = {
     **_BOLD_PLOTS,
     **_DWI_PLOTS,
     **_BOLD_MAPS,
+    **_MEEG,
 }
 
 
