@@ -124,3 +124,80 @@ def test_preflight_summary_flags_existing_subjects(tmp_path: Path, caplog):
     msg = " ".join(r.getMessage() for r in caplog.records)
     assert "already present" in msg and "sub-001" in msg
     assert "1 new" in msg  # sub-002 is new
+
+
+# ---------------------------------------------------------------------------
+# A series already converted under another name is not written again
+# ---------------------------------------------------------------------------
+
+def _sidecar(uid: str) -> str:
+    import json
+
+    return json.dumps({"SeriesInstanceUID": uid, "EchoTime": 0.03})
+
+
+def test_a_renamed_series_is_not_written_a_second_time(tmp_path: Path, caplog):
+    """A re-scan named the same series run-2 instead of run-1 (or a new
+    default renamed it): the name-by-name merge would add a second copy."""
+    target = _target(tmp_path, {
+        "func/sub-001_task-a_run-1_bold.nii.gz": "OLD",
+        "func/sub-001_task-a_run-1_bold.json": _sidecar("1.2.3"),
+    })
+    s = _staging(tmp_path, {
+        "func/sub-001_task-a_run-2_bold.nii.gz": "SAME DATA",
+        "func/sub-001_task-a_run-2_bold.json": _sidecar("1.2.3"),
+        "anat/sub-001_T1w.nii.gz": "T1",
+        "anat/sub-001_T1w.json": _sidecar("9.9.9"),
+    })
+    with caplog.at_level(logging.WARNING):
+        added, replaced, kept = _merge_commit(s, target, on_existing="skip")
+    assert (added, replaced, kept) == (2, 0, 2)
+    assert not (target / "func/sub-001_task-a_run-2_bold.nii.gz").exists()
+    assert (target / "anat/sub-001_T1w.nii.gz").exists()
+    assert "func/sub-001_task-a_run-1_bold" in caplog.text
+    assert "Rename them in the Editor" in caplog.text
+
+
+def test_the_same_name_is_an_ordinary_collision(tmp_path: Path):
+    target = _target(tmp_path, {"func/sub-001_task-a_bold.json": _sidecar("1.2.3")})
+    s = _staging(tmp_path, {"func/sub-001_task-a_bold.json": _sidecar("1.2.3")})
+    assert _merge_commit(s, target, on_existing="skip") == (0, 0, 1)
+
+
+def test_replace_writes_it_anyway_and_says_so(tmp_path: Path, caplog):
+    target = _target(tmp_path, {"func/sub-001_task-a_run-1_bold.json": _sidecar("1.2.3")})
+    s = _staging(tmp_path, {"func/sub-001_task-a_run-2_bold.json": _sidecar("1.2.3")})
+    with caplog.at_level(logging.WARNING):
+        assert _merge_commit(s, target, on_existing="replace") == (1, 0, 0)
+    assert (target / "func/sub-001_task-a_run-2_bold.json").exists()
+    assert "written under a new name" in caplog.text
+
+
+def test_error_refuses_a_renamed_series(tmp_path: Path):
+    target = _target(tmp_path, {"func/sub-001_task-a_run-1_bold.json": _sidecar("1.2.3")})
+    s = _staging(tmp_path, {"func/sub-001_task-a_run-2_bold.json": _sidecar("1.2.3")})
+    with pytest.raises(CollisionAbort, match="already in the dataset under another name"):
+        _merge_commit(s, target, on_existing="error")
+
+
+def test_an_anonymised_dataset_is_recognised_through_its_pseudonyms(tmp_path: Path):
+    from bidsmgr.anonymise import state as anon_state
+
+    root = tmp_path / "out"
+    st = anon_state.State()
+    (root / anon_state.STATE_FILE).parent.mkdir(parents=True)
+    (root / anon_state.STATE_FILE).write_text(st.to_json())
+    target = _target(tmp_path, {"func/sub-001_task-a_run-1_bold.json": _sidecar(st.uid("1.2.3"))})
+    s = _staging(tmp_path, {"func/sub-001_task-a_run-2_bold.json": _sidecar("1.2.3")})
+    assert _merge_commit(s, target, on_existing="skip") == (0, 0, 1)
+    assert not (target / "func/sub-001_task-a_run-2_bold.json").exists()
+
+
+def test_one_series_split_into_several_files_keeps_each_of_its_names(tmp_path: Path):
+    """Echoes of one series share its UID; the same names are collisions,
+    not renamed copies."""
+    target = _target(tmp_path, {f"anat/sub-001_echo-{e}_MEGRE.json": _sidecar("1.2.3")
+                                for e in (1, 2)})
+    s = _staging(tmp_path, {f"anat/sub-001_echo-{e}_MEGRE.json": _sidecar("1.2.3")
+                            for e in (1, 2)})
+    assert _merge_commit(s, target, on_existing="skip") == (0, 0, 2)

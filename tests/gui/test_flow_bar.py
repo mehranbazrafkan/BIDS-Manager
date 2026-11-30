@@ -19,8 +19,8 @@ def _bar(qtbot, width: int = 400) -> FlowBar:
     bar = FlowBar(h_spacing=8, v_spacing=4)
     qtbot.addWidget(bar)
     bar.resize(width, 60)
-    bar.show()
-    qtbot.waitExposed(bar)
+    with qtbot.waitExposed(bar):
+        bar.show()
     return bar
 
 

@@ -96,8 +96,8 @@ def make_df(rows) -> pd.DataFrame:
 def test_raw_fs_pane_starts_empty(qtbot) -> None:
     pane = RawFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     assert pane._empty.isVisible()
     assert not pane._tree.isVisible()
 
@@ -111,8 +111,8 @@ def test_raw_fs_pane_populates_from_root(qtbot, tmp_path: Path) -> None:
 
     pane = RawFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
 
     assert pane._tree.isVisible()
@@ -134,8 +134,8 @@ def test_raw_fs_pane_populates_from_root(qtbot, tmp_path: Path) -> None:
 def test_raw_fs_pane_clears_on_none(qtbot, tmp_path: Path) -> None:
     pane = RawFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     pane.set_root(None)
     assert pane._empty.isVisible()
@@ -169,8 +169,8 @@ def test_raw_fs_pane_skips_dot_directories(qtbot, tmp_path: Path) -> None:
 def test_filter_pane_starts_empty(qtbot) -> None:
     pane = FilterPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     assert pane._empty.isVisible()
     assert not pane._tree.isVisible()
 
@@ -189,8 +189,8 @@ def test_filter_pane_builds_tree_from_model(qtbot) -> None:
     model = InventoryTableModel(df)
     pane = FilterPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.bind_model(model)
 
     assert pane._tree.isVisible()

@@ -81,8 +81,8 @@ def _make_window(qtbot, qapp, monkeypatch, tmp_path, *, guide=False):
     win = MainWindow(theme)
     qtbot.addWidget(win)
     win.resize(1400, 900)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win.picks = picks
     win.theme_manager = theme
     _settle(qtbot)

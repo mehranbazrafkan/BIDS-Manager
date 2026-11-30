@@ -710,8 +710,8 @@ def test_a_wrapped_label_takes_the_height_its_text_needs(qtbot) -> None:
     layout.addWidget(label)
     layout.addStretch(1)
     host.resize(700, 400)
-    host.show()
-    qtbot.waitExposed(host)
+    with qtbot.waitExposed(host):
+        host.show()
 
     assert label.objectName() == "dlg-hint"
     one_line = label.fontMetrics().height()

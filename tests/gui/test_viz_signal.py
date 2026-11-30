@@ -77,8 +77,8 @@ def _viewer(qtbot, size=(1000, 640)) -> Viewer:
     viewer = Viewer(kind="signal")
     qtbot.addWidget(viewer)
     viewer.resize(*size)
-    viewer.show()
-    qtbot.waitExposed(viewer)
+    with qtbot.waitExposed(viewer):
+        viewer.show()
     return viewer
 
 
@@ -108,8 +108,8 @@ def _pane(qtbot):
     pane = TsvViewerPane()
     qtbot.addWidget(pane)
     pane.resize(900, 600)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     return pane
 
 

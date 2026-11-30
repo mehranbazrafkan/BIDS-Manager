@@ -100,6 +100,11 @@ class ConvertWorker(QThread):
         parent=None,
     ) -> None:
         super().__init__(parent)
+        from ..cli.convert import ConvertSummary
+
+        #: What the conversion counted (failed subjects and recordings),
+        #: filled while it runs and read by the view once it has finished.
+        self.summary = ConvertSummary()
         self._df = df
         self._tsv = Path(tsv)
         self._bids_parent = Path(bids_parent)
@@ -175,6 +180,7 @@ class ConvertWorker(QThread):
                 drop_volumes=self._drop_volumes,
                 physio_layout=self._physio_layout,
                 physio_align=self._physio_align,
+                summary=self.summary,
             )
             if rc == 130 or self._stop.is_set():
                 # 130 = run_convert's "stopped before all subjects" code.
@@ -182,6 +188,9 @@ class ConvertWorker(QThread):
                 self.stopped.emit()
                 return
             verdict = "completed" if rc == 0 else f"completed with {rc} subject failure(s)"
+            if self.summary.failed_recordings:
+                verdict += (f"; {self.summary.failed_recordings} recording(s) could not "
+                            "be converted")
             self.progress.emit(f"Conversion {verdict}")
             self.finished_with_result.emit(rc, self._bids_parent)
         except Exception:

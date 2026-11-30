@@ -69,10 +69,11 @@ class ConsolidationCandidate:
 
 
 def _stem(name: str) -> str:
-    for ext in (".nii.gz", ".tsv.gz", ".fif.gz"):
-        if name.endswith(ext):
-            return name[: -len(ext)]
-    return Path(name).stem
+    """The name without its extension, cut at the first dot
+    (``schema.split_name``): ``.ome.tif`` and ``.dlabel.nii`` included."""
+    from .. import schema as schema_mod
+
+    return schema_mod.split_name(name)[0]
 
 
 def entities_of(name: str) -> "OrderedDict[str, str]":
@@ -159,12 +160,17 @@ def explain(root: Path, target: Path, field: str) -> list[Source]:
 
 
 def _data_file_for(sidecar: Path) -> Optional[Path]:
-    """The data file a sidecar belongs to, for resolving inheritance."""
-    stem = sidecar.stem
-    for ext in (".nii.gz", ".nii", ".edf", ".bdf", ".set", ".vhdr", ".fif",
-                ".tsv", ".snirf", ".ds"):
-        candidate = sidecar.with_name(stem + ext)
-        if candidate.exists():
+    """The data file a sidecar belongs to, for resolving inheritance: the
+    file or folder beside it with the same name and another extension. A list
+    of ten extensions stood here and missed physio ``.tsv.gz``, the MEG
+    ``.con``/``.sqd``/``.kdf``, iEEG ``.nwb``/``.mefd`` and the microscopy
+    images, so those sidecars were walked as their own target."""
+    import glob
+
+    stem = _stem(sidecar.name)
+    for candidate in sorted(sidecar.parent.glob(glob.escape(stem) + ".*")):
+        if candidate != sidecar and _stem(candidate.name) == stem \
+                and not candidate.name.endswith(".json"):
             return candidate
     return None
 

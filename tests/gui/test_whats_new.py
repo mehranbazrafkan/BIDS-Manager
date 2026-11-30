@@ -337,8 +337,8 @@ def test_every_scene_paints_at_every_moment(qtbot, isolated_settings, theme_id) 
 
     ThemeManager(QApplication.instance()).apply(theme_id)
     dialog, page = _scenes_dialog(qtbot, (1000, 600))
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     assert page.stage.is_running()
     for i, scene in enumerate(page.stage.scenes):
         page.stage.set_scene(i, by_user=True)
@@ -354,8 +354,8 @@ def test_every_scene_paints_at_every_moment(qtbot, isolated_settings, theme_id) 
 def test_a_frame_is_cheap(qtbot, isolated_settings) -> None:
     """At 60 frames a second a frame has 16 ms; every scene stays far below."""
     dialog, page = _scenes_dialog(qtbot, (1000, 600))
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     for i, scene in enumerate(page.stage.scenes):
         page.stage.set_scene(i, by_user=True)
         page.stage.set_time(0.5)
@@ -403,8 +403,8 @@ def test_arrow_keys_pick_the_previous_or_next(qtbot, isolated_settings) -> None:
     from PyQt6.QtCore import Qt
 
     dialog, page = _scenes_dialog(qtbot)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     dialog._buttons["continue"].setFocus()
     qtbot.keyClick(dialog, Qt.Key.Key_Right)
     assert page.stage.index() == 1 and not page.stage.is_auto()
@@ -447,8 +447,8 @@ def test_the_text_fits_at_a_larger_font(qtbot, isolated_settings) -> None:
         qtbot.addWidget(dialog)
         dialog.resize(1300, 780)
         page = dialog.page()
-        dialog.show()
-        qtbot.waitExposed(dialog)
+        with qtbot.waitExposed(dialog):
+            dialog.show()
         main = dialog._buttons["continue"]
         assert main.text() == "Next: what 1.5.0 brought"
         for button in [*page.feature_buttons, dialog.release_button, main]:
@@ -516,8 +516,8 @@ def test_the_150_page_paints_and_stops_when_hidden(qtbot, isolated_settings, the
     ThemeManager(QApplication.instance()).apply(theme_id)
     dialog = wn.WhatsNewDialog(start="1.5.0")
     qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     canvas = dialog.page().canvas
     assert canvas.is_running()
     for t in (0.0, 1.0, wn.GATHER_AT + 0.7, wn.SETTLED + 3.0):

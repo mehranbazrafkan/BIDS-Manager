@@ -15,6 +15,7 @@ from pathlib import Path
 import mne
 import numpy as np
 import pandas as pd
+import pytest
 
 from bidsmgr.cli import convert as cli_convert
 from bidsmgr.cli import scan as cli_scan
@@ -57,3 +58,24 @@ def test_a_clean_conversion_still_exits_0(tmp_path: Path) -> None:
     rc = cli_convert.main([str(tsv), str(tmp_path / "out"), "--raw-root", str(raw_root),
                            "--no-log-file"])
     assert rc == 0
+
+
+class _Help:
+    def __init__(self, stdout: str) -> None:
+        self.stdout, self.stderr, self.returncode = stdout, "", 0
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Chris Rorden's dcm2niiX version v1.0.20261029  (JP2:OpenJPEG) Clang ARM (64-bit MacOS)\n"
+     "usage: dcm2niix [options] <in_folder>\n Options :\n",
+     "Chris Rorden's dcm2niiX version v1.0.20261029  (JP2:OpenJPEG) Clang ARM (64-bit MacOS)"),
+    ("\n\nsomething without the word\nusage: x\n", "something without the word"),
+    ("", "unknown"),
+])
+def test_the_dcm2niix_provenance_is_its_banner_alone(monkeypatch, text, expected) -> None:
+    """The usage line that followed the banner was written into every
+    dataset_description.json's GeneratedBy."""
+    from bidsmgr.cli import convert as convert_mod
+
+    monkeypatch.setattr(convert_mod.subprocess, "run", lambda *a, **k: _Help(text))
+    assert convert_mod._dcm2niix_version_string(Path("dcm2niix")) == expected

@@ -367,7 +367,7 @@ COLUMN_DESCRIPTIONS: dict[str, str] = {
     "companion_files": "Already-curated companion files (events / beh / stim) linked to this row and copied into BIDS on convert. Edit via the Properties panel.",
     "probe_n_nifti": "NIfTI files dcm2niix actually produced in a --probe-convert run.",
     "probe_n_vols":  "Volumes dcm2niix actually produced in a --probe-convert run.",
-    "repetition_type": "Repeat classification, e.g. suspected_abort (operator restart).",
+    "repetition_type": "What the scan made of a repeat: isolated, planned, repeated (complete, started again soon after; kept), suspected_abort (stopped; left out), duplicate (one series twice; left out), trivial (a by-product; left out).",
     "issues": "Scanner-detected notes: non-image series, B0 reroute, missing entity, ...",
 }
 
@@ -1209,7 +1209,7 @@ class InventoryTableModel(QAbstractTableModel):
         # Highlight overlay (purple tint) — published on every cell
         # so delegates can paint it on top of the row-state tint.
         if role == HIGHLIGHT_ROLE:
-            return self._highlight_aborts and self.is_row_aborted(row)
+            return self._highlight_aborts and self.is_flagged_repeat(row)
 
         # Hovering any cell of a flagged row surfaces the scanner's
         # ``issues`` (e.g. the "non-image series" reason) so the
@@ -1511,15 +1511,17 @@ class InventoryTableModel(QAbstractTableModel):
     # Aborted-sequence highlighting
     # ------------------------------------------------------------------
 
-    def is_row_aborted(self, row: int) -> bool:
-        """``True`` if the scanner flagged this row as ``suspected_abort``.
+    def is_flagged_repeat(self, row: int) -> bool:
+        """``True`` if the scan flagged this row as a repeat worth a look.
 
-        Aborts are operator-restart cases: same SeriesDescription as a
-        later companion, within the scanner's redo window, neither side
-        trivial. The scan already sets ``include=0`` for these so they
-        won't convert by default; this helper just powers the
-        "Highlight aborts" toolbar overlay.
+        ``FLAGGED_REPEATS``: a stopped attempt (``suspected_abort``) or a
+        second copy of one series (``duplicate``), both already left out, and
+        a complete run started again soon after (``repeated``), kept for the
+        user to decide. Powers the "Highlight repeats" toolbar overlay; the
+        reason is in the row's issues.
         """
+        from ...inventory.types import FLAGGED_REPEATS
+
         if not (0 <= row < len(self._df)):
             return False
         if "repetition_type" not in self._df.columns:
@@ -1527,7 +1529,7 @@ class InventoryTableModel(QAbstractTableModel):
         v = self._df.at[row, "repetition_type"]
         if pd.isna(v):
             return False
-        return str(v).strip() == "suspected_abort"
+        return str(v).strip() in FLAGGED_REPEATS
 
     def set_highlight_aborts(self, enabled: bool) -> None:
         """Toggle the purple-tint overlay for ``suspected_abort`` rows.

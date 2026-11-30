@@ -57,8 +57,8 @@ def panel(qtbot):
     conv = ConverterPanel()
     qtbot.addWidget(conv)
     conv.resize(1500, 900)
-    conv.show()
-    qtbot.waitExposed(conv)
+    with qtbot.waitExposed(conv):
+        conv.show()
     conv.load_inventory(_study())
     return conv
 

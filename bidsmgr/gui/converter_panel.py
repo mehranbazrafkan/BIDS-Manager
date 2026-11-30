@@ -160,6 +160,9 @@ class ConverterPanel(QWidget):
         self._model: Optional[InventoryTableModel] = None
         self._scan_worker: Optional[ScanWorker] = None
         self._convert_worker: Optional[ConvertWorker] = None
+        #: The last conversion's counts, kept after its worker is gone
+        #: (the dialog can open after the post-convert chain).
+        self._convert_summary = None
         self._metadata_worker: Optional[MetadataWorker] = None
         self._validate_worker: Optional[ValidateWorker] = None
         # The folder the Raw input bar shows: what Scan reads next. With a
@@ -687,7 +690,7 @@ class ConverterPanel(QWidget):
         self._model = InventoryTableModel(df, project=self._project, parent=self)
         self._guide_row_clicks = 0
         self._guide_tables += 1
-        # Apply the user's "Highlight aborts" preference to the fresh model.
+        # Apply the user's "Highlight repeats" preference to the fresh model.
         self._model.set_highlight_aborts(self._aborts_btn.isChecked())
         self._table.setModel(self._model)
         self._apply_column_widths()
@@ -948,16 +951,16 @@ class ConverterPanel(QWidget):
         # they're available before _build_inspection_pane runs, but
         # they're added to the inspection pane's footer (closer to the
         # table they act on), not to this toolbar.
-        self._aborts_btn = QPushButton("  Highlight aborts")
+        self._aborts_btn = QPushButton("  Highlight repeats")
         self._aborts_btn.setObjectName("tb-btn-toggle")
         icons.apply_button(self._aborts_btn, "highlight")
         self._aborts_btn.setCheckable(True)
         self._aborts_btn.setChecked(self._app_settings.highlight_aborts)
         self._aborts_btn.setToolTip(
-            "Highlight in purple any row the scanner flagged as "
-            "``suspected_abort`` (operator restart after a noisy / blurry "
-            "attempt). These rows are already auto-deselected; the "
-            "overlay just makes them easy to spot."
+            "Highlight the rows the scan found repeated: a stopped attempt "
+            "and a second copy of one series (both left out), and a complete "
+            "run started again soon after (kept, for you to decide). Each "
+            "row's issues say why, with the numbers."
         )
         self._aborts_btn.toggled.connect(self._on_aborts_toggled)
 
@@ -2201,6 +2204,7 @@ class ConverterPanel(QWidget):
         worker.stopped.connect(self._on_convert_stopped)
         worker.finished.connect(self._on_convert_worker_qt_finished)
         self._convert_worker = worker
+        self._convert_summary = worker.summary
         # Flip the Run button to "Stop conversion" and lock out Scan.
         self._set_convert_running(True)
         worker.start()
@@ -2235,18 +2239,31 @@ class ConverterPanel(QWidget):
         self._show_convert_dialog(rc, bids_parent)
 
     def _show_convert_dialog(self, rc: int, bids_parent: Path) -> None:
+        summary = self._convert_summary
+        failed = summary.failed_recordings if summary is not None else 0
         msg = QMessageBox(self)
-        if rc == 0:
+        if rc == 0 and not failed:
             msg.setIcon(QMessageBox.Icon.Information)
             msg.setWindowTitle("Conversion complete")
             msg.setText(f"Output written to: {bids_parent}")
+        elif rc == 0:
+            # Every subject committed, but not every recording in them: a
+            # dataset with a recording missing must not read as complete.
+            msg.setIcon(QMessageBox.Icon.Warning)
+            msg.setWindowTitle("Conversion finished, some recordings failed")
+            msg.setText(
+                f"Output written to: {bids_parent}\n\n"
+                f"{failed} recording(s) could not be converted and are not in the "
+                f"dataset. The Log panel says which and why."
+            )
         else:
             msg.setIcon(QMessageBox.Icon.Warning)
             msg.setWindowTitle("Conversion finished with errors")
-            msg.setText(
-                f"{rc} subject(s) failed. See "
-                f"<bids_root>/.bidsmgr/errors/ for per-subject logs."
-            )
+            text = (f"{rc} subject(s) failed. See "
+                    f"<bids_root>/.bidsmgr/errors/ for per-subject logs.")
+            if failed:
+                text += f"\n\n{failed} recording(s) could not be converted."
+            msg.setText(text)
         msg.exec()
 
     # ------------------------------------------------------------------

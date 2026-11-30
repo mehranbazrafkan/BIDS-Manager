@@ -41,6 +41,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Mapping, Optional, Sequence
 
+from .. import schema as _schema
+
 #: Where a value in a predicted file comes from.
 SOURCES = {
     "scan": "read from the header during the scan",
@@ -56,6 +58,17 @@ _FILE_BASED_EEG = {".edf": ".edf", ".bdf": ".bdf", ".set": ".set", ".vhdr": ".vh
 _MEG_FORMATS = {".fif": ".fif", ".fif.gz": ".fif", ".ds": ".ds", ".con": ".con", ".sqd": ".sqd",
                 ".kdf": ".kdf"}
 _MNE_DATATYPES = ("eeg", "ieeg", "meg", "nirs")
+
+
+@lru_cache(maxsize=None)
+def _mne_keeps(datatype: str) -> tuple[str, ...]:
+    """The formats mne-bids writes as recorded for ``datatype`` (its
+    ``ALLOWED_DATATYPE_EXTENSIONS``); the rest it re-encodes."""
+    try:
+        from mne_bids.config import ALLOWED_DATATYPE_EXTENSIONS
+    except Exception:  # noqa: BLE001 - mne-bids is a dependency; be safe anyway
+        return tuple(_FILE_BASED_EEG)
+    return tuple(ALLOWED_DATATYPE_EXTENSIONS.get(datatype, ()))
 
 
 @dataclass(frozen=True)
@@ -372,7 +385,10 @@ def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
         elif datatype == "nirs":
             data_ext = ".snirf"
         else:
-            data_ext = _FILE_BASED_EEG.get(ext, ".vhdr")
+            # Kept as recorded when mne-bids keeps that format for this
+            # datatype (its own list: iEEG has no .bdf), else BrainVision.
+            data_ext = ext if ext in _FILE_BASED_EEG and ext in _mne_keeps(datatype) \
+                else ".vhdr"
         add(f"{base}{data_ext}", origin, renamed=renamed)
         if data_ext == ".vhdr":
             add(f"{base}.eeg", origin)
@@ -844,7 +860,8 @@ def _fresh_dataset() -> str:
     folder = tempfile.mkdtemp(prefix="bidsmgr-preview-")
     atexit.register(shutil.rmtree, folder, True)
     Path(folder, "dataset_description.json").write_text(
-        json.dumps({"Name": "preview", "BIDSVersion": "1.10.0", "DatasetType": "raw"}),
+        json.dumps({"Name": "preview", "BIDSVersion": _schema.bids_version(),
+                    "DatasetType": "raw"}),
         encoding="utf-8")
     return folder
 
@@ -1489,9 +1506,14 @@ def _eeg_fields(df, row, renamed: bool, spec, out: _Fields) -> None:
     out.put("SoftwareFilters", UNKNOWN if fif else "n/a", "converter")
     out.put("RecordingDuration", UNKNOWN, "converter")
     out.put("RecordingType", "continuous", "converter")
-    if datatype in ("eeg", "ieeg"):
+    # What mne-bids writes (``write._sidecar_json``): the EEG reference
+    # fields for EEG, ``iEEGReference`` (REQUIRED) for iEEG. The EEG ones were
+    # predicted for iEEG too, where the standard does not declare them.
+    if datatype == "eeg":
         for key in ("EEGReference", "EEGGround", "EEGPlacementScheme"):
             out.put(key, "n/a", "converter")
+    elif datatype == "ieeg":
+        out.put("iEEGReference", "n/a", "converter")
     if datatype == "meg":
         out.put("DewarPosition", "n/a", "converter")
     # The conversion's enrichment writes the task protocol, on the file it
@@ -1628,7 +1650,9 @@ def _sidecar(df, row, planned: PlannedFile, options: PlanOptions, features, spec
         if removed:
             out.put("NumberOfVolumesDiscardedByUser", removed, "settings")
 
-    if suffix not in ("channels", "events", "coordsystem", "electrodes", "physio", "physioevents"):
+    # Only an image can be defaced: a suffix the standard stores as NIfTI here
+    # (a hand list of tables let a PET blood table or an ASL context through).
+    if {".nii", ".nii.gz"} & set(_schema.list_extensions(datatype, suffix)):
         note = _deface(df, row, datatype, suffix, options, features, out)
         if note:
             notes.append(note)

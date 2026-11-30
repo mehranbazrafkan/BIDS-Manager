@@ -259,6 +259,41 @@ class ClsContrast(_Section):
         1, 10, step=1, unit="volumes")
 
 
+class ClsRuns(_Section):
+    """When a recording is a repeat, a stopped attempt or a copy."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True,
+                              title="Repeated and aborted runs")
+
+    redo_window_s: int = _num(
+        300, "A redo follows within",
+        "The same protocol with the same name started again this soon after is a "
+        "redo of the earlier attempt rather than a planned run.", 30, 3600, step=30,
+        unit="s")
+    complete_percent: int = _num(
+        90, "An attempt is complete with",
+        "The share of the redo's volumes (or, when those are unknown, of the planned "
+        "volumes) an earlier attempt needs. Fewer, and it was stopped: left out, with "
+        "the reason. Below 100 because two attempts stopped by hand at the end of a "
+        "task differ by a few volumes.", 50, 100, step=1, unit="%")
+    complete_redo: Literal["keep", "leave_out"] = Field(
+        "keep", title="A complete run redone soon after",
+        description="Both attempts are complete, so only the person who ran the study "
+                    "knows whether the first was repeated for a reason (motion, a "
+                    "wrong instruction). Keep both, numbered and flagged, or leave the "
+                    "earlier one out.",
+        **_hint(labels={"keep": "Keep both, flagged", "leave_out": "Leave the earlier one out"}))
+    trivial_max_files: int = _num(
+        2, "A by-product has at most",
+        "A series this small beside one of the same name with many times more files is "
+        "a by-product of it (a mosaic summary, a motion report), not an attempt.",
+        1, 10, step=1, unit="files")
+    trivial_ratio: int = _num(
+        10, "Many times more means",
+        "How many times more files the full series beside a by-product has.", 2, 100,
+        step=1, unit="times")
+
+
 class ClassifierConfig(_Section):
     """The whole configuration, as the classifier takes it."""
 
@@ -269,6 +304,7 @@ class ClassifierConfig(_Section):
     echoes: ClsEchoes = Field(default_factory=ClsEchoes)
     series: ClsSeries = Field(default_factory=ClsSeries)
     contrast: ClsContrast = Field(default_factory=ClsContrast)
+    runs: ClsRuns = Field(default_factory=ClsRuns)
     #: Changes to the evidence rules, laid over the shipped ``rulebook.json``
     #: (``{"candidates": {name: {...}}}``: a candidate given replaces the
     #: shipped one with its evidence lines and weights, ``null`` removes it).
@@ -291,4 +327,5 @@ def load_json(text: str) -> ClassifierConfig:
 
 
 __all__ = ["DEFAULT", "ClassifierConfig", "ClsAnatomy", "ClsContrast", "ClsEchoes",
-           "ClsGeneral", "ClsGradientEcho", "ClsSeries", "ClsWeights", "key", "load_json"]
+           "ClsGeneral", "ClsGradientEcho", "ClsRuns", "ClsSeries", "ClsWeights", "key",
+           "load_json"]

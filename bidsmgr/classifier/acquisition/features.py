@@ -349,6 +349,7 @@ def series_facts(ds) -> dict:
         "multiband": None, "shim": None, "mt": False, "csa_b": None,
         "enhanced_tes": [], "enhanced_bs": [], "enhanced_volumes": None,
         "enhanced_directions": 0, "protocol_echoes": None, "asl_mode": None,
+        "planned_volumes": None,
     }
     if "siemens" in manufacturer.lower():
         csa, protocol = _siemens_private(ds)
@@ -374,6 +375,12 @@ def series_facts(ds) -> dict:
         # The echoes the protocol acquired: a phase difference image is
         # reconstructed from two and carries only one echo time itself.
         facts["protocol_echoes"] = _float(protocol.get("lContrasts"))
+        # The measurements the protocol planned: lRepetitions counts the
+        # repeats AFTER the first, and the protocol leaves it out when there
+        # are none. Read only from a protocol that was found at all.
+        if protocol:
+            reps = _float(protocol.get("lRepetitions"))
+            facts["planned_volumes"] = int(reps) + 1 if reps is not None else 1
         mtc = protocol.get("sPrepPulses.ucMTC") or protocol.get("sPrepPulses.ucMtcMode")
         facts["mt"] = mtc not in (None, "", "0", "0x0", "0x1") or \
             "MTC" in facts["sequence_variant"] or "MT" in facts["scan_options"]
@@ -462,6 +469,10 @@ class SeriesFeatures:
     part: str = ""                                 # "mag" | "phase" | "real" | "imag" | ""
     echo_times: list[float] = field(default_factory=list)   # ms, distinct
     protocol_echoes: Optional[int] = None          # echoes the protocol acquired (Siemens)
+    #: Volumes the protocol planned: Siemens ``lRepetitions`` + 1, otherwise
+    #: the header's NumberOfTemporalPositions. Compared with ``n_volumes`` to
+    #: tell a stopped run from a complete one.
+    planned_volumes: Optional[int] = None
     repetition_time: Optional[float] = None        # s
     inversion_time: Optional[float] = None         # s
     flip_angle: Optional[float] = None             # degrees
@@ -536,6 +547,15 @@ def phase_direction(axis: str, positive: Optional[float], orientation) -> str:
     k = max(range(3), key=lambda i: abs(vector[i]))
     sign = (1 if vector[k] > 0 else -1) * (1 if positive >= 0.5 else -1)
     return _DIR_LABELS[("xyz"[k], sign)]
+
+
+def _planned_volumes(series: dict) -> Optional[int]:
+    """The protocol's planned volumes, else the header's temporal positions."""
+    for key in ("planned_volumes", "temporal_positions"):
+        value = series.get(key)
+        if value:
+            return int(value)
+    return None
 
 
 def build(files: Iterable[dict], series: dict, *, n_files: int) -> SeriesFeatures:
@@ -623,6 +643,7 @@ def build(files: Iterable[dict], series: dict, *, n_files: int) -> SeriesFeature
         part=(parts.pop() if len(parts) == 1 else ""),
         echo_times=tes,
         protocol_echoes=int(series["protocol_echoes"]) if series.get("protocol_echoes") else None,
+        planned_volumes=_planned_volumes(series),
         repetition_time=(series["tr"] / 1000.0) if series.get("tr") else None,
         inversion_time=(series["ti"] / 1000.0) if series.get("ti") else None,
         flip_angle=series.get("flip"),

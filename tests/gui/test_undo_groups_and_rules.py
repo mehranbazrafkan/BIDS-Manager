@@ -354,8 +354,8 @@ def test_rename_a_subject_and_a_session_from_the_tree(qtbot, isolated_settings,
 
 def test_the_table_menu_offers_new_numbers(qtbot, isolated_settings, tmp_path) -> None:
     panel = _panel(qtbot, tmp_path, _people_rows())
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
     panel._table.clearSelection()
     panel._table.selectRow(2)
     pos = panel._table.visualRect(panel._model.index(2, 1)).center()

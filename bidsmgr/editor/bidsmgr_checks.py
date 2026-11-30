@@ -39,22 +39,6 @@ def _datatype_names() -> frozenset[str]:
     """
     return frozenset(schema_mod.list_datatypes())
 
-# Multi-part extensions stripped (longest first) to recover the BIDS suffix.
-_KNOWN_EXTS: tuple[str, ...] = (
-    ".nii.gz", ".tsv.gz", ".nii", ".json", ".tsv", ".bval", ".bvec",
-    ".edf", ".bdf", ".set", ".vhdr", ".fif", ".fif.gz",
-)
-
-
-# Data-file extensions whose metadata lives in a sibling ``.json`` sidecar.
-# Longest-first so multi-part extensions strip correctly. Used to find the
-# editable sidecar for a finding attached to a data file.
-_DATA_EXTS: tuple[str, ...] = (
-    ".nii.gz", ".nii", ".fif.gz", ".fif", ".edf", ".bdf", ".gdf", ".set",
-    ".vhdr", ".cnt", ".con", ".sqd", ".kdf", ".ds", ".mff", ".mef", ".nwb",
-)
-
-
 def _canonical(name: str) -> str:
     """``EchoTime__fmap`` -> ``EchoTime`` (strip the schema's context suffix)."""
     return name.split("__", 1)[0]
@@ -65,13 +49,14 @@ def sibling_json(path: Path) -> Optional[Path]:
     ``*_bold.json``), or ``None`` if ``path`` is not a recognised data file.
 
     Purely a name transform - the caller checks whether the sidecar exists.
+    Any extension but ``.json`` (``schema.split_name``): a hand list of data
+    formats left out ``.snirf``, motion ``.tsv``, physio ``.tsv.gz`` and the
+    microscopy images, so their findings never reached the editable JSON.
     """
-    name = path.name
-    lower = name.lower()
-    for ext in _DATA_EXTS:
-        if lower.endswith(ext):
-            return path.with_name(name[: -len(ext)] + ".json")
-    return None
+    stem, extension = schema_mod.split_name(path.name)
+    if not stem or not extension or extension == ".json":
+        return None
+    return path.with_name(stem + ".json")
 
 
 def value_kind(value: object) -> str:
@@ -112,12 +97,9 @@ def infer_datatype_suffix(
             datatype = part
             break
 
-    stem = path.name
-    for ext in _KNOWN_EXTS:
-        if stem.endswith(ext):
-            stem = stem[: -len(ext)]
-            break
-
+    # The stem ends at the first dot (``schema.split_name``): stripping a
+    # hand list of extensions left ``nirs.snirf`` and ``meg.con`` as suffixes.
+    stem, _extension = schema_mod.split_name(path.name)
     suffix: Optional[str] = None
     for tok in reversed(stem.split("_")):
         if tok and "-" not in tok:

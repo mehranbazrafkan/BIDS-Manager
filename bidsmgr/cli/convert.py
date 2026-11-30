@@ -47,6 +47,7 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import defaultdict
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Iterable, NamedTuple, Optional
@@ -1221,6 +1222,35 @@ def _merge_commit(
         _rename_into_place(staging_subject, target)
         return (len(staged), 0, 0)
 
+    # A series already in this subject under ANOTHER name (a re-scan named it
+    # differently: a changed setting, a new classifier default) is not a file
+    # collision, so the name-by-name merge below would add a second copy of
+    # it. Names once converted stay: it is kept out unless "replace" says to
+    # write it anyway.
+    again = _already_converted(staging_subject, target)
+    held_back = 0
+    if again:
+        lines = [f"{new} (in the dataset as {', '.join(old)})" for new, old in sorted(again.items())]
+        if on_existing == "error":
+            raise CollisionAbort(
+                f"{target.name}: {len(again)} recording(s) are already in the dataset under "
+                f"another name: {'; '.join(lines[:3])}; aborted (rename them in the Editor, "
+                f"or use --on-existing replace to write them under the new name too)"
+            )
+        if on_existing == "replace":
+            log.warning("%s: written under a new name although the same series is already in "
+                        "the dataset: %s", target.name, "; ".join(lines))
+        else:
+            before = len(staged)
+            staged = [p for p in staged
+                      if _recording_stem(p.relative_to(staging_subject)) not in again]
+            held_back = before - len(staged)
+            log.warning(
+                "%s: %d recording(s) not written, because the same series is already in the "
+                "dataset under another name: %s. Rename them in the Editor, or convert with "
+                "--on-existing replace to write them under the new name too.",
+                target.name, len(again), "; ".join(lines))
+
     colliding = [p for p in staged if (target / p.relative_to(staging_subject)).exists()]
     if colliding and on_existing == "error":
         rels = ", ".join(str(p.relative_to(staging_subject)) for p in colliding[:5])
@@ -1281,7 +1311,58 @@ def _merge_commit(
             "merged into existing %s: %d added, %d replaced, %d kept%s",
             target, added, replaced, kept, tail,
         )
-    return (added, replaced, kept)
+    return (added, replaced, kept + held_back)
+
+
+def _recording_stem(rel: Path) -> str:
+    """A file's recording, as its path without the extension: every file of
+    one recording (``.nii.gz``, ``.json``, ``.bval``) shares it."""
+    name = rel.name
+    stem = name.split(".", 1)[0]
+    return (rel.parent / stem).as_posix()
+
+
+def _series_in(folder: Path) -> dict[str, set[str]]:
+    """``{SeriesInstanceUID: {recording stems}}`` from the sidecars under
+    ``folder`` (dcm2niix keeps the UID, ``-ba n``)."""
+    out: dict[str, set[str]] = defaultdict(set)
+    for js in folder.rglob("*.json"):
+        rel = js.relative_to(folder)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        try:
+            data = json.loads(js.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        uid = data.get("SeriesInstanceUID") if isinstance(data, dict) else None
+        if isinstance(uid, str) and uid.strip():
+            out[uid.strip()].add(_recording_stem(rel))
+    return out
+
+
+def _already_converted(staging_subject: Path, target: Path) -> dict[str, list[str]]:
+    """``{staged recording: [names it already has in the subject]}`` for every
+    staged recording whose series is in the subject under another name.
+
+    An anonymised dataset holds pseudonymised UIDs; its own state gives the
+    same pseudonym for the staged UID, so the series is still recognised.
+    """
+    existing = _series_in(target)
+    if not existing:
+        return {}
+    from ..anonymise import state as anon_state
+
+    root = target.parent
+    pseudonym = (anon_state.load(root).uid
+                 if (root / anon_state.STATE_FILE).is_file() else None)
+    out: dict[str, list[str]] = {}
+    for uid, stems in _series_in(staging_subject).items():
+        known = existing.get(uid) or (existing.get(pseudonym(uid)) if pseudonym else None)
+        if not known:
+            continue
+        for stem in stems - known:
+            out[stem] = sorted(known)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2041,15 +2122,23 @@ def _result_dump(r: ConvertResult) -> dict:
 
 
 def _dcm2niix_version_string(binary: Path) -> str:
-    """Capture ``dcm2niix --version`` output for provenance."""
+    """dcm2niix's version banner, for the provenance in ``GeneratedBy``.
+
+    ``dcm2niix -h`` prints the banner ("Chris Rorden's dcm2niiX version
+    v1.0.20261029 ...") and then its usage text. Two lines used to be kept,
+    and the second is "usage: dcm2niix [options] <in_folder>", which ended up
+    in every dataset_description.json. Only the banner is the version.
+    """
     try:
         proc = subprocess.run(
             [str(binary), "-h"], capture_output=True, text=True, timeout=10,
         )
-        first = (proc.stdout or proc.stderr).splitlines()[0:2]
-        return " ".join(line.strip() for line in first if line.strip()) or "unknown"
-    except Exception:
+    except Exception:  # noqa: BLE001 - provenance is best effort
         return "unknown"
+    lines = [line.strip() for line in (proc.stdout or proc.stderr or "").splitlines()
+             if line.strip()]
+    banner = next((line for line in lines if "version" in line.lower()), "")
+    return banner or (lines[0] if lines else "unknown")
 
 
 def _utc_stamp() -> str:

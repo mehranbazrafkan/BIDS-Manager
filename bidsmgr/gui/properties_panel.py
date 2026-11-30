@@ -121,12 +121,6 @@ def _datatype_label(datatype: str) -> str:
 log = logging.getLogger(__name__)
 
 
-# Stable display order for entities (matches BIDS spec). Entities not
-# listed here are appended after these, schema-defined order.
-_ENTITY_DISPLAY_ORDER: tuple[str, ...] = (
-    "subject", "session", "task", "acquisition", "ceagent",
-    "reconstruction", "direction", "run", "echo", "part", "chunk",
-)
 
 
 class _EntityRow(QWidget):
@@ -818,15 +812,18 @@ class PropertiesPanel(QWidget):
 
     @staticmethod
     def _ordered_entities(datatype: str, suffix: str) -> list[str]:
-        """Display order: BIDS-spec order, fallback to schema-allow order."""
+        """The entities in the standard's filename order (``rules.entities``):
+        those this file may carry, or, before a datatype and suffix are
+        known, the ones most rows have. An 11-entity list stood here and put
+        every other entity (``tracer``, ``inv``, ``flip``, ``mt``, ``recording``)
+        after ``chunk``, out of the order the standard writes them in."""
+        order = schema_mod.entity_order()
         if not datatype or not suffix:
-            return list(_ENTITY_DISPLAY_ORDER)
-        allowed = schema_mod.allowed_entities(datatype, suffix)
-        # Put canonical order first (those that are in allowed), then any
-        # remaining allowed entities in schema order.
-        head = [e for e in _ENTITY_DISPLAY_ORDER if e in allowed]
-        tail = [e for e in allowed if e not in head]
-        return head + tail
+            common = {"subject", "session", "task", "acquisition", "ceagent",
+                      "reconstruction", "direction", "run", "echo", "part", "chunk"}
+            return [e for e in order if e in common]
+        allowed = set(schema_mod.allowed_entities(datatype, suffix))
+        return [e for e in order if e in allowed]
 
     def _set_header(self, text: str) -> None:
         # The PaneHeader uppercases its constructor arg; we replace its
@@ -1032,8 +1029,11 @@ class PropertiesPanel(QWidget):
             if not self._model.entities(i).get("task") or \
                     self._model.datatype_suffix(i)[1] in ("physio", "sbref", "events"):
                 continue
-            if self._cell(i, "datatype") not in ("func", "eeg", "meg", "ieeg", "nirs", "beh",
-                                                 "pet", "motion"):
+            # A folder where the standard lets a physio file with a task sit
+            # (a list of eight stood here and missed anat and emg).
+            datatype = self._cell(i, "datatype")
+            if datatype not in schema_mod.datatypes_with_suffix("physio") or \
+                    "task" not in schema_mod.allowed_entities(datatype, "physio"):
                 continue
             out.append(i)
         return sorted(out, key=lambda i: (self._cell(i, "participant_id") != me,
@@ -1062,10 +1062,13 @@ class PropertiesPanel(QWidget):
         m = self._model
         theirs = m.entities(other)
         datatype = self._cell(other, "datatype")
+        # Only what a physio file in that folder may carry: ``acq`` is not
+        # allowed on pet/physio, and was copied anyway.
+        allowed = set(schema_mod.allowed_entities(datatype, "physio"))
         with m.edit_group():
             m.set_datatype_suffix(row, datatype, "physio")
             for key in ("subject", "session", "task", "acquisition", "run"):
-                m.set_entity(row, key, theirs.get(key) or None)
+                m.set_entity(row, key, (theirs.get(key) or None) if key in allowed else None)
         self.set_selected_row(row)
 
     def _eye_row(self, label: str, tip: str, widget: QWidget) -> QWidget:

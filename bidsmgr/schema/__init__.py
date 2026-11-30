@@ -27,7 +27,14 @@ from __future__ import annotations
 from .engine import (
     coerce,
     allowed_entities,
+    datatypes_with_extension,
     datatypes_with_suffix,
+    modality_datatypes,
+    name_suffix,
+    split_name,
+    suffixes_with_extension,
+    table_columns,
+    tables_with_column,
     directory_entity_keys,
     build_basename,
     build_relative_path,
@@ -102,6 +109,13 @@ __all__ = [
     # layout
     "opaque_directories",
     "datatypes_with_suffix",
+    "datatypes_with_extension",
+    "suffixes_with_extension",
+    "modality_datatypes",
+    "split_name",
+    "name_suffix",
+    "table_columns",
+    "tables_with_column",
     # sidecar fields
     "required_sidecar_fields",
     "recommended_sidecar_fields",

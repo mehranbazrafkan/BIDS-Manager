@@ -72,8 +72,8 @@ def panel(qtbot):
     conv = ConverterPanel()
     qtbot.addWidget(conv)
     conv.resize(1400, 900)
-    conv.show()
-    qtbot.waitExposed(conv)
+    with qtbot.waitExposed(conv):
+        conv.show()
     return conv
 
 
@@ -380,8 +380,8 @@ def test_the_painted_grid_follows_the_theme(qtbot, qapp) -> None:
     win = MainWindow(manager)
     qtbot.addWidget(win)
     win.resize(1400, 900)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win._apply_active_view("converter", persist=False)
     conv = win.converter
     _overview_of(qtbot, conv)

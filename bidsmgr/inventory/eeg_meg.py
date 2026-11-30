@@ -488,7 +488,9 @@ def _mne_bids_derives(raw, datatype: str, sfreq: float, duration_sec: float) -> 
         montage = raw.get_montage()
     except Exception:
         montage = None
-    if montage is not None and datatype in ("eeg", "ieeg"):
+    # Where the standard declares the field (eeg and meg; iEEG has its own
+    # iEEGPlacementScheme, which mne-bids does not derive).
+    if montage is not None and _applies_to("EEGPlacementScheme", datatype):
         out["EEGPlacementScheme"] = "based on the digitized electrode positions"
 
     return out

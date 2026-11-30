@@ -27,8 +27,8 @@ def test_a_side_panel_folds_from_anywhere_on_its_strip(qtbot) -> None:
     frame = PanelFrame(QLabel("body"), "Filter / structure", edge="left")
     qtbot.addWidget(frame)
     frame.resize(300, 400)
-    frame.show()
-    qtbot.waitExposed(frame)
+    with qtbot.waitExposed(frame):
+        frame.show()
     strip = frame._strip
     for y in (5, strip.height() // 2, strip.height() - 6):
         before = frame.is_collapsed()
@@ -43,8 +43,8 @@ def test_a_top_panel_folds_from_its_title_bar_but_not_its_buttons(qtbot) -> None
     frame = PanelFrame(QLabel("body"), "Raw data tree", edge="top")
     qtbot.addWidget(frame)
     frame.resize(300, 300)
-    frame.show()
-    qtbot.waitExposed(frame)
+    with qtbot.waitExposed(frame):
+        frame.show()
     bar = frame._bar
     qtbot.mouseClick(bar, Qt.MouseButton.LeftButton, pos=QPoint(bar.width() // 2, 10))
     assert frame.is_collapsed()
@@ -127,8 +127,8 @@ def test_a_glyph_button_shows_its_glyph(qtbot, qapp) -> None:
 
     rows = _RowList(make_row)
     qtbot.addWidget(rows)
-    rows.show()
-    qtbot.waitExposed(rows)
+    with qtbot.waitExposed(rows):
+        rows.show()
     minus = [b for b in rows.findChildren(QPushButton) if b.text() == "−"]
     assert minus, "no remove button"
     for b in minus:

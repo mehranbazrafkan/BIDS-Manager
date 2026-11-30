@@ -127,8 +127,8 @@ def test_chip_clicked_signal_only_fires_when_set_clickable(qtbot) -> None:
     chip = Chip("3 warnings", "warn")
     qtbot.addWidget(chip)
     chip.resize(80, 24)
-    chip.show()
-    qtbot.waitExposed(chip)
+    with qtbot.waitExposed(chip):
+        chip.show()
 
     received: list = []
     chip.clicked.connect(lambda: received.append(True))
@@ -284,8 +284,8 @@ def test_jump_to_row_selects_the_table_row(qtbot, tmp_path) -> None:
     qtbot.addWidget(panel)
     df = make_df([_func_row(), _warn_row()])
     panel.load_inventory(df, output_tsv=tmp_path / "inv.tsv")
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
 
     panel._jump_to_row(1)
     assert panel._table.currentIndex().row() == 1

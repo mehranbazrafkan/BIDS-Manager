@@ -61,8 +61,8 @@ def window(qtbot, qapp):
     win = MainWindow(ThemeManager(qapp))
     qtbot.addWidget(win)
     win.resize(1400, 900)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win._apply_active_view("converter", persist=False)
     win.converter.load_inventory(_rows())
     qtbot.wait(50)
@@ -89,7 +89,9 @@ def test_a_floating_panel_keeps_the_focus_through_clicks(qtbot, qapp, window, fr
     frame.detach()
     floating = frame._detached
     qtbot.addWidget(floating)
-    qtbot.waitExposed(floating)
+    # detach() already showed it, so wait for the exposure itself; a bare
+    # qtbot.waitExposed() call returns a context manager and waits for nothing.
+    assert QTest.qWaitForWindowExposed(floating)
     floating.activateWindow()
     _settle(qtbot)
     spy = _WindowSpy()
@@ -184,8 +186,8 @@ def test_a_pane_rebuilt_twice_in_a_row_opens_no_window(qtbot, qapp, tmp_path) ->
 
     pane = ValidationPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     spy = _WindowSpy()
     qapp.installEventFilter(spy)
     try:

@@ -297,8 +297,8 @@ def test_a_rebound_mouse_gesture_changes_what_a_click_does(qtbot, tmp_path) -> N
 
     viewer = _open_viewer(qtbot, tmp_path)
     viewer.resize(700, 500)
-    viewer.show()
-    qtbot.waitExposed(viewer)
+    with qtbot.waitExposed(viewer):
+        viewer.show()
     viewer.run("view.mode", mode="single")
     viewer.qstore.flush()
     SettingsHub.instance().update(lambda s: s.mousemap.__setitem__("slice:left", "pan"))

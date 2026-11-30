@@ -50,8 +50,8 @@ def _graph(qtbot, root: Path, path: Path):
     v = Viewer(kind="volume")
     qtbot.addWidget(v)
     v.resize(1000, 700)
-    v.show()
-    qtbot.waitExposed(v)
+    with qtbot.waitExposed(v):
+        v.show()
     with qtbot.waitSignal(v.loaded, timeout=20_000):
         v.set_file(path, root)
     v.run("view.graph", value=True)
@@ -175,8 +175,8 @@ class TestDiffusion:
         v = Viewer(kind="volume")
         qtbot.addWidget(v)
         v.resize(1000, 700)
-        v.show()
-        qtbot.waitExposed(v)
+        with qtbot.waitExposed(v):
+            v.show()
         with qtbot.waitSignal(v.loaded, timeout=20_000):
             v.set_file(path, root)
         v.qstore.flush()

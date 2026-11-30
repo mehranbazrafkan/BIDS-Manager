@@ -178,6 +178,138 @@ def datatypes_with_suffix(suffix: Suffix) -> tuple[Datatype, ...]:
     )
 
 
+def split_name(name) -> tuple[str, str]:
+    """``(stem, extension)`` of a BIDS file or folder name.
+
+    Split at the FIRST dot: a BIDS label cannot contain one, so everything
+    after it is the extension however many parts it has (``.nii.gz``,
+    ``.tsv.gz``, ``.ome.tif``, ``.dlabel.nii``). Hand-kept lists of "double
+    extensions" missed the newer ones. A folder recording's trailing slash is
+    dropped: ``sub-01_meg.ds/`` -> ``("sub-01_meg", ".ds")``.
+    """
+    base = Path(str(name).rstrip("/\\")).name
+    stem, dot, rest = base.partition(".")
+    return stem, (dot + rest) if dot else ""
+
+
+def name_suffix(name) -> str:
+    """The suffix of a BIDS name: the last ``_`` part of its stem."""
+    stem, _ext = split_name(name)
+    return stem.rsplit("_", 1)[-1] if stem else ""
+
+
+def modality_datatypes(modality: str) -> tuple[Datatype, ...]:
+    """The datatypes of a modality (``mri`` -> anat, dwi, fmap, func, perf),
+    from ``rules.modalities``."""
+    rule = get_schema().rules.modalities.get(modality)
+    return tuple(rule.get("datatypes", []) or []) if rule is not None else ()
+
+
+def _extension_listed(extension: str, listed) -> bool:
+    # Folder formats are listed with their slash (".ds/", ".mefd/").
+    return extension in listed or (extension + "/") in listed or \
+        extension.rstrip("/") in [e.rstrip("/") for e in listed]
+
+
+def suffixes_with_extension(datatype: Datatype, extension: str) -> tuple[Suffix, ...]:
+    """The suffixes a file of ``datatype`` with ``extension`` may have."""
+    out: list[str] = []
+    for group in _datatype_groups(datatype):
+        if _extension_listed(extension, group.get("extensions") or []):
+            for sfx in group.get("suffixes") or []:
+                if sfx not in out:
+                    out.append(sfx)
+    return tuple(out)
+
+
+def datatypes_with_extension(extension: str) -> tuple[Datatype, ...]:
+    """Every datatype one of whose files may have ``extension``."""
+    return tuple(dt for dt in list_datatypes() if suffixes_with_extension(dt, extension))
+
+
+_SIMPLE_SELECTOR = None
+
+
+def _simple_selectors(rule) -> Optional[dict[str, str]]:
+    """``{name: value}`` when every selector is ``name == "value"``, else None
+    (a rule this adapter cannot evaluate is not guessed at)."""
+    import re
+
+    global _SIMPLE_SELECTOR
+    if _SIMPLE_SELECTOR is None:
+        _SIMPLE_SELECTOR = re.compile(r"""^\s*(\w+)\s*==\s*["']([^"']*)["']\s*$""")
+    out: dict[str, str] = {}
+    for selector in rule.get("selectors") or []:
+        m = _SIMPLE_SELECTOR.match(str(selector))
+        if not m:
+            return None
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _tabular_rules():
+    for group in get_schema().rules.tabular_data.values():
+        for rule in group.values():
+            if hasattr(rule, "get"):
+                yield rule
+
+
+def _column_name(key: str) -> str:
+    spec = get_schema().objects.columns.get(key)
+    return str(spec.get("name", key)) if spec is not None else key
+
+
+def table_columns(datatype: str, suffix: str, extension: str = ".tsv",
+                  path: str = "") -> tuple[list[str], list[str]]:
+    """``(initial, all)`` column names of a BIDS table, from
+    ``rules.tabular_data``.
+
+    ``initial`` are the columns that MUST come first, in that order; ``all``
+    every column the standard defines for it, in the schema's order. Empty
+    when no rule this adapter can read matches (``path`` is the file's path
+    from the dataset root, ``/participants.tsv``, for the root tables).
+    """
+    facts = {"datatype": datatype, "suffix": suffix, "extension": extension, "path": path}
+    initial: list[str] = []
+    every: list[str] = []
+    for rule in _tabular_rules():
+        selectors = _simple_selectors(rule)
+        if not selectors or any(facts.get(k) != v for k, v in selectors.items()):
+            continue
+        for key in rule.get("initial_columns") or []:
+            name = _column_name(key)
+            if name not in initial:
+                initial.append(name)
+        for key in (rule.get("columns") or {}).keys():
+            name = _column_name(key)
+            if name not in every:
+                every.append(name)
+    return initial, every
+
+
+def tables_with_column(column: str) -> tuple[str, ...]:
+    """Where the tables holding ``column`` are, as glob patterns from the
+    dataset root (``participants.tsv``, ``**/*_sessions.tsv``,
+    ``phenotype/*.tsv``), from ``rules.tabular_data``."""
+    out: list[str] = []
+    for rule in _tabular_rules():
+        names = {_column_name(k) for k in (rule.get("columns") or {}).keys()}
+        if column not in names:
+            continue
+        selectors = _simple_selectors(rule) or {}
+        if selectors.get("path"):
+            pattern = selectors["path"].lstrip("/")
+        elif selectors.get("datatype") and not selectors.get("suffix"):
+            pattern = f"{selectors['datatype']}/*{selectors.get('extension', '.tsv')}"
+        elif selectors.get("suffix"):
+            pattern = f"**/*_{selectors['suffix']}{selectors.get('extension', '.tsv')}"
+        else:
+            continue
+        if pattern not in out:
+            out.append(pattern)
+    return tuple(out)
+
+
 def required_entities(datatype: Datatype, suffix: Suffix) -> list[Entity]:
     return _entities_with_kind(datatype, suffix, "required")
 

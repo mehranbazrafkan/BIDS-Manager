@@ -251,6 +251,6 @@ def test_repetition_type_column_present(tmp_path: Path):
         except FileNotFoundError:
             pass
     assert "repetition_type" in df.columns
-    valid = {"", "isolated", "planned", "suspected_abort"}
+    valid = {"", "isolated", "planned", "suspected_abort", "repeated", "duplicate", "trivial"}
     bad = set(df["repetition_type"].unique()) - valid
     assert not bad, f"unexpected repetition_type values: {bad}"

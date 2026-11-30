@@ -596,3 +596,22 @@ def test_undoing_the_merge_brings_the_provenance_home(
     undo_last(mergeable)
     back = mergeable / "sub-001/.bidsmgr/provenance.json"
     assert back.is_file() and _json(back)["who"] == "sub-001"
+
+
+def test_a_subject_rename_follows_every_table_that_names_the_participant(tmp_path: Path) -> None:
+    """The schema puts ``participant_id`` in participants.tsv, samples.tsv and
+    every phenotype table (2026-11-30: only the first was updated)."""
+    root = tmp_path / "ds"
+    _write(root, "dataset_description.json", json.dumps({"Name": "x", "BIDSVersion": "1.11.2"}))
+    _write(root, "participants.tsv", "participant_id\tage\nsub-001\t30\nsub-002\t31\n")
+    _write(root, "samples.tsv", "sample_id\tparticipant_id\tsample_type\n"
+                                "sample-a\tsub-001\ttissue\nsample-b\tsub-002\ttissue\n")
+    _write(root, "phenotype/mood.tsv", "participant_id\tscore\nsub-001\t3\nsub-002\t4\n")
+    _write(root, "sub-001/anat/sub-001_T1w.nii.gz")
+    _write(root, "sub-002/anat/sub-002_T1w.nii.gz")
+
+    rn.apply_rename(root, rn.plan_rename(root, "sub", "001", "007"))
+
+    assert _column(root / "participants.tsv", "participant_id") == ["sub-007", "sub-002"]
+    assert _column(root / "samples.tsv", "participant_id") == ["sub-007", "sub-002"]
+    assert _column(root / "phenotype/mood.tsv", "participant_id") == ["sub-007", "sub-002"]

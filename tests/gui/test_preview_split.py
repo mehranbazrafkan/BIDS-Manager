@@ -25,8 +25,8 @@ def test_wrapped_controls_keep_their_height(qtbot) -> None:
     qtbot.addWidget(split)
     split.set_beside(False, remember=False)
     split.resize(320, 500)
-    split.show()
-    qtbot.waitExposed(split)
+    with qtbot.waitExposed(split):
+        split.show()
     split.setSizes([60, 440])          # a user (or a stale size) squeezing the controls
     qtbot.wait(50)
     need = pane.layout().totalHeightForWidth(pane.width())

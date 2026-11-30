@@ -52,22 +52,9 @@ def _datatypes_with(suffix: str) -> frozenset[str]:
 
     return frozenset(datatypes_with_suffix(suffix))
 
-# The files this module GENERATES, which is its own subject matter rather
-# than a schema fact. Their suffixes are excluded when deciding what counts
-# as a recording, because a companion is not a thing that has companions.
-_COMPANION_SUFFIXES = frozenset({
-    "events", "channels", "electrodes", "coordsystem", "photo",
-    "physio", "stim", "blood", "scans", "sessions", "participants",
-})
-
-# Extensions that are metadata about a recording rather than a recording, and
-# the sidecar halves of formats split across several files. BrainVision's
-# .eeg / .vmrk and EEGLAB's .fdt are listed by the schema beside the header
-# they belong to; treating each as its own recording would ask for three sets
-# of companions where there is one recording.
-_NOT_A_RECORDING_EXTS = frozenset({
-    ".json", ".vmrk", ".eeg", ".fdt", ".bvec", ".bval",
-})
+#: Files the standard lists like a recording that are offered no companions:
+#: a defacing mask is a by-product of the image it masks. A product choice.
+_NO_COMPANIONS = frozenset({"defacemask"})
 
 
 @dataclass
@@ -129,12 +116,11 @@ def _suffix_of(name: str) -> str:
 
 
 def _extension_of(name: str) -> str:
-    """The extension as BIDS writes it, so ``.nii.gz`` stays one thing."""
-    lower = name.lower()
-    for double in (".nii.gz", ".tsv.gz", ".fif.gz"):
-        if lower.endswith(double):
-            return double
-    return Path(name).suffix.lower()
+    """The extension as BIDS writes it (everything after the first dot), so
+    ``.nii.gz`` and ``.ome.tif`` stay one thing."""
+    from ..schema import split_name
+
+    return split_name(name)[1].lower()
 
 
 def _is_recording(path: Path, datatype: Optional[str] = None) -> bool:
@@ -144,26 +130,20 @@ def _is_recording(path: Path, datatype: Optional[str] = None) -> bool:
 def _is_recording_name(name: str, datatype: Optional[str] = None) -> bool:
     """Is this file a recording, as opposed to metadata about one?
 
-    Decided from the SCHEMA: the suffix has to be one the standard declares
-    for the datatype, and the extension one the standard pairs with that
-    suffix. A hardcoded extension list got this wrong for ``motion``, whose
-    recording IS a ``.tsv``, so no motion recording was ever offered its
-    companions.
+    The schema's answer, the one the scans tables use
+    (``metadata.tables.is_scans_entry``: the file's rule in the standard,
+    without the side files such as a head shape or an ASL context, and
+    without the parts of a recording such as BrainVision's ``.eeg``). A hand
+    list of companion suffixes stood here and missed ``physioevents``,
+    ``optodes``, ``headshape``, ``markers``, ``aslcontext`` and
+    ``asllabeling``, so the repair offered a ``channels.tsv`` for a
+    ``headshape.pos``.
     """
-    from ..schema import list_extensions, list_suffixes
+    from ..metadata.tables import is_scans_entry
 
-    if _extension_of(name) in _NOT_A_RECORDING_EXTS:
+    if datatype is None or _suffix_of(name) in _NO_COMPANIONS:
         return False
-    suffix = _suffix_of(name)
-    if not suffix or suffix in _COMPANION_SUFFIXES:
-        return False
-    if datatype is None:
-        return False
-    if suffix not in list_suffixes(datatype):
-        return False
-    return _extension_of(name) in {
-        e.lower() for e in list_extensions(datatype, suffix)
-    }
+    return is_scans_entry(f"{datatype}/{name}")
 
 
 def find_missing(root: Path) -> list[MissingAssociation]:

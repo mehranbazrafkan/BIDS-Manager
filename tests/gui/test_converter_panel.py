@@ -51,8 +51,8 @@ def test_panel_renders_under_offscreen_qpa(qtbot) -> None:
     panel = ConverterPanel()
     qtbot.addWidget(panel)
     panel.resize(1200, 720)
-    panel.show()
-    qtbot.waitExposed(panel)
+    with qtbot.waitExposed(panel):
+        panel.show()
 
 
 # ---------------------------------------------------------------------------

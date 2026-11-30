@@ -229,7 +229,7 @@ def plan_reorder(root: Path, paths: list[Path]) -> list[TsvChange]:
         if table is None:
             out.append(TsvChange(p, rel, False, "not readable as a table"))
             continue
-        wanted = _ordered_header(p, table.header)
+        wanted = _ordered_header(p, table.header, root)
         if wanted == table.header:
             out.append(TsvChange(p, rel, False, "already in order"))
             continue
@@ -240,33 +240,34 @@ def plan_reorder(root: Path, paths: list[Path]) -> list[TsvChange]:
     return out
 
 
-def _ordered_header(path: Path, header: list[str]) -> list[str]:
-    """The standard's order for the columns it knows, then the rest as found."""
-    suffix = _suffix_of(Path(path).name)
-    try:
-        from .. import schema as schema_mod
+def _ordered_header(path: Path, header: list[str], root: Optional[Path] = None) -> list[str]:
+    """The standard's order for the columns it knows, then the rest as found.
 
-        declared = list(schema_mod.column_order(suffix))  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001
-        declared = _FALLBACK_ORDER.get(suffix, [])
+    The table's own rule in the schema (``rules.tabular_data``, matched on its
+    datatype, suffix, extension and path) gives the columns that MUST come
+    first, in their order, then the others it defines. A hand table keyed by
+    suffix alone was used before, because the adapter it called did not
+    exist, and it put iEEG, NIRS and motion channels and EMG electrodes into
+    orders the standard forbids.
+    """
+    from .. import schema as schema_mod
+
+    path = Path(path)
+    rel = path.name
+    if root is not None:
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    _stem, extension = schema_mod.split_name(path.name)
+    parent = path.parent.name
+    datatype = parent if parent in schema_mod.list_datatypes() else ""
+    initial, every = schema_mod.table_columns(
+        datatype, schema_mod.name_suffix(path.name), extension, "/" + rel)
+    declared = initial + [c for c in every if c not in initial]
     known = [c for c in declared if c in header]
     rest = [c for c in header if c not in known]
     return known + rest
-
-
-# The orders the standard fixes and that a real dataset actually hits. Used
-# when the schema adapter does not expose column order.
-_FALLBACK_ORDER: dict[str, list[str]] = {
-    "events": ["onset", "duration", "trial_type", "response_time",
-               "value", "sample", "stim_file", "HED"],
-    "participants": ["participant_id", "age", "sex", "handedness"],
-    "channels": ["name", "type", "units", "description",
-                 "sampling_frequency", "low_cutoff", "high_cutoff",
-                 "notch", "status", "status_description"],
-    "electrodes": ["name", "x", "y", "z", "size", "type",
-                   "material", "impedance"],
-    "scans": ["filename", "acq_time"],
-}
 
 
 # --------------------------------------------------------------------------
@@ -325,7 +326,7 @@ def apply_reorder(
     """Put each table's known columns into the standard's order."""
     def _edit_for(path: Path):
         def _edit(table: TsvTable) -> bool:
-            wanted = _ordered_header(path, table.header)
+            wanted = _ordered_header(path, table.header, root)
             if wanted == table.header:
                 return False
             index = {c: i for i, c in enumerate(table.header)}

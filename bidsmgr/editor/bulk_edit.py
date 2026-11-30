@@ -91,13 +91,17 @@ class BulkResult:
 # Finding the files
 
 
+def _stem(name: str) -> str:
+    """A BIDS name without its extension, cut at the first dot
+    (``schema.split_name``)."""
+    from .. import schema as schema_mod
+
+    return schema_mod.split_name(name)[0]
+
+
 def _entities(name: str) -> dict[str, str]:
     """Parse ``sub-01_ses-2_task-rest_bold.json`` into its entity pairs."""
-    stem = name
-    for ext in (".json", ".tsv", ".nii.gz", ".nii", ".tsv.gz"):
-        if stem.endswith(ext):
-            stem = stem[: -len(ext)]
-            break
+    stem = _stem(name)
     out: dict[str, str] = {}
     for part in stem.split("_"):
         if "-" in part:
@@ -108,11 +112,7 @@ def _entities(name: str) -> dict[str, str]:
 
 def _suffix_of(name: str) -> Optional[str]:
     """The BIDS suffix: the last underscore-separated part with no ``-``."""
-    stem = name
-    for ext in (".json", ".tsv", ".nii.gz", ".nii", ".tsv.gz"):
-        if stem.endswith(ext):
-            stem = stem[: -len(ext)]
-            break
+    stem = _stem(name)
     parts = stem.split("_")
     if not parts:
         return None
@@ -277,11 +277,7 @@ def candidates(
 
 def _sidecar_for(path: Path) -> Optional[Path]:
     """The ``.json`` that belongs to a data file."""
-    name = path.name
-    for ext in (".nii.gz", ".tsv.gz"):
-        if name.endswith(ext):
-            return path.with_name(name[: -len(ext)] + ".json")
-    return path.with_suffix(".json")
+    return path.with_name(_stem(path.name) + ".json")
 
 
 # --------------------------------------------------------------------------

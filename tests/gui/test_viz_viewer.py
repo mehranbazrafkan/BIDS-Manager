@@ -77,8 +77,8 @@ def _viewer(qtbot, *, show: bool = True, size=(1000, 640)) -> Viewer:
     qtbot.addWidget(viewer)
     if show:
         viewer.resize(*size)
-        viewer.show()
-        qtbot.waitExposed(viewer)
+        with qtbot.waitExposed(viewer):
+            viewer.show()
     return viewer
 
 
@@ -1320,8 +1320,8 @@ def test_a_viewer_made_only_to_render_has_no_column(qtbot, ds, no_gpu) -> None:
     viewer = Viewer(kind="volume", panels=False)
     qtbot.addWidget(viewer)
     viewer.resize(800, 500)
-    viewer.show()
-    qtbot.waitExposed(viewer)
+    with qtbot.waitExposed(viewer):
+        viewer.show()
     with qtbot.waitSignal(viewer.loaded, timeout=20_000):
         viewer.set_file(_t1(ds), ds)
     assert not viewer.presenter.inspector_open()
