@@ -1624,6 +1624,10 @@ def _row_to_task_mri(
         drop_volumes=_drop_volumes_for(row, datatype, suffix, options.drop_volumes),
         physio_layout=options.physio_layout,
         physio_align=options.physio_align,
+        # Siemens rf_map: named by the scan's session rule, or a TB1RFM row
+        # (one series, the image and its flip-angle map; classifier.qmri).
+        split_frame_kinds=suffix == "TB1RFM"
+        or "+rf_map" in str(row.get("bids_guess_classifier", "") or ""),
     )
 
 

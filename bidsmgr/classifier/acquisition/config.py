@@ -294,6 +294,28 @@ class ClsRuns(_Section):
         step=1, unit="times")
 
 
+class ClsQuantitative(_Section):
+    """Reconstructions without distortion correction, and quantitative MRI."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True,
+                              title="Reconstructions and quantitative MRI")
+
+    uncorrected: Literal["leave_out", "keep"] = Field(
+        "leave_out", title="Uncorrected reconstructions (Siemens _ND)",
+        description="A reconstruction without distortion correction, beside the corrected "
+                    "one of the same acquisition. It is named rec-nd either way; left out, "
+                    "the row stays in the table unticked with the reason, and can be "
+                    "ticked back in.",
+        **_hint(labels={"leave_out": "Leave out", "keep": "Keep, named rec-nd"}))
+    rf_map_as: Literal["TB1RFM", "magnitude"] = Field(
+        "TB1RFM", title="Siemens rf_map written as",
+        description="rf_map holds two images in one series: the anatomical image and a "
+                    "flip-angle map. BIDS names them acq-anat and acq-famp of a TB1RFM "
+                    "B1 map. Some pipelines expect magnitude1 and magnitude2 instead.",
+        **_hint(labels={"TB1RFM": "TB1RFM, acq-anat and acq-famp",
+                        "magnitude": "magnitude1 and magnitude2"}))
+
+
 class ClassifierConfig(_Section):
     """The whole configuration, as the classifier takes it."""
 
@@ -305,6 +327,7 @@ class ClassifierConfig(_Section):
     series: ClsSeries = Field(default_factory=ClsSeries)
     contrast: ClsContrast = Field(default_factory=ClsContrast)
     runs: ClsRuns = Field(default_factory=ClsRuns)
+    quantitative: ClsQuantitative = Field(default_factory=ClsQuantitative)
     #: Changes to the evidence rules, laid over the shipped ``rulebook.json``
     #: (``{"candidates": {name: {...}}}``: a candidate given replaces the
     #: shipped one with its evidence lines and weights, ``null`` removes it).
@@ -327,5 +350,5 @@ def load_json(text: str) -> ClassifierConfig:
 
 
 __all__ = ["DEFAULT", "ClassifierConfig", "ClsAnatomy", "ClsContrast", "ClsEchoes",
-           "ClsGeneral", "ClsGradientEcho", "ClsRuns", "ClsSeries", "ClsWeights", "key",
-           "load_json"]
+           "ClsGeneral", "ClsGradientEcho", "ClsQuantitative", "ClsRuns", "ClsSeries",
+           "ClsWeights", "key", "load_json"]

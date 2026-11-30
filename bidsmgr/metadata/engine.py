@@ -1019,9 +1019,28 @@ def mark_sidecar(
     # entities, so a ``+`` (allowed in a label) is kept; a regex stopped at it,
     # and only four functional suffixes were filled although TaskName is
     # declared in eleven datatypes.
-    task = schema_mod.name_entities(name).get("task")
+    entities = schema_mod.name_entities(name)
+    task = entities.get("task")
     if task and "TaskName" not in data and schema_mod.field_applies("TaskName", datatype, suffix):
         marks.derived["TaskName"] = task
+    # The MT pulse, which the name states (``mt-on``/``mt-off``; REQUIRED for
+    # MPM, read by the hMRI toolbox).
+    if entities.get("mt") in ("on", "off") and "MTState" not in data \
+            and schema_mod.field_applies("MTState", datatype, suffix):
+        marks.derived["MTState"] = entities["mt"] == "on"
+    # Where the standard REQUIRES the time between excitations (MPM), and the
+    # sidecar has the scanner's TR: for a spoiled gradient echo with no
+    # preparation they are the same time. Not with a preparation pulse: an
+    # MP2RAGE's TR (5 s) is the time between inversions, its excitations are
+    # milliseconds apart, and copying one into the other wrote a false value
+    # (vendor set dcm_qa_xa30, 2026-11-30). Optional elsewhere, not derived.
+    prepared = "InversionTime" in data or "RepetitionTimePreparation" in data \
+        or "inv" in entities
+    if "RepetitionTimeExcitation" not in data and not prepared \
+            and isinstance(data.get("RepetitionTime"), (int, float)) \
+            and "RepetitionTimeExcitation" in {
+                getattr(f, "name", f) for f in schema_mod.required_sidecar_fields(datatype, suffix)}:
+        marks.derived["RepetitionTimeExcitation"] = data["RepetitionTime"]
 
     try:
         declared_specs = schema_mod.sidecar_fields(

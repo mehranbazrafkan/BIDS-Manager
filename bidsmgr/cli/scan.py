@@ -489,7 +489,8 @@ def _classify_by_parameters(df, rows, chosen, bidsguess, config) -> dict:
         return {}
 
 
-def _write_classification_columns(df, rows, outcomes, *, applied: bool) -> None:
+def _write_classification_columns(df, rows, outcomes, *, applied: bool,
+                                  decided: frozenset | set = frozenset()) -> None:
     """The classifier's confidence, alternatives and evidence on each row
     (a fieldmap row folded from two series reports its first), and, when its
     decision applies, a note on the rows to check."""
@@ -509,7 +510,7 @@ def _write_classification_columns(df, rows, outcomes, *, applied: bool) -> None:
         for col, value in by_parameters.columns(outcome).items():
             df.at[idx, col] = value
         d = outcome.decision
-        if applied and d.check and d.name and not d.excluded:
+        if applied and d.check and d.name and not d.excluded and r.row_id.hex not in decided:
             issues = str(df.at[idx, "issues"] or "") if "issues" in df.columns else ""
             note = f"{by_parameters.CHECK_TOKEN}: " + (d.note or "the evidence is weak")
             if by_parameters.CHECK_TOKEN not in issues:
@@ -815,13 +816,6 @@ def _entities_from_names(rows: list[InventoryRow], chosen: dict[str, Classificat
     return chosen
 
 
-#: Siemens' distortion-correction markers: ``ND`` is the image as acquired,
-#: ``DIS2D``/``DIS3D`` the same acquisition reconstructed with the gradient
-#: non-linearity corrected (``features._distortion_marker``).
-_CORRECTED = {"DIS2D", "DIS3D"}
-_ND_DESCRIPTION_RE = _re.compile(r"[_\-\s]ND$", _re.IGNORECASE)
-
-
 def _flip_label(angle) -> str:
     """``35.0`` -> ``fa35``, ``7.5`` -> ``fa7p5`` (a BIDS label is alphanumeric)."""
     value = float(angle)
@@ -842,9 +836,11 @@ def _name_megre_protocols(rows: list[InventoryRow], chosen: dict[str, Classifica
 
     - protocols that differ in flip angle get ``acq-fa<angle>`` (``acq-fa35``,
       ``acq-fa14``) in place of a shared acquisition label that told them
-      nothing apart;
-    - a reconstruction without distortion correction (Siemens ``ND``) gets
-      ``rec-nd`` when the corrected reconstruction of it is here too.
+      nothing apart.
+
+    A reconstruction without distortion correction (Siemens ``ND``) gets
+    ``rec-nd`` before this, from ``classifier.qmri.name_uncorrected``, for
+    every kind of image, not MEGRE alone.
 
     Rows of any other suffix, and rows a scan rule named, are left alone.
     """
@@ -889,34 +885,6 @@ def _name_megre_protocols(rows: list[InventoryRow], chosen: dict[str, Classifica
             chosen[key].candidate_entities["acquisition"] = label
             notes[key].append(f"acq-{label}: the MEGRE protocols differ in flip angle "
                               f"({shown} degrees)")
-
-    # 2. Reconstructions of one acquisition (same entities, part included).
-    groups = defaultdict(list)
-    for key, (row, _f) in megre.items():
-        c = chosen[key]
-        if c.candidate_entities.get("reconstruction"):
-            continue
-        groups[(row.subject_hint or "", row.session_hint or "",
-                without(c.candidate_entities, "echo"))].append(key)
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        marks = {key: str(megre[key][1].get("distortion") or "").upper() for key in members}
-        if any(marks.values()):
-            uncorrected = [k for k, m in marks.items() if m == "ND"]
-            corrected = [k for k, m in marks.items() if m in _CORRECTED]
-        else:  # no marker in the header: the description's ``_ND`` and its twin
-            names = {k: (megre[k][0].series_description or "").strip() for k in members}
-            uncorrected = [k for k, n in names.items() if _ND_DESCRIPTION_RE.search(n)]
-            plain = {_ND_DESCRIPTION_RE.sub("", names[k]).lower() for k in uncorrected}
-            corrected = [k for k, n in names.items()
-                         if k not in uncorrected and n.lower() in plain]
-        if not uncorrected or not corrected:
-            continue
-        for key in uncorrected:
-            chosen[key].candidate_entities["reconstruction"] = "nd"
-            notes[key].append("rec-nd: reconstructed without distortion correction "
-                              "(the corrected reconstruction is named without rec)")
 
     for key, lines in notes.items():
         c = chosen[key]
@@ -1243,6 +1211,7 @@ def _augment_dataframe(
     abort_verdicts: Optional[dict[str, str]] = None,
     probe_stats: Optional[dict[str, ProbeFileStats]] = None,
     repeat_reasons: Optional[dict[str, str]] = None,
+    left_out: Optional[dict[str, str]] = None,
 ) -> pd.DataFrame:
     """Merge classifier output back into the inventory DataFrame.
 
@@ -1254,6 +1223,7 @@ def _augment_dataframe(
     abort_verdicts = abort_verdicts or {}
     probe_stats = probe_stats or {}
     repeat_reasons = repeat_reasons or {}
+    left_out = left_out or {}
 
     # Index rows by DataFrame index.
     rows_by_df_idx: dict[int, list[InventoryRow]] = defaultdict(list)
@@ -1309,6 +1279,12 @@ def _augment_dataframe(
         if rep_type in FLAGGED_REPEATS | EXCLUDING_REPEATS and reason:
             annotated_issues.append(reason)
         if rep_type in EXCLUDING_REPEATS:
+            df.at[df_idx, "include"] = 0
+        # Left out by a setting (an uncorrected reconstruction): named, unticked,
+        # with the reason, so it can be ticked back in.
+        why = next((left_out[r.row_id.hex] for r in group_rows if r.row_id.hex in left_out), "")
+        if why:
+            annotated_issues.append(why)
             df.at[df_idx, "include"] = 0
 
         # B0 reference reroute: surfaced via the classifier name suffix.
@@ -2467,9 +2443,24 @@ def run_scan(
                                      forced=forced)
 
     chosen = _reroute_b0_references_to_fmap_epi(rows, chosen)
+    # Names a whole session decides (classifier/qmri.py): an MPM set, the
+    # receive-field correction pairs, Siemens rf_map, then every
+    # reconstruction without distortion correction beside its corrected twin.
+    from ..classifier import qmri
+    from ..classifier.acquisition.config import DEFAULT as _CLS_DEFAULT
+
+    series_features = _features_of(df)
+    quantitative = (classifier_config or _CLS_DEFAULT).quantitative
+    chosen = qmri.name_mpm_sets(rows, chosen, series_features)
+    chosen = qmri.name_rb1cor_pairs(rows, chosen, series_features)
+    chosen = qmri.name_rf_maps(rows, chosen, series_features, quantitative.rf_map_as)
+    left_out: dict[str, str] = {}
+    chosen = qmri.name_uncorrected(rows, chosen, series_features,
+                                   leave_out=quantitative.uncorrected == "leave_out",
+                                   left_out=left_out)
     chosen = _name_megre_protocols(rows, chosen, df)
     repeat_reasons: dict[str, str] = {}
-    abort_verdicts = _detect_aborts(rows, chosen, features=_features_of(df),
+    abort_verdicts = _detect_aborts(rows, chosen, features=series_features,
                                     cfg=classifier_config, reasons=repeat_reasons)
     chosen = _normalize_runs(rows, chosen, abort_verdicts)
     # Last, so what the operator wrote wins over every estimate above,
@@ -2514,9 +2505,15 @@ def run_scan(
                             probe_dir, exc,
                         )
 
-    df = _augment_dataframe(df, rows, chosen, abort_verdicts, probe_stats, repeat_reasons)
+    df = _augment_dataframe(df, rows, chosen, abort_verdicts, probe_stats, repeat_reasons,
+                            left_out)
+    # A name a session rule decided (an MPM set, a coil pair, an rf_map) is
+    # not the parameter classifier's to doubt: its "check" note is left off.
+    decided = {k for k, c in chosen.items()
+               if any(tag in c.classifier for tag in ("+mpm", "+rb1cor", "+rf_map"))}
     _write_classification_columns(df, rows, outcomes,
-                                  applied=_classifier_mode(classifier_config) == "applied")
+                                  applied=_classifier_mode(classifier_config) == "applied",
+                                  decided=decided)
     df.drop(columns=["_source_dir"], errors="ignore", inplace=True)
 
     # Concatenate MRI + EEG/MEG rows into the unified shape. Columns that

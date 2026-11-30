@@ -5,8 +5,10 @@ A QSM session (Tina Schmitt's, 2026-10) holds two MEGRE protocols at 35 and
 as magnitude and phase: eight series. BIDS has no ``flip`` entity for MEGRE,
 so the scan named them ``run-1`` to ``run-4``, and a run means "the same
 acquisition repeated", which these are not. ``cli.scan._name_megre_protocols``
-gives the flip angle to ``acq`` and the uncorrected reconstruction ``rec-nd``,
-and touches no other suffix.
+gives the flip angle to ``acq`` and touches no other suffix; the uncorrected
+reconstruction gets ``rec-nd`` just before, from ``classifier.qmri.name_uncorrected``
+(2026-11-30: for every kind of image, and left out by default; ``_both`` runs
+the two as the scan does, keeping the uncorrected ones).
 """
 
 from __future__ import annotations
@@ -61,13 +63,22 @@ def _session(**overrides):
     return rows, chosen, df
 
 
+def _both(rows, chosen, df):
+    """The two steps in the scan's order, uncorrected reconstructions kept."""
+    from bidsmgr.classifier.qmri import name_uncorrected
+
+    features = {uid: SeriesFeatures.from_dict(f) for uid, f in df.attrs["features_by_uid"].items()}
+    chosen = name_uncorrected(rows, chosen, features, leave_out=False)
+    return _name_megre_protocols(rows, chosen, df)
+
+
 def _names(rows, chosen) -> dict[str, dict]:
     return {r.series_uid: chosen[r.row_id.hex].candidate_entities for r in rows}
 
 
 def test_the_qsm_session_gets_flip_angle_and_reconstruction():
     rows, chosen, df = _session()
-    chosen = _normalize_runs(rows, _name_megre_protocols(rows, chosen, df))
+    chosen = _normalize_runs(rows, _both(rows, chosen, df))
     names = _names(rows, chosen)
     assert names["s06"] == {"acquisition": "fa35", "echo": "1", "part": "mag"}
     assert names["s05"] == {"acquisition": "fa35", "echo": "1", "part": "mag",
@@ -80,7 +91,7 @@ def test_the_qsm_session_gets_flip_angle_and_reconstruction():
 
 def test_without_the_header_marker_the_description_decides():
     rows, chosen, df = _session(mark="")
-    chosen = _name_megre_protocols(rows, chosen, df)
+    chosen = _both(rows, chosen, df)
     names = _names(rows, chosen)
     assert names["s05"].get("reconstruction") == "nd"
     assert "reconstruction" not in names["s06"]
@@ -91,7 +102,7 @@ def test_one_protocol_keeps_its_acquisition_label():
     keep = {"s05", "s06", "s07", "s08"}
     rows = [r for r in rows if r.series_uid in keep]
     chosen = {r.row_id.hex: chosen[r.row_id.hex] for r in rows}
-    chosen = _name_megre_protocols(rows, chosen, df)
+    chosen = _both(rows, chosen, df)
     names = _names(rows, chosen)
     assert {e["acquisition"] for e in names.values()} == {"fl3p2"}
     assert names["s05"]["reconstruction"] == "nd"
@@ -101,7 +112,7 @@ def test_an_uncorrected_series_without_its_twin_is_left_as_it_is():
     rows, chosen, df = _session()
     rows = [r for r in rows if r.series_uid in {"s05", "s09"}]
     chosen = {r.row_id.hex: chosen[r.row_id.hex] for r in rows}
-    chosen = _name_megre_protocols(rows, chosen, df)
+    chosen = _both(rows, chosen, df)
     assert not any("reconstruction" in e for e in _names(rows, chosen).values())
 
 

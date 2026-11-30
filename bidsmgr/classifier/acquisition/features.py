@@ -78,6 +78,20 @@ def _functional(ds, seq: str, attr: str):
     return None
 
 
+def _xa_shared_private(ds, element: int):
+    """A Siemens XA private element kept in the shared functional groups'
+    private sequence (0021,10FE), e.g. ScanOptions at (0021,105C): an
+    enhanced XA file keeps there what a classic file has at the top."""
+    shared = _get(ds, "SharedFunctionalGroupsSequence")
+    if not shared:
+        return None
+    try:
+        inner = shared[0][(0x0021, 0x10FE)].value
+        return inner[0][(0x0021, element)].value if inner else None
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Per file (cheap)
 # ---------------------------------------------------------------------------
@@ -316,6 +330,16 @@ def series_facts(ds) -> dict:
         "scanning_sequence": _tokens(_get(ds, "ScanningSequence")),
         "sequence_variant": _tokens(_get(ds, "SequenceVariant")),
         "scan_options": _tokens(_get(ds, "ScanOptions")),
+        # The standard's own MT flag (NONE, ON_RESONANCE, OFF_RESONANCE), in
+        # the enhanced MR Imaging Modifier Sequence (0018,9006) on XA and
+        # other enhanced exports.
+        "magnetization_transfer": str(_get(ds, "MagnetizationTransfer", "") or
+                                      _functional(ds, "MRImagingModifierSequence",
+                                                  "MagnetizationTransfer") or "").upper(),
+        # The coil that received: a head array or the body coil (the two
+        # images of a receive-field correction pair, RB1COR, differ only here).
+        "receive_coil": str(_get(ds, "ReceiveCoilName", "") or
+                            _functional(ds, "MRReceiveCoilSequence", "ReceiveCoilName") or ""),
         "sequence_name": str(_get(ds, "SequenceName", "") or
                              _get(ds, "PulseSequenceName", "") or ""),
         "acquisition_type": str(_get(ds, "MRAcquisitionType", "") or
@@ -388,6 +412,12 @@ def series_facts(ds) -> dict:
             facts["pe_axis"] = "COL"
     else:
         facts["mt"] = "MT" in facts["scan_options"] or "MTC" in facts["sequence_variant"]
+    # MT, whatever the vendor block concluded: the standard flag, and the XA
+    # ScanOptions kept in the shared groups (Tina's MPM: OFF_RESONANCE and
+    # "MT" on the MT-weighted series, NONE and nothing on the others).
+    if facts["magnetization_transfer"] not in ("", "NONE") or \
+            "MT" in _tokens(_xa_shared_private(ds, 0x105C)):
+        facts["mt"] = True
     if "philips" in manufacturer.lower() and facts["epi_flag"] != "YES":
         # Classic Philips headers name no EPI readout; the EPI factor says it.
         try:
@@ -401,7 +431,15 @@ def series_facts(ds) -> dict:
     frames = _get(ds, "PerFrameFunctionalGroupsSequence")
     if frames:
         tes, bs, temporal, diffusion = set(), set(), set(), set()
+        frame_types: list[str] = []
         for item in frames:
+            # The kind of each frame (M, P, ...): Siemens rf_map keeps its
+            # anatomical image and its flip-angle map as M and P frames of
+            # one file, at the same positions.
+            kind = _get(item, "MRImageFrameTypeSequence")
+            kind = _tokens(_get(kind[0], "FrameType")) if kind else []
+            if len(kind) >= 3 and kind[2] not in frame_types:
+                frame_types.append(kind[2])
             echo = _get(item, "MREchoSequence")
             if echo:
                 te = _float(_get(echo[0], "EffectiveEchoTime"))
@@ -426,6 +464,7 @@ def series_facts(ds) -> dict:
                     temporal.add(int(t))
         facts["enhanced_tes"] = sorted(tes)
         facts["enhanced_bs"] = sorted(bs)
+        facts["frame_types"] = frame_types
         # A diffusion series counts its volumes by (b, direction), not time.
         facts["enhanced_volumes"] = max(len(temporal), len(diffusion)) or None
         facts["enhanced_directions"] = len({v for _b, v in diffusion
@@ -485,6 +524,12 @@ class SeriesFeatures:
     has_slice_timing: bool = False
     shim: Optional[tuple] = None
     mt: bool = False
+    #: The receive coil (``HeadNeck_64``, ``Body``): head and body images of
+    #: one receive-field correction pair differ only here.
+    receive_coil: str = ""
+    #: The kinds of the frames of an enhanced file, in order (``["M", "P"]``
+    #: for a Siemens rf_map: its image and its flip-angle map in one file).
+    frame_types: list[str] = field(default_factory=list)
     #: The contrast agent the header names ("24ML MULTIHANCE"); "" for none.
     contrast_agent: str = ""
     echo_train_length: Optional[int] = None
@@ -657,6 +702,8 @@ def build(files: Iterable[dict], series: dict, *, n_files: int) -> SeriesFeature
         has_slice_timing=bool(series.get("slice_timing")),
         shim=series.get("shim"),
         mt=bool(series.get("mt")),
+        receive_coil=str(series.get("receive_coil") or ""),
+        frame_types=list(series.get("frame_types") or []),
         contrast_agent=str(series.get("contrast_agent") or ""),
         echo_train_length=int(series["echo_train_length"])
         if series.get("echo_train_length") else None,

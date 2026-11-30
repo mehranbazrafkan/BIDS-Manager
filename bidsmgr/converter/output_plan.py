@@ -60,6 +60,14 @@ _MEG_FORMATS = {".fif": ".fif", ".fif.gz": ".fif", ".ds": ".ds", ".con": ".con",
 _MNE_DATATYPES = ("eeg", "ieeg", "meg", "nirs")
 
 
+#: What the hMRI toolbox reads (MPM, its receive-field correction pairs; any
+#: TB1* map is added by prefix). A product's needs, not the standard's.
+_HMRI_SUFFIXES = frozenset({"MPM", "RB1COR"})
+HMRI_NII_NOTE = ("The hMRI toolbox reads a sidecar only beside a .nii file: for it, convert "
+                 "uncompressed (Settings > Convert > NIfTI images, or bidsmgr-convert "
+                 "--no-compress).")
+
+
 @lru_cache(maxsize=None)
 def _mne_keeps(datatype: str) -> tuple[str, ...]:
     """The formats mne-bids writes as recorded for ``datatype`` (its
@@ -328,6 +336,16 @@ def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
             return out
         origin = "dcm2niix"
         nii = ".nii.gz" if compress else ".nii"
+        if suffix == "TB1RFM" or "+rf_map" in _cell(df, i, "bids_guess_classifier"):
+            # Siemens rf_map: its image and its flip-angle map, split at
+            # conversion and named by the conversion's own rule.
+            from .backends.dcm2niix_direct import RF_MAP_IMAGES, rf_map_basename
+
+            for kind in RF_MAP_IMAGES:
+                own = rf_map_basename(name, suffix, kind)
+                add(f"{folder}/{own}{nii}", origin)
+                add(f"{folder}/{own}.json", origin, "sidecar")
+            return out
         if len(dixon) >= 2:
             # A Dixon series: one image per kind (water, fat, in/out of phase),
             # each named ``rec-<kind>`` by the conversion's own rule.
@@ -1656,6 +1674,8 @@ def _sidecar(df, row, planned: PlannedFile, options: PlanOptions, features, spec
         note = _deface(df, row, datatype, suffix, options, features, out)
         if note:
             notes.append(note)
+    if options.compress and (suffix in _HMRI_SUFFIXES or suffix.startswith("TB1")):
+        notes.append(HMRI_NII_NOTE)
     if datatype == "pet":
         from ..fixups.pet_sidecar import NON_BIDS_KEYS
 

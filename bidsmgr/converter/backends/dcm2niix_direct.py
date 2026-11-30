@@ -152,6 +152,8 @@ class Dcm2niixDirect:
                     error="empty staging: no source DICOMs were accessible",
                     duration_s=time.monotonic() - t0,
                 )
+            if task.split_frame_kinds:
+                return self._convert_split(task, dicoms_dir, staging_dir, t0)
 
             output_dir = staging_dir / task.datatype
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -216,9 +218,174 @@ class Dcm2niixDirect:
         )
 
 
+    def _convert_split(self, task: ConvertTask, dicoms_dir: Path, staging_dir: Path,
+                       t0: float) -> ConvertResult:
+        """Convert a series that holds two images as two kinds of frame.
+
+        Siemens rf_map is one enhanced file: 18 magnitude (M) frames, then 18
+        flip-angle-map (P) frames at the same positions, both in acquisition
+        (interleaved) order. dcm2niix stacks all 36 as one volume, 10 mm
+        apart and out of order (measured 2026-11-30), so the frames are
+        written as two files first, one per kind, and each is converted on
+        its own: dcm2niix then sorts and places them like any other image.
+        """
+        def failed(error: str, proc=None) -> ConvertResult:
+            return ConvertResult(
+                task=task, success=False, error=error,
+                dcm2niix_returncode=getattr(proc, "returncode", None),
+                dcm2niix_stderr_tail=(getattr(proc, "stderr", "") or "")[-_STDERR_TAIL_BYTES:],
+                duration_s=time.monotonic() - t0)
+
+        parts_root = dicoms_dir.parent / (dicoms_dir.name + "_frames")
+        try:
+            parts = split_frame_kinds(dicoms_dir, parts_root)
+            if set(parts) != {"M", "P"}:
+                return failed("rf_map: expected one enhanced DICOM holding an image (M frames) "
+                              f"and a flip-angle map (P frames); found {sorted(parts) or 'none'}")
+            output_dir = staging_dir / task.datatype
+            output_dir.mkdir(parents=True, exist_ok=True)
+            staged: list[Path] = []
+            proc = None
+            for kind, folder in parts.items():
+                name = rf_map_basename(task.basename, task.suffix, kind)
+                written = folder.parent / f"{folder.name}_out"
+                written.mkdir(parents=True, exist_ok=True)
+                proc = _run_dcm2niix(self._bin, folder, written, name, compress=task.compress)
+                if proc.returncode != 0:
+                    return failed(f"dcm2niix failed on the {kind} frames: rc={proc.returncode}",
+                                  proc)
+                outputs = sorted(p for p in written.iterdir() if p.is_file())
+                images = [p for p in outputs if p.name.endswith((".nii", ".nii.gz"))]
+                if len(images) != 1:
+                    return failed(f"rf_map: dcm2niix wrote {len(images)} images for the "
+                                  f"{kind} frames", proc)
+                for path in outputs:
+                    ext = _matching_ext(path.name, _KNOWN_OUTPUT_EXTS)
+                    if not ext:
+                        continue
+                    target = output_dir / (name + ext)
+                    shutil.move(str(path), str(target))
+                    staged.append(target)
+        finally:
+            shutil.rmtree(long_path(parts_root), ignore_errors=True)
+        return ConvertResult(task=task, staged_files=tuple(staged), success=True,
+                             dcm2niix_returncode=getattr(proc, "returncode", 0),
+                             duration_s=time.monotonic() - t0)
+
+
 # ---------------------------------------------------------------------------
 # Module-level helpers (picklable for joblib workers; reused by tests)
 # ---------------------------------------------------------------------------
+
+
+#: The images of a Siemens rf_map, by the third value of each frame's
+#: FrameType: the TB1RFM ``acq`` label BIDS gives each, and the fieldmap
+#: suffix of the other naming (``rf_map_as="magnitude"``).
+RF_MAP_IMAGES = {"M": ("anat", "magnitude1"), "P": ("famp", "magnitude2")}
+
+
+def rf_map_basename(basename: str, suffix: str, kind: str) -> str:
+    """The name of one image of a split rf_map. ``TB1RFM``: ``acq-anat`` for
+    the image, ``acq-famp`` for the flip-angle map (BIDS: the label SHOULD
+    begin with them, so an ``acq`` the row has is kept after it); otherwise
+    ``magnitude1`` and ``magnitude2``."""
+    acq, magnitude = RF_MAP_IMAGES[kind]
+    entities = dict(schema.name_entities(f"{basename}.x"))
+    if suffix == "TB1RFM":
+        entities["acq"] = f"{acq}{entities['acq']}" if entities.get("acq") else acq
+        out = "TB1RFM"
+    else:
+        out = magnitude
+    return "_".join(f"{k}-{entities[k]}" for k in schema.entity_keys()
+                    if entities.get(k)) + f"_{out}"
+
+
+def _positions_along_normal(ds) -> Optional[list[float]]:
+    """Each frame's position along the slice normal, or ``None`` when the
+    file does not say (no orientation, or a frame without a position)."""
+    import numpy as np
+
+    def orientation(item):
+        seq = item.get("PlaneOrientationSequence") if item is not None else None
+        return [float(x) for x in seq[0].ImageOrientationPatient] if seq else None
+
+    shared = ds.get("SharedFunctionalGroupsSequence")
+    frames = ds.PerFrameFunctionalGroupsSequence
+    iop = orientation(shared[0] if shared else None) or orientation(frames[0])
+    if not iop or len(iop) != 6:
+        return None
+    normal = np.cross(iop[:3], iop[3:])
+    out = []
+    for item in frames:
+        seq = item.get("PlanePositionSequence")
+        if not seq:
+            return None
+        out.append(float(np.array([float(x) for x in seq[0].ImagePositionPatient]) @ normal))
+    return out
+
+
+def split_frame_kinds(source_dir: Path, out_root: Path) -> dict[str, Path]:
+    """Write each kind of frame of the one enhanced DICOM in ``source_dir``
+    into a file of its own: ``{kind: folder}`` in the order the kinds first
+    appear (``{"M": ..., "P": ...}``). Empty when the folder does not hold
+    exactly one uncompressed multi-frame file with two or more kinds."""
+    import copy
+
+    import pydicom
+    from pydicom.sequence import Sequence
+    from pydicom.uid import generate_uid
+
+    found = []
+    for path in sorted(p for p in Path(source_dir).iterdir() if p.is_file()):
+        try:
+            ds = pydicom.dcmread(str(path))
+        except Exception:  # noqa: BLE001 - not a DICOM: not ours to split
+            continue
+        if "PerFrameFunctionalGroupsSequence" in ds and int(getattr(ds, "NumberOfFrames", 1)) > 1:
+            found.append((path, ds))
+    if len(found) != 1:
+        return {}
+    path, ds = found[0]
+    if ds.file_meta.TransferSyntaxUID.is_compressed:
+        return {}
+    frames = ds.PerFrameFunctionalGroupsSequence
+    kinds = []
+    for item in frames:
+        frame_type = (item.MRImageFrameTypeSequence[0].get("FrameType") or []
+                      if "MRImageFrameTypeSequence" in item else [])
+        kinds.append(str(frame_type[2]).upper() if len(frame_type) >= 3 else "")
+    order = [k for k in dict.fromkeys(kinds) if k]
+    n = int(ds.NumberOfFrames)
+    size = int(ds.Rows) * int(ds.Columns) * int(getattr(ds, "SamplesPerPixel", 1)) \
+        * (int(ds.BitsAllocated) // 8)
+    pixels = bytes(ds.PixelData)
+    if len(order) < 2 or "" in kinds or len(pixels) < n * size:
+        return {}
+    where = _positions_along_normal(ds)
+    out: dict[str, Path] = {}
+    for kind in order:
+        index = [i for i, k in enumerate(kinds) if k == kind]
+        # In space, not in the order they were acquired: rf_map stores its
+        # frames interleaved and has no in-stack position for dcm2niix to sort
+        # by, which keeps the file's order (measured: slices -71.5, -51.5, ...
+        # then -81.5, -61.5, ...).
+        if where is not None:
+            index.sort(key=lambda i: where[i])
+        part = copy.deepcopy(ds)
+        part.PerFrameFunctionalGroupsSequence = Sequence([frames[i] for i in index])
+        part.NumberOfFrames = len(index)
+        part.PixelData = b"".join(pixels[i * size:(i + 1) * size] for i in index)
+        part.SOPInstanceUID = generate_uid()
+        part.file_meta.MediaStorageSOPInstanceUID = part.SOPInstanceUID
+        image_type = list(part.get("ImageType") or [])
+        if len(image_type) >= 3:
+            image_type[2] = kind
+            part.ImageType = image_type
+        folder = Path(out_root) / f"frames_{kind}"
+        folder.mkdir(parents=True, exist_ok=True)
+        part.save_as(str(folder / path.name))
+        out[kind] = folder
+    return out
 
 
 def _safe_dicoms_dirname(series_uid: str, fallback: str = "") -> str:

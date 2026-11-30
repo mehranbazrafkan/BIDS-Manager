@@ -143,7 +143,7 @@ class SettingsDialog(QDialog):
 
         self._classifier_page = ClassifierSettingsPage(
             ("general", "weights", "anatomy", "gradient_echo", "echoes", "series", "contrast",
-             "runs"),
+             "runs", "quantitative"),
             root=ClassifierConfig,
             hint="An MRI series is named from how it was acquired (echo, repetition and "
                  "inversion times, readout, volumes, diffusion weighting) and from the "

@@ -533,6 +533,7 @@ def _findings(ov: Overview, rows: list[_Row], converting: list[_Row],
     found += _visit_findings(ov, rows)
     found += _modality_findings(ov, rows)
     found += _id_like_findings(ov, converting)
+    found += _qmri_findings(converting)
     found += _cell_findings(ov, groups, kind_modality)
     order = {id(f): n for n, f in enumerate(found)}
     return sorted(found, key=lambda f: (_SEVERITY_ORDER.get(f.severity, 3), order[id(f)]))
@@ -569,6 +570,43 @@ def _table_findings(rows: list[_Row], converting: list[_Row]) -> list[Finding]:
             + ("is" if len(check) == 1 else "are")
             + " marked to check: the acquisition parameters did not settle "
             + ("it." if len(check) == 1 else "them."), check))
+    return out
+
+
+def _qmri_findings(converting: list[_Row]) -> list[Finding]:
+    """An MPM set, said as one thing: its contrasts, and whether each has the
+    head and body receive-field images (RB1COR) the hMRI toolbox corrects
+    with, when the session has any."""
+    import re
+
+    visits: dict[tuple[str, str], dict[str, list[_Row]]] = defaultdict(
+        lambda: {"MPM": [], "RB1COR": []})
+    for r in converting:
+        if r.suffix in ("MPM", "RB1COR"):
+            visits[(r.subject, r.session)][r.suffix].append(r)
+    out = []
+    for (subject, session), found in visits.items():
+        if not found["MPM"]:
+            continue
+        contrasts = sorted({dict(r.pairs).get("acq", "") for r in found["MPM"]} - {""})
+        coils: dict[str, set] = defaultdict(set)
+        for r in found["RB1COR"]:
+            m = re.match(r"(head|body)(.*)$", dict(r.pairs).get("acq", ""))
+            if m:
+                coils[m.group(2)].add(m.group(1))
+        missing = [c for c in contrasts if coils and coils.get(c) != {"head", "body"}]
+        where = f"{subject} {session}".strip()
+        pairs = ", each with its head and body receive-field pair" if coils and not missing else ""
+        rows = tuple(r.pos for r in found["MPM"] + found["RB1COR"])
+        out.append(Finding("mpm-set", "info",
+                           f"{where}: a multi-parameter mapping (MPM) set for the hMRI toolbox, "
+                           f"{_listed(contrasts) or 'contrasts not named'}{pairs}.", rows))
+        if missing:
+            out.append(Finding("mpm-pairs", "warn",
+                               f"{where}: {_listed(missing)} "
+                               + ("has" if len(missing) == 1 else "have")
+                               + " no complete head and body receive-field pair (RB1COR).",
+                               rows))
     return out
 
 
