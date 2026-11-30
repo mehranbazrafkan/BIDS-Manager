@@ -2629,6 +2629,26 @@ class AiLogDialog(QDialog):
         generated = self._snapshot.get("generated_tokens")
         if isinstance(generated, int) and generated > 0:
             fact("Generated tokens", str(generated))
+        stages = self._snapshot.get("stages")
+        if isinstance(stages, dict):
+            summary_stage = stages.get("summarization")
+            if isinstance(summary_stage, dict):
+                summary_seconds = summary_stage.get("generation_seconds")
+                if isinstance(summary_seconds, (int, float)):
+                    fact(
+                        "Summarization",
+                        f"{summary_seconds:.1f} s · "
+                        f"{summary_stage.get('generated_tokens') or 0} tokens",
+                    )
+            final_stage = stages.get("final")
+            if isinstance(final_stage, dict):
+                final_seconds = final_stage.get("generation_seconds")
+                if isinstance(final_seconds, (int, float)):
+                    fact(
+                        "Final answer",
+                        f"{final_seconds:.1f} s · "
+                        f"{final_stage.get('generated_tokens') or 0} tokens",
+                    )
         if form.rowCount():
             lay.addLayout(form)
         else:
@@ -2671,14 +2691,30 @@ class AiLogDialog(QDialog):
         return label
 
     def _rendered_log(self) -> str:
-        """The three sections, exactly as the old prompt_log.txt laid
-        them out, so a log read in one place reads the same in the other."""
+        """The request and answer, in the same shape as the old prompt log.
+
+        A two-stage request renders the summarization prompt first, then the
+        final prompt, then the answer. An older single-stage record keeps the
+        three sections it always had.
+        """
         s = self._snapshot
-        sections = (
+        stages = s.get("stages") if isinstance(s.get("stages"), dict) else {}
+        summary = s.get("summarization") or stages.get("summarization")
+        sections = []
+        if isinstance(summary, dict):
+            sections.append((
+                "[Summarization system prompt]",
+                str(summary.get("system_prompt") or ""),
+            ))
+            sections.append((
+                "[Summarization user prompt]",
+                str(summary.get("user_prompt") or ""),
+            ))
+        sections.extend((
             ("[System prompt]", str(s.get("system_prompt") or "")),
             ("[User prompt]", str(s.get("user_prompt") or "")),
             ("[Agent output]", str(s.get("output") or "")),
-        )
+        ))
         out = []
         for title, content in sections:
             rule = "-" * len(title)

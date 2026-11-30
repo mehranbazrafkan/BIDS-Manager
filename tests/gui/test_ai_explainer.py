@@ -815,6 +815,43 @@ class TestTheAnswerFooter:
         assert "2.0 s" in values
         assert "4.5 s" in values
 
+    def test_a_two_stage_record_shows_both_prompts_and_costs(self, qtbot):
+        dialog = ai_explainer.AiLogDialog({
+            "generation_seconds": 3.5,
+            "model": "stub/stub-7b-instruct",
+            "system_prompt": "System: FINAL",
+            "user_prompt": "Q",
+            "output": "A",
+            "prompt_tokens": 150,
+            "generated_tokens": 30,
+            "stages": {
+                "summarization": {
+                    "system_prompt": "SUMMARY SYSTEM",
+                    "user_prompt": "Q",
+                    "generated_tokens": 20,
+                    "generation_seconds": 2.0,
+                },
+                "final": {
+                    "system_prompt": "System: FINAL",
+                    "user_prompt": "Q",
+                    "generated_tokens": 10,
+                    "generation_seconds": 1.5,
+                },
+            },
+        })
+        qtbot.addWidget(dialog)
+        text = dialog._text.toPlainText()
+        assert text.startswith("[Summarization system prompt]")
+        assert "SUMMARY SYSTEM" in text
+        assert "[System prompt]" in text
+        assert "System: FINAL" in text
+        captions = [
+            w.text() for w in dialog.findChildren(QLabel)
+            if w.objectName() == "val-caption"
+        ]
+        assert "Summarization" in captions
+        assert "Final answer" in captions
+
     def test_a_turn_without_a_record_opens_nothing(
         self, qtbot, stub_agent, monkeypatch,
     ):
