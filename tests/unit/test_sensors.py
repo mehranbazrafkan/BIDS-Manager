@@ -1,0 +1,159 @@
+"""Sensor geometry and head position (``viz/data/sensors``, phase 3).
+
+Synthetic recordings for what must always run; MNE's sample and testing data
+(skipped when not downloaded) for the real systems: TRIUX/Vectorview layouts,
+the helmet, Neuromag location groups. Checked by hand on 2026-12-01 against
+MNE's own topomap coordinates (shape disparity 0.004-0.025).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+mne = pytest.importorskip("mne")
+
+from bidsmgr.viz.data.sensors import (  # noqa: E402
+    MIN_HEAD_POINTS,
+    Sensor,
+    SensorGeometry,
+    head_distances,
+    head_outline,
+    layout_2d,
+    sensor_geometry,
+)
+
+SAMPLE = Path.home() / "mne_data" / "MNE-sample-data" / "MEG" / "sample" / "sample_audvis_raw.fif"
+
+
+def _eeg(names, montage=None):
+    info = mne.create_info(list(names), 250.0, "eeg")
+    if montage:
+        info.set_montage(montage, on_missing="ignore")
+    return info
+
+
+def test_eeg_positions_from_the_file() -> None:
+    info = _eeg(["Fz", "Cz", "Pz", "Oz", "C3", "C4"], "standard_1020")
+    geometry = sensor_geometry(info)
+    assert geometry.frame == "head" and not geometry.eeg_assumed
+    assert geometry.kinds == ("eeg",)
+    cz = next(s for s in geometry.sensors if s.name == "Cz")
+    assert np.isclose(np.linalg.norm(cz.normal), 1.0)
+    layout = layout_2d(info, "eeg", geometry)
+    assert layout.source == "projection" and layout.xy.shape == (6, 2)
+    fz, cz_xy, pz = (layout.xy[layout.names.index(n)] for n in ("Fz", "Cz", "Pz"))
+    assert fz[1] > cz_xy[1] > pz[1], "front at +y, back at -y"
+    assert abs(cz_xy[0]) < 0.1 and np.linalg.norm(cz_xy) < 0.2, "the vertex near the centre"
+
+
+def test_names_without_positions_are_placed_from_the_standard_and_said() -> None:
+    geometry = sensor_geometry(_eeg(["Fc5.", "Fc3.", "EEG Cz", "Pz", "Mystery"]))
+    assert geometry.eeg_assumed
+    layout = layout_2d(None, "eeg", geometry)
+    assert set(layout.names) == {"Fc5.", "Fc3.", "EEG Cz", "Pz"}, "a name it cannot place is not drawn"
+
+
+def test_nothing_to_place_draws_nothing() -> None:
+    geometry = sensor_geometry(_eeg(["A1x", "B2y"]))
+    assert not geometry.eeg_assumed
+    assert layout_2d(None, "eeg", geometry).names == ()
+
+
+def test_the_projection_agrees_with_mnes_topomap() -> None:
+    from mne.channels.layout import _find_topomap_coords
+    from scipy.spatial import procrustes
+
+    names = ["Fp1", "Fp2", "F7", "F3", "Fz", "F4", "F8", "T7", "C3", "Cz", "C4", "T8",
+             "P7", "P3", "Pz", "P4", "P8", "O1", "O2"]
+    info = _eeg(names, "standard_1020")
+    layout = layout_2d(info, "eeg")
+    reference = _find_topomap_coords(info, list(range(len(names))))
+    assert procrustes(reference, layout.xy)[2] < 0.03
+
+
+def test_the_head_outline() -> None:
+    outline = head_outline()
+    assert set(outline) == {"head", "nose", "left_ear", "right_ear"}
+    assert np.allclose(np.linalg.norm(outline["head"], axis=1), 1.0)
+    assert outline["nose"][:, 1].max() > 1.0, "the nose points to +y"
+    assert outline["left_ear"][:, 0].max() < -0.9 < 0.9 < outline["right_ear"][:, 0].min()
+
+
+def _meg_info(n: int = 12):
+    info = mne.create_info([f"MAG{i:03d}" for i in range(n)], 1000.0, "mag")
+    with info._unlock():
+        for i, ch in enumerate(info["chs"]):
+            theta = np.deg2rad(20 + 50 * (i % 3) / 2)
+            phi = 2 * np.pi * i / n
+            direction = np.array([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi),
+                                  np.cos(theta)])
+            ch["loc"][:3] = 0.12 * direction
+            ch["loc"][9:12] = direction
+    return info
+
+
+def test_meg_sensors_move_to_the_head_frame() -> None:
+    info = _meg_info()
+    shift = np.eye(4)
+    shift[:3, 3] = [0.0, 0.0, -0.04]
+    with info._unlock():
+        info["dev_head_t"] = mne.transforms.Transform("meg", "head", shift)
+    geometry = sensor_geometry(info)
+    assert geometry.frame == "head" and geometry.kinds == ("mag",)
+    first = geometry.sensors[0]
+    assert np.isclose(first.position[2], info["chs"][0]["loc"][2] - 0.04)
+    assert np.allclose(first.normal, info["chs"][0]["loc"][9:12])
+    assert len({s.group for s in geometry.sensors}) == 12, "one location each"
+    assert layout_2d(info, "mag", geometry).xy.shape == (12, 2)
+
+
+def test_without_a_head_transform_meg_stays_in_the_device_frame() -> None:
+    info = _meg_info()
+    with info._unlock():
+        info["dev_head_t"] = None
+    geometry = sensor_geometry(info)
+    assert geometry.frame == "device" and not len(geometry.head_points)
+    assert head_distances(geometry) is None, "the head cannot be placed"
+
+
+def _geometry(points, helmet_top=None) -> SensorGeometry:
+    sensors = (Sensor("MEG0111", "mag", 3022, np.array([0.0, 0.0, 0.10]), np.array([0, 0, 1.0])),
+               Sensor("MEG0121", "mag", 3022, np.array([0.05, 0.0, 0.08]), np.array([1, 0, 0.0])))
+    helmet = None if helmet_top is None else np.array([[0, 0, helmet_top], [0.1, 0, 0.0]])
+    return SensorGeometry(frame="head", sensors=sensors, head_points=np.asarray(points, float),
+                          helmet_vertices=helmet)
+
+
+def test_head_distances() -> None:
+    points = [[0.0, 0.0, 0.07]] + [[-0.08, 0.0, -0.02 - 0.001 * i] for i in range(MIN_HEAD_POINTS)]
+    result = head_distances(_geometry(points, helmet_top=0.11))
+    assert result.names == ("MEG0111", "MEG0121")
+    assert np.allclose(result.distances, [0.03, np.hypot(0.05, 0.01)])
+    assert np.isclose(result.closest_m, 0.03) and np.isclose(result.furthest_m, np.hypot(0.05, 0.01))
+    assert np.isclose(result.below_helmet_top_m, 0.04)
+
+
+def test_too_few_head_points_measure_nothing() -> None:
+    assert head_distances(_geometry([[0.0, 0.0, 0.07]] * (MIN_HEAD_POINTS - 1))) is None
+
+
+@pytest.mark.skipif(not SAMPLE.is_file(), reason="MNE sample data not downloaded")
+def test_a_vectorview_recording() -> None:
+    from bidsmgr.util.recordings import open_recording
+
+    info = open_recording(SAMPLE).info
+    geometry = sensor_geometry(info)
+    assert {k: len(geometry.of_kind(k)) for k in geometry.kinds} == {"mag": 102, "grad": 204,
+                                                                     "eeg": 60}
+    meg_groups = {s.group for s in geometry.sensors if s.kind in ("mag", "grad")}
+    assert len(meg_groups) == 102, "a magnetometer and two gradiometers per location"
+    assert geometry.helmet_vertices is not None and len(geometry.helmet_triangles)
+    assert sorted(geometry.landmarks) == ["LPA", "NAS", "RPA"] and len(geometry.head_coils) == 4
+    grad = layout_2d(info, "grad", geometry)
+    assert grad.source == "MNE layout Vectorview-grad" and len(grad.names) == 204, \
+        "bad channels kept on the map"
+    distances = head_distances(geometry)
+    assert 0.02 < distances.closest_m < distances.mean_m < distances.furthest_m < 0.08

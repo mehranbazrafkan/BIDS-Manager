@@ -73,3 +73,22 @@ def test_older_software_with_the_coils_running() -> None:
     assert min(header.coil_peak_ratios) > 1000
     decision = dewar_position(header)
     assert decision.value == "upright" and "range 31-90" in decision.why
+
+
+def test_the_triux_geometry_and_head_position() -> None:
+    """Phase 3: sensors, helmet and head of the click recording, measured
+    2026-12-01 (head 18.5-56.3 mm from the magnetometers, mean 35.9 mm, the
+    top of the head 26.9 mm below the top of the helmet)."""
+    from bidsmgr.util.recordings import open_recording
+    from bidsmgr.viz.data.sensors import head_distances, layout_2d, sensor_geometry
+
+    info = open_recording(NEW / "task_click.fif").info
+    geometry = sensor_geometry(info)
+    assert geometry.frame == "head"
+    assert (len(geometry.of_kind("mag")), len(geometry.of_kind("grad"))) == (102, 204)
+    assert len(geometry.head_points) == 220 and len(geometry.head_coils) == 5
+    assert layout_2d(info, "mag", geometry).source == "MNE layout Vectorview-mag"
+    distances = head_distances(geometry)
+    assert round(distances.closest_m * 1000, 1) == 18.5
+    assert round(distances.mean_m * 1000, 1) == 35.9
+    assert round(distances.below_helmet_top_m * 1000, 1) == 26.9
