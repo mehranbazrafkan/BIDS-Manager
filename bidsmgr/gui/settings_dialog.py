@@ -1818,6 +1818,16 @@ class SettingsDialog(QDialog):
         download_row.setSpacing(8)
         download_row.addWidget(self._ai_download_bar, 0)
         download_row.addWidget(self._ai_download_info, 1)
+        self._ai_download_cancel = QPushButton("Cancel")
+        self._ai_download_cancel.setToolTip(
+            "Stop fetching the model. Bytes already downloaded are kept, "
+            "so Download resumes from them."
+        )
+        self._ai_download_cancel.setVisible(False)
+        self._ai_download_cancel.clicked.connect(
+            self._cancel_selected_model_download
+        )
+        download_row.addWidget(self._ai_download_cancel, 0)
         form.addRow("", download_row)
 
         # -- where models and chat logs live --------------------------
@@ -2488,6 +2498,7 @@ class SettingsDialog(QDialog):
             self._ai_download_info.setStyleSheet("color: #d29922;")
             self._ai_download_info.setVisible(True)
             self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setText(
                 "Choose a model from the list first."
             )
@@ -2497,8 +2508,9 @@ class SettingsDialog(QDialog):
             self._ai_download_info.setStyleSheet("color: #f85149;")
             self._ai_download_info.setVisible(True)
             self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setText(
-                "Start the agent first — the download runs in its process."
+                "Start the agent first - the download runs in its process."
             )
             return
         self.setCursor(Qt.CursorShape.WaitCursor)
@@ -2509,12 +2521,14 @@ class SettingsDialog(QDialog):
             self._ai_download_info.setStyleSheet("color: #f85149;")
             self._ai_download_info.setVisible(True)
             self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setText(str(exc).splitlines()[0])
             self._ai_download_info.setToolTip(str(exc))
             return
         except Exception as exc:                        # pragma: no cover
             self._ai_download_info.setStyleSheet("color: #f85149;")
             self._ai_download_info.setVisible(True)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setText(str(exc))
             return
         finally:
@@ -2526,9 +2540,40 @@ class SettingsDialog(QDialog):
         self._ai_download_bar.setVisible(True)
         self._ai_download_bar.setRange(0, 0)   # indeterminate until the
         self._ai_download_info.setText(        # total size is known
-            f"Downloading {name} — the size is being looked up ..."
+            f"Downloading {name} - the size is being looked up ..."
         )
+        self._ai_download_cancel.setText("Cancel")
+        self._ai_download_cancel.setEnabled(True)
+        self._ai_download_cancel.setVisible(True)
         self._ai_download_timer.start()
+
+    def _cancel_selected_model_download(self) -> None:
+        """Stop the download started from this page.
+
+        The agent aborts at the next chunk, so the poll keeps running to
+        show ``cancelling`` and then the final ``cancelled`` state.
+        """
+        from .ai_explainer import AgentClient, AgentError, agent_base_url
+
+        self._ai_download_cancel.setEnabled(False)
+        self._ai_download_cancel.setText("Cancelling ...")
+        self._ai_download_info.setStyleSheet("color: #d29922;")
+        self._ai_download_info.setText("Cancelling the download ...")
+        try:
+            client = AgentClient(base_url=agent_base_url(), timeout=8.0)
+            client.cancel_download()
+        except AgentError as exc:
+            self._ai_download_timer.stop()
+            self._ai_download_btn.setEnabled(True)
+            self._ai_download_cancel.setVisible(False)
+            self._ai_download_info.setStyleSheet("color: #f85149;")
+            self._ai_download_info.setText(str(exc).splitlines()[0])
+        except Exception as exc:                        # pragma: no cover
+            self._ai_download_timer.stop()
+            self._ai_download_btn.setEnabled(True)
+            self._ai_download_cancel.setVisible(False)
+            self._ai_download_info.setStyleSheet("color: #f85149;")
+            self._ai_download_info.setText(str(exc))
 
     def _poll_model_download(self) -> None:
         """One poll of the agent's download status into bar + info line."""
@@ -2543,12 +2588,14 @@ class SettingsDialog(QDialog):
         except AgentError as exc:
             self._ai_download_timer.stop()
             self._ai_download_btn.setEnabled(True)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setStyleSheet("color: #f85149;")
             self._ai_download_info.setText(str(exc).splitlines()[0])
             return
         except Exception as exc:                        # pragma: no cover
             self._ai_download_timer.stop()
             self._ai_download_btn.setEnabled(True)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setStyleSheet("color: #f85149;")
             self._ai_download_info.setText(str(exc))
             return
@@ -2557,10 +2604,29 @@ class SettingsDialog(QDialog):
         downloaded = int(status.get("downloaded_bytes") or 0)
         total = status.get("total_bytes")
         label = name or str(status.get("name") or "the model")
+        if state == "cancelled":
+            self._ai_download_timer.stop()
+            self._ai_download_btn.setEnabled(True)
+            self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
+            self._ai_download_info.setStyleSheet("color: #d29922;")
+            self._ai_download_info.setText(
+                f"Downloading {label} cancelled. Bytes already fetched "
+                "are kept - press Download to resume."
+            )
+            self._refresh_agent_models()
+            return
+        if state == "cancelling":
+            self._ai_download_info.setStyleSheet("color: #d29922;")
+            self._ai_download_info.setText(
+                f"Cancelling the download of {label} ..."
+            )
+            return
         if state == "error":
             self._ai_download_timer.stop()
             self._ai_download_btn.setEnabled(True)
             self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setStyleSheet("color: #f85149;")
             self._ai_download_info.setText(
                 f"Downloading {label} failed: {status.get('error') or 'unknown error'}"
@@ -2570,6 +2636,7 @@ class SettingsDialog(QDialog):
             self._ai_download_timer.stop()
             self._ai_download_btn.setEnabled(True)
             self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setStyleSheet("color: #3fb950;")
             self._ai_download_info.setText(
                 f"{label} is downloaded and ready to use."
@@ -2585,6 +2652,7 @@ class SettingsDialog(QDialog):
             self._ai_download_timer.stop()
             self._ai_download_btn.setEnabled(True)
             self._ai_download_bar.setVisible(False)
+            self._ai_download_cancel.setVisible(False)
             self._ai_download_info.setStyleSheet("color: #d29922;")
             self._ai_download_info.setText(
                 f"Downloading {label} stopped — the AI agent restarted or "

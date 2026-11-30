@@ -62,6 +62,11 @@ _STATES: dict[str, tuple[str, str, str]] = {
         "Fetching the weights once; later questions use the local copy.",
         "↓",
     ),
+    "cancelled": (
+        "Model download cancelled.",
+        "The bytes already fetched are kept; ask again to resume.",
+        "x",
+    ),
     "restored": (
         "Earlier conversation restored.",
         "Nothing was re-generated — these are the messages from before.",
@@ -85,6 +90,7 @@ _TONES: dict[str, str] = {
     "loading": "busy",
     "generating": "busy",
     "downloading": "busy",
+    "cancelled": "info",
     "restored": "info",
     "unreachable": "error",
     "copied": "success",

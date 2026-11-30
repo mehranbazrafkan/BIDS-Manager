@@ -21,6 +21,7 @@ So everything crosses HTTP, against the contract documented in
     GET  /config    current knobs — which model is running
     PUT  /config    apply this app's stored LLM preferences
     POST /models/download         fetch a model in the background
+    POST /models/download/cancel  stop that fetch, keeping fetched bytes
     GET  /models/download/status  that download's progress, in bytes
 
 ``/predict`` also returns the record of the exchange (``log``: the
@@ -57,6 +58,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
@@ -997,8 +999,28 @@ class AgentClient:
                 ) from exc
             raise
 
+    def cancel_download(self) -> dict:
+        """``POST /models/download/cancel`` - stop the running fetch.
+
+        The answer is the agent's status at that moment (``cancelling``);
+        the normal poll sees ``cancelled`` once the worker has unwound.
+        """
+        try:
+            return self._request(
+                "POST", "/models/download/cancel", {}, timeout=8.0,
+            )
+        except AgentError as exc:
+            if getattr(exc, "status", None) == 404:
+                raise AgentError(
+                    "The AI agent does not support cancelling downloads - "
+                    "it is an older version. Update the AI Agent module in "
+                    "Settings and try again.",
+                    status=404,
+                ) from exc
+            raise
+
     def download_status(self) -> dict:
-        """``GET /models/download/status`` — how far the fetch has got.
+        """``GET /models/download/status`` - how far the fetch has got.
 
         ``total_bytes`` is ``None`` when the size could not be
         established; the caller then shows an indeterminate bar with the
@@ -1422,6 +1444,14 @@ class _PredictWorker(QThread):
         self._history = list(history or [])
         self._dataset_structure = str(dataset_structure or "")
         self._file_content = str(file_content or "")
+        # Set by the dialog's Cancel button.  Checked while the download
+        # runs; a request that has already started generating is not
+        # cancelled, because the button is hidden by then.
+        self._cancel_download = threading.Event()
+
+    def cancel_download(self) -> None:
+        """Ask the agent to stop the model download this worker started."""
+        self._cancel_download.set()
 
     def run(self) -> None:                               # noqa: D102
         try:
@@ -1479,17 +1509,31 @@ class _PredictWorker(QThread):
         nothing happens and /predict behaves as before.
         """
         client = AgentClient()
+        if self._cancel_download.is_set():
+            raise AgentError("Model download cancelled.")
         model, downloaded = self._configured_model(client)
         if model is None or downloaded:
             return
+        if self._cancel_download.is_set():
+            raise AgentError("Model download cancelled.")
         self.model_missing.emit(model, {})
         client.download_model(model)
         while True:
+            if self._cancel_download.is_set():
+                # The button was pressed before the agent started the job,
+                # or while the first metadata request was in flight.
+                try:
+                    client.cancel_download()
+                except AgentError:
+                    pass
+                raise AgentError("Model download cancelled.")
             status = client.download_status()
             self.download_progress.emit(status)
             state = str(status.get("status") or "")
             if state == "done":
                 return
+            if state == "cancelled":
+                raise AgentError("Model download cancelled.")
             if state == "error":
                 raise AgentError(
                     f"Downloading {model} failed: "
@@ -1890,6 +1934,10 @@ class AiExplainDialog(QDialog):
         # A flag, not the thread. Holding the QThread here is what makes
         # "user closes the dialog while the model is answering" unsafe.
         self._busy = False
+        # Weak, not strong: the worker belongs to ``_ORPHANS`` so closing
+        # the dialog mid-answer must not keep the QThread alive.  The
+        # Cancel button only needs to reach it while a download runs.
+        self._worker_ref: Optional[weakref.ReferenceType] = None
         self._started = 0.0
         # Where the question being re-asked already sits in the
         # transcript, or ``None`` when this request is a fresh one. Set
@@ -2057,7 +2105,17 @@ class AiExplainDialog(QDialog):
         self._download_note = WrapLabel("")
         self._download_note.setStyleSheet("color: #8b949e;")
         self._download_note.setVisible(False)
-        lay.addWidget(self._download_bar)
+        download_row = QHBoxLayout()
+        download_row.setSpacing(6)
+        download_row.addWidget(self._download_bar, 1)
+        self._download_cancel = QPushButton("Cancel download")
+        self._download_cancel.setToolTip(
+            "Stop fetching the model. Bytes already downloaded are kept."
+        )
+        self._download_cancel.setVisible(False)
+        self._download_cancel.clicked.connect(self._cancel_model_download)
+        download_row.addWidget(self._download_cancel, 0)
+        lay.addLayout(download_row)
         lay.addWidget(self._download_note)
 
         self._error = WrapLabel("")
@@ -2161,7 +2219,7 @@ class AiExplainDialog(QDialog):
         # The thread is owned by ``_ORPHANS``, not by this dialog; only
         # its signals are wired here, so closing the window mid-answer
         # just leaves the request to finish into the void.
-        _spawn(
+        worker = _spawn(
             prompt,
             self._payload,
             history=known,
@@ -2173,6 +2231,7 @@ class AiExplainDialog(QDialog):
             on_download_progress=self._on_download_progress,
             on_phase=self._on_phase,
         )
+        self._worker_ref = weakref.ref(worker)
 
     def _evidence_fields(self) -> tuple[str, str]:
         """The dataset tree and the file digest that travel with a question.
@@ -2390,6 +2449,7 @@ class AiExplainDialog(QDialog):
             # has no business staying visible under a finished answer.
             self._download_bar.setVisible(False)
             self._download_note.setVisible(False)
+            self._download_cancel.setVisible(False)
 
     def _tick_status(self) -> None:
         """Put the seconds into the action line, once a second.
@@ -2449,21 +2509,54 @@ class AiExplainDialog(QDialog):
         self._download_note.setVisible(True)
         self._download_bar.setVisible(True)
         self._download_bar.setRange(0, 0)
+        self._download_cancel.setText("Cancel download")
+        self._download_cancel.setEnabled(True)
+        self._download_cancel.setVisible(True)
         # The footer belongs to the download now: the clock would write
         # over the one sentence that says why nothing is being answered.
         self._ticking = False
         self._ticker.stop()
         self._status.show_state("downloading")
 
+    def _cancel_model_download(self) -> None:
+        """Stop the fetch the worker started, without closing the dialog."""
+        self._download_cancel.setEnabled(False)
+        self._download_cancel.setText("Cancelling ...")
+        self._download_note.setText(
+            "Cancelling the download. The bytes already fetched are kept."
+        )
+        self._download_note.setVisible(True)
+        worker = self._worker_ref() if self._worker_ref is not None else None
+        if worker is not None:
+            worker.cancel_download()
+
     def _on_download_progress(self, status: dict) -> None:
         """One poll of the download, into bar + note, in bytes."""
-        if str(status.get("status") or "") == "done":
+        state = str(status.get("status") or "")
+        if state == "cancelled":
+            self._download_bar.setVisible(False)
+            self._download_cancel.setVisible(False)
+            self._download_note.setText(
+                "Download cancelled. The bytes already fetched are kept; "
+                "ask again to resume."
+            )
+            self._download_note.setVisible(True)
+            self._status.show_state("cancelled")
+            return
+        if state == "cancelling":
+            self._download_note.setText(
+                "Cancelling the download ..."
+            )
+            self._download_note.setVisible(True)
+            return
+        if state == "done":
             # 100% is not the end of the wait: the model still has to
             # load and the answer be written, and a bar sitting at 100%
             # reads as stuck.
             self._download_bar.setVisible(False)
+            self._download_cancel.setVisible(False)
             self._download_note.setText(
-                "Download finished — loading the model and writing the "
+                "Download finished - loading the model and writing the "
                 "answer. The first answer after a download takes a moment."
             )
             # The download is over; the model still has to be read into
@@ -2554,7 +2647,10 @@ class AiExplainDialog(QDialog):
         self._error.setText(message)
         self._error.setVisible(True)
         self._meta.setText("")
-        self._status.show_state("unreachable")
+        self._status.show_state(
+            "cancelled" if message.startswith("Model download cancelled")
+            else "unreachable"
+        )
 
     def _copy(self) -> None:
         text = self._answer.toPlainText()
@@ -2698,25 +2794,40 @@ class AiLogDialog(QDialog):
         three sections it always had.
         """
         s = self._snapshot
-        stages = s.get("stages") if isinstance(s.get("stages"), dict) else {}
-        summary = s.get("summarization") or stages.get("summarization")
-        sections = []
-        if isinstance(summary, dict):
-            sections.append((
-                "[Summarization system prompt]",
-                str(summary.get("system_prompt") or ""),
+        # New records carry the flat section list from the agent: the
+        # summarization instructions, its evidence, the main instructions,
+        # the question, and the final writer's summary and rules.  Older
+        # records fall back to the two opaque stage prompts.
+        sections = s.get("sections")
+        if isinstance(sections, list) and sections:
+            pairs = [
+                (
+                    str(item.get("title") or ""),
+                    str(item.get("content") or ""),
+                )
+                for item in sections
+                if isinstance(item, dict) and item.get("title")
+            ]
+        else:
+            stages = s.get("stages") if isinstance(s.get("stages"), dict) else {}
+            summary = s.get("summarization") or stages.get("summarization")
+            pairs = []
+            if isinstance(summary, dict):
+                pairs.append((
+                    "[Summarization system prompt]",
+                    str(summary.get("system_prompt") or ""),
+                ))
+                pairs.append((
+                    "[Summarization user prompt]",
+                    str(summary.get("user_prompt") or ""),
+                ))
+            pairs.extend((
+                ("[System prompt]", str(s.get("system_prompt") or "")),
+                ("[User prompt]", str(s.get("user_prompt") or "")),
             ))
-            sections.append((
-                "[Summarization user prompt]",
-                str(summary.get("user_prompt") or ""),
-            ))
-        sections.extend((
-            ("[System prompt]", str(s.get("system_prompt") or "")),
-            ("[User prompt]", str(s.get("user_prompt") or "")),
-            ("[Agent output]", str(s.get("output") or "")),
-        ))
+        pairs.append(("[Agent output]", str(s.get("output") or "")))
         out = []
-        for title, content in sections:
+        for title, content in pairs:
             rule = "-" * len(title)
             out.append(f"{title}\n{rule}\n{content or '(none)'}")
         return "\n\n".join(out)

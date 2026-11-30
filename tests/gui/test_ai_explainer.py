@@ -159,6 +159,18 @@ class _StubAgent(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/models/download/cancel":
+            self.server.download_cancelled = True  # type: ignore[attr-defined]
+            body = json.dumps({
+                "name": "stub-7b-instruct", "status": "cancelling",
+                "downloaded_bytes": 0, "total_bytes": None,
+                "error": "",
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.server.received = received                 # type: ignore[attr-defined]
         self.server.requests += 1                       # type: ignore[attr-defined]
         body = json.dumps({
@@ -218,6 +230,7 @@ def stub_agent() -> Iterator[_Stub]:
     server.requests = 0                                 # type: ignore[attr-defined]
     server.config = {}                                  # type: ignore[attr-defined]
     server.download_started = {}                        # type: ignore[attr-defined]
+    server.download_cancelled = False                   # type: ignore[attr-defined]
     server.download_status = {                          # type: ignore[attr-defined]
         "name": "", "status": "idle", "downloaded_bytes": 0,
         "total_bytes": None, "error": "",
@@ -852,6 +865,37 @@ class TestTheAnswerFooter:
         assert "Summarization" in captions
         assert "Final answer" in captions
 
+    def test_a_flat_section_record_keeps_the_requested_order(self, qtbot):
+        titles = [
+            "[Summarization system prompt]",
+            "[Issue / Application Context]",
+            "[File Content - compiled digest]",
+            "[Retrieved BIDS Knowledge]",
+            "[Retrieval Note]",
+            "[System prompt]",
+            "[User prompt]",
+            "[Issue / Application Context]",
+            "[Summarized Evidence]",
+            "[Grounding and Provenance Rules]",
+            "[ANSWER CHECKLIST - verify, do not copy]",
+            "[Example Policy - verify, do not copy]",
+        ]
+        dialog = ai_explainer.AiLogDialog({
+            "output": "A",
+            "sections": [
+                {"title": title, "content": f"content {i}"}
+                for i, title in enumerate(titles)
+            ],
+        })
+        qtbot.addWidget(dialog)
+        text = dialog._text.toPlainText()
+
+        cursor = 0
+        for title in titles:
+            found = text.index(title, cursor)
+            cursor = found + len(title)
+        assert text.index("[Agent output]") > cursor
+
     def test_a_turn_without_a_record_opens_nothing(
         self, qtbot, stub_agent, monkeypatch,
     ):
@@ -972,6 +1016,44 @@ class TestTheDownloadBeforeTheQuestion:
         assert stub_agent.requests == 1
         assert not dialog._download_bar.isVisible()
         assert "RepetitionTime is the TR" in dialog._answer.toPlainText()
+
+    def test_cancelling_the_download_stops_before_the_question(
+        self, qtbot, stub_agent,
+    ):
+        """Cancel is not cosmetic: it reaches the agent and the dialog
+        gives up the request instead of waiting for a model that will
+        never finish downloading."""
+        server = stub_agent.server
+        server.models_payload = {"models": [{
+            "name": "stub-7b-instruct", "description": "A stub",
+            "size": "7B", "vram_gb": "", "downloaded": False,
+        }]}
+        server.download_status = {
+            "name": "stub-7b-instruct", "status": "downloading",
+            "downloaded_bytes": 400_000_000, "total_bytes": 3_400_000_000,
+            "error": "",
+        }
+
+        _set(ai_base_url=stub_agent.url)
+        dialog = AiExplainDialog(_unique_finding())
+        qtbot.addWidget(dialog)
+        dialog.show()
+        dialog.start()
+
+        qtbot.waitUntil(
+            lambda: dialog._download_cancel.isVisible(), timeout=5_000,
+        )
+        dialog._download_cancel.click()
+        qtbot.waitUntil(
+            lambda: server.download_cancelled, timeout=5_000,
+        )
+        qtbot.waitUntil(lambda: not dialog.is_busy(), timeout=10_000)
+
+        assert stub_agent.requests == 0
+        assert "Model download cancelled" in dialog._error.text()
+        assert not dialog._download_bar.isVisible()
+        assert not dialog._download_cancel.isVisible()
+        assert dialog._retry_btn.isEnabled()
 
     def test_a_failed_download_is_reported_not_swallowed(
         self, qtbot, stub_agent,
