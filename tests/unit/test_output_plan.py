@@ -294,10 +294,16 @@ def test_dataset_files() -> None:
     rows = [_row("sub-02", "sub-02_T1w", "anat", uid="u1", PatientAge="034Y", PatientSex="F"),
             _row("sub-01", "sub-01_T1w", "anat", uid="u2", PatientSex="M")]
     df = pd.DataFrame(rows)
-    plan = plan_output(df, options=PlanOptions(dataset="study", bids_version="1.11.1"))
+    from bidsmgr.schema import bids_version
+
+    # The version the app works to: the metadata step writes the active
+    # schema's version, so the preview does too (a literal here went stale
+    # when the default moved to 1.11.2).
+    current = bids_version()
+    plan = plan_output(df, options=PlanOptions(dataset="study", bids_version=current))
     desc = _fields(approximate(df, plan.find("dataset_description.json"),
-                               PlanOptions(dataset="study", bids_version="1.11.1", version="9.9")))
-    assert desc["Name"] == ("study", "settings") and desc["BIDSVersion"][0] == "1.11.1"
+                               PlanOptions(dataset="study", bids_version=current, version="9.9")))
+    assert desc["Name"] == ("study", "settings") and desc["BIDSVersion"][0] == current
     assert desc["License"] == ("TODO", "todo")
     # Recommended while the dataset has no CITATION.cff, which a new one has
     # not at the metadata step: the schema's rule, as the step applies it.

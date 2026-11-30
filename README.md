@@ -247,10 +247,6 @@ It includes third-party material under its own terms:
   Chrysa Papadaniil (NYU Center for Brain Imaging), MIT License.
 - `bidsmgr/vendor/bidsval/`: the schema-driven validator BIDS Manager
   maintains, MIT License.
-- `bidsmgr/vendor/dcm2niix_win/`: a Windows build of Chris Rorden's
-  [dcm2niix](https://github.com/rordenlab/dcm2niix) with a larger stack, used
-  only for MR spectroscopy series the released build cannot convert; its
-  licence and build record ship beside it.
 - `bidsmgr/qc/templates/`: 8-bit copies of the MNI ICBM 152 Nonlinear
   Asymmetrical template 2009c (Fonov et al.), with the notice its licence
   requires and a record of the conversion.

@@ -48,7 +48,7 @@ classifiers = [
 # range AND that Python's compatibility.
 dependencies = [
     # Schema engine. The keystone of the architecture.
-    "bidsschematools>=1.0,<=1.2.2",
+    "bidsschematools>=1.0,<=2.0.1",
 
     # bidsval, the BIDS validation engine and the interpreter of the schema,
     # is VENDORED at ``bidsmgr/vendor/bidsval`` rather than depended on. It is
@@ -86,7 +86,7 @@ dependencies = [
     # this range (TimeZero and InjectionStart gave way to SeriesTime, and
     # `fixups/pet_sidecar` DERIVES TimeZero from SeriesTime), so a resolver
     # free to roam would silently change what a PET scan means.
-    "dcm2niix>=1.0.20260724,<=1.0.20260724",
+    "dcm2niix>=1.0.20261029,<=1.0.20261029",
     "pydicom>=2.4,<=3.0.2",
     "nibabel>=5.0,<=5.4.2",
 
@@ -254,11 +254,6 @@ include = ["bidsmgr*"]
 "bidsmgr.vendor"            = ["README.md"]
 # The parameter-based classifier's rulebook: data, edited by the user as a delta.
 "bidsmgr.classifier.acquisition" = ["rulebook.json"]
-# A Windows dcm2niix that can convert MR spectroscopy. The released one
-# cannot: it is killed with 0xC00000FD before it writes anything. Used only
-# as a fallback on that exit code, never in preference to the wheel's binary.
-# See bidsmgr/vendor/dcm2niix_win/PROVENANCE.md.
-"bidsmgr.vendor.dcm2niix_win" = ["dcm2niix.exe", "PROVENANCE.md", "LICENSE"]
 "bidsmgr.vendor.bidsphysio" = ["LICENSE"]
 # NiiVue's colour maps, read by bidsmgr.viz.compute.colormaps through
 # importlib.resources. Without them every map silently falls back to... a

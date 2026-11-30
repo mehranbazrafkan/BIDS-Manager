@@ -193,7 +193,9 @@ class Dcm2niixDirect:
                     ", ".join(p.name for p in dropped),
                 )
         # After the residuals: a name the echoes are given here no longer
-        # starts with the basename dcm2niix was handed.
+        # starts with the basename dcm2niix was handed. The Dixon images first,
+        # because their tails can carry an echo too (``_e2_inphase``).
+        staged = _name_dixon(staged, task)
         staged = _name_echoes(staged, task)
 
         missing = _missing_expected(staged, task.expected_outputs, task.basename, output_dir)
@@ -331,6 +333,86 @@ def echo_basename(basename: str, datatype: str, suffix: str, echo: int,
         entities["part"] = part
     return "_".join(f"{k}-{entities[k]}" for k in schema.entity_keys()
                     if entities.get(k)) + f"_{suffix}"
+
+
+#: dcm2niix's tails for the images of a Dixon acquisition (since dcm2niix
+#: v1.0.20261029 it writes them as separate images), and the ``rec`` label
+#: each becomes. dcm2niix's own BidsGuess proposes the same labels.
+DIXON_KINDS = {"water": "water", "fat": "fat", "inphase": "inphase", "outphase": "outphase"}
+_DIXON_TAIL_RE = re.compile(r"^(?:_e(\d+))?_(water|fat|inphase|outphase)$")
+
+
+def dixon_basename(basename: str, datatype: str, suffix: str, kind: str,
+                   echo: Optional[int] = None) -> Optional[str]:
+    """The name of the ``kind`` image (water, fat, inphase, outphase) of a
+    Dixon recording ``basename``: ``rec-<kind>`` set on the name, with
+    ``echo-<echo>`` too when given and allowed, placed in the standard's
+    order. A ``rec`` already on the name keeps its label in front
+    (``rec-normwater``) so two reconstructions stay apart. ``None`` where the
+    suffix's rule has no ``rec``, and for fieldmaps."""
+    if datatype == "fmap" or kind not in DIXON_KINDS:
+        return None
+    try:
+        allowed = set(schema.allowed_entities(datatype, suffix))
+    except Exception:  # noqa: BLE001 - an unknown suffix is left as dcm2niix wrote it
+        return None
+    if "reconstruction" not in allowed and "rec" not in allowed:
+        return None
+    entities = dict(schema.name_entities(f"{basename}.x"))
+    label = DIXON_KINDS[kind]
+    entities["rec"] = f"{entities['rec']}{label}" if entities.get("rec") else label
+    if echo is not None and ("echo" in allowed):
+        entities["echo"] = str(int(echo))
+    return "_".join(f"{k}-{entities[k]}" for k in schema.entity_keys()
+                    if entities.get(k)) + f"_{suffix}"
+
+
+def _name_dixon(staged: list[Path], task) -> list[Path]:
+    """Name each image of a Dixon acquisition with the ``rec`` entity.
+
+    dcm2niix (since v1.0.20261029) writes the water, fat, in-phase and
+    out-phase images of a Dixon series as separate files with its own tails,
+    ``<basename>_water`` or, per echo, ``<basename>_e1_fat``. Before, the four
+    came out as one image holding them all as volumes. Written as they are,
+    the tails make names the standard does not define (``sub-01_T2w_fat``,
+    the Philips Dixon QA sets, 2026-11-30); here each becomes ``rec-<kind>``
+    (:func:`dixon_basename`), and the echo of an ``_e<n>_`` tail becomes
+    ``echo``. A taken name keeps dcm2niix's, so nothing is overwritten.
+    """
+    basename = task.basename
+    found = []
+    for path in staged:
+        ext = _matching_ext(path.name, _KNOWN_OUTPUT_EXTS)
+        if not ext:
+            continue
+        stem = path.name[: -len(ext)]
+        if not stem.startswith(basename):
+            continue
+        match = _DIXON_TAIL_RE.match(stem[len(basename):])
+        if match:
+            found.append((path, ext, int(match.group(1)) if match.group(1) else None,
+                          match.group(2)))
+    if not found or dixon_basename(basename, task.datatype, task.suffix, "water") is None:
+        return staged
+    taken = {p.name for p in staged}
+    out = [p for p in staged if p not in {f[0] for f in found}]
+    renamed = 0
+    for path, ext, echo, kind in found:
+        name = dixon_basename(basename, task.datatype, task.suffix, kind, echo)
+        target = path.with_name((name or basename) + ext)
+        if name is None or target.name in taken or target.exists():
+            log.warning("Dixon naming: %s would land on %s, which is taken; kept as written",
+                        path.name, target.name)
+            out.append(path)
+            continue
+        path.rename(target)
+        taken.discard(path.name)
+        taken.add(target.name)
+        out.append(target)
+        renamed += 1
+    if renamed:
+        log.info("Dixon naming: %d file(s) of %s named by rec", renamed, basename)
+    return sorted(out)
 
 
 def _name_echoes(staged: list[Path], task) -> list[Path]:

@@ -303,8 +303,8 @@ def dataset_description_fields(
     supplied = dataset_description is not None
     facts = _dataset_facts(str(dataset_root), schema) if dataset_root else None
     context: dict[str, Any] = {
-        # Selectors identify the file by path, and several sibling rules under
-        # rules.dataset_metadata describe OTHER files (genetic_info.json, an
+        # Selectors identify the file by path, and several sibling rules about
+        # dataset-level files (``_dataset_metadata_rules``) describe OTHER files (genetic_info.json, an
         # atlas description). Without a path they all match, which is how
         # License came back required: that is the atlas rule's answer.
         "path": "/dataset_description.json",
@@ -318,10 +318,8 @@ def dataset_description_fields(
         **({EXISTS_RESOLVER_KEY: facts[1]} if facts and facts[1] else {}),
     }
 
-    rules = _namespace_get(ns, "rules", "dataset_metadata")
     out: dict[str, FieldSpec] = {}
-    for rule_name in _keys(rules):
-        rule = _as_mapping(_get(rules, rule_name))
+    for rule_path, rule in _dataset_metadata_rules(ns):
         if "fields" not in rule:
             continue
         # VENDORED CHANGE (BIDS Manager): the entities are SUPPLIED, not
@@ -335,9 +333,7 @@ def dataset_description_fields(
         )
         if state == "never":
             continue
-        for spec, spec_state in _fields_of(
-            ns, rule, f"rules.dataset_metadata.{rule_name}", context, state
-        ):
+        for spec, spec_state in _fields_of(ns, rule, rule_path, context, state):
             _merge(out, spec, spec_state)
     return _ordered(out.values())
 
@@ -977,6 +973,27 @@ def _ordered(specs: Any) -> list[FieldSpec]:
 # -- Namespace / Mapping access -----------------------------------------
 # The schema object is a Namespace in some code paths and a plain dict in
 # others; these keep the rest of the module free of that distinction.
+
+
+def _dataset_metadata_rules(ns: Any) -> list[tuple[str, Mapping[str, Any]]]:
+    """The rules about dataset-level JSON files (``dataset_description.json``,
+    ``genetic_info.json``, an atlas description), wherever the schema keeps them.
+
+    VENDORED CHANGE (BIDS Manager, 2026-11-30): schema 2.0 (BIDS 1.11.2) moved
+    ``rules.dataset_metadata`` into ``rules.json.dataset``, ``rules.json.atlas``
+    and ``rules.json.genetics`` with the same rules inside. Read only at the
+    old place, the dataset_description form lost every field on 1.11.2.
+    Older bundled schemas keep the old place, so both are read."""
+    old = _namespace_get(ns, "rules", "dataset_metadata")
+    if old is not None:
+        return [(f"rules.dataset_metadata.{name}", _as_mapping(_get(old, name)))
+                for name in _keys(old)]
+    out: list[tuple[str, Mapping[str, Any]]] = []
+    for group in ("dataset", "atlas", "genetics"):
+        node = _namespace_get(ns, "rules", "json", group)
+        for name in _keys(node):
+            out.append((f"rules.json.{group}.{name}", _as_mapping(_get(node, name))))
+    return out
 
 
 def _keys(node: Any) -> list[str]:

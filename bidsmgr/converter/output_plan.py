@@ -266,7 +266,8 @@ def _renamed_reason(name: str, written: str) -> str:
 
 def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
                    diffusion: bool = False, echoes: int = 1,
-                   physio_layout: str = "by_rate", compress: bool = True) -> list[PlannedFile]:
+                   physio_layout: str = "by_rate", compress: bool = True,
+                   dixon: tuple[str, ...] = ()) -> list[PlannedFile]:
     name = _cell(df, i, "bids_name")
     datatype = _cell(df, i, "datatype")
     subject = _cell(df, i, "participant_id") or f"sub-{_split_name(name).get('sub', '')}"
@@ -314,6 +315,18 @@ def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
             return out
         origin = "dcm2niix"
         nii = ".nii.gz" if compress else ".nii"
+        if len(dixon) >= 2:
+            # A Dixon series: one image per kind (water, fat, in/out of phase),
+            # each named ``rec-<kind>`` by the conversion's own rule.
+            from .backends.dcm2niix_direct import dixon_basename
+
+            for kind in dixon:
+                own = dixon_basename(name, datatype, suffix, kind)
+                if own is not None:
+                    add(f"{folder}/{own}{nii}", origin)
+                    add(f"{folder}/{own}.json", origin, "sidecar")
+            if out:
+                return out
         if echoes >= 2 and suffix not in _ECHO_SUFFIXES:
             # One file per echo, each named by the conversion's own rule.
             from .backends.dcm2niix_direct import echo_basename
@@ -457,6 +470,20 @@ def _diffusion(features: Mapping, uid: str) -> bool:
         "DIFFUSION" in (getattr(feats, "image_type", []) or [])
 
 
+#: The Dixon image kinds by the DICOM ImageType token that says them.
+_DIXON_TOKENS = {"WATER": "water", "FAT": "fat", "IN_PHASE": "inphase", "OUT_OF_PHASE": "outphase"}
+
+
+def _dixon(features: Mapping, uid: str) -> tuple[str, ...]:
+    """The kinds of image a Dixon series holds (dcm2niix writes one file per
+    kind), from the image types the scan read; empty for anything else."""
+    feats = _features_of(features, uid)
+    tokens = set(getattr(feats, "image_type", []) or []) if feats is not None else set()
+    if "DIXON" not in tokens:
+        return ()
+    return tuple(kind for token, kind in _DIXON_TOKENS.items() if token in tokens)
+
+
 def _echoes(features: Mapping, uid: str) -> int:
     feats = _features_of(features, uid)
     return len(getattr(feats, "echo_times", []) or []) if feats is not None else 1
@@ -505,7 +532,8 @@ def plan_output(df, included: Optional[Sequence[bool]] = None,
         uid = _cell(df, i, "series_uid")
         files = _files_for_row(df, i, _two_echoes(features or {}, uid), options.force_edf,
                                _diffusion(features or {}, uid), _echoes(features or {}, uid),
-                               options.physio_layout, options.compress)
+                               options.physio_layout, options.compress,
+                               _dixon(features or {}, uid))
         for f in files + _attached(df, i, files):
             put(f)
         subject = _cell(df, i, "participant_id")
@@ -1013,7 +1041,8 @@ def _scans_tsv(df, planned: PlannedFile, features, options: PlanOptions) -> File
         uid = _cell(df, i, "series_uid")
         by_row[i] = _files_for_row(df, i, _two_echoes(features or {}, uid), options.force_edf,
                                    _diffusion(features or {}, uid), _echoes(features or {}, uid),
-                                   options.physio_layout, options.compress)
+                                   options.physio_layout, options.compress,
+                                   _dixon(features or {}, uid))
     # As the metadata step lists them, by its own rule: the recordings, not
     # their sidecars, gradient tables or side files.
     listed = _listed([f for files in by_row.values() for f in files])

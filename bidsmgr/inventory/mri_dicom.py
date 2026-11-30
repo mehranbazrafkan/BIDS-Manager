@@ -266,13 +266,14 @@ def read_mrs_tags(ds) -> dict:
     header and nothing downstream reopens the file.
 
     This exists because the classifier that would otherwise answer the
-    question cannot. dcm2niix's BidsGuess is the only thing that ever returned
-    ``mrs``, and on Windows it dies on spectroscopy with a stack overflow
-    (``0xC00000FD``) and an empty stderr — measured on two unrelated samples,
-    one Siemens CSA and one stored under the standard SOP class. The series
-    then reached the inventory with no datatype at all, which is what "MRS is
-    not detected" looked like. A DICOM header does not crash, so the datatype
-    no longer depends on a converter surviving the file.
+    question could not. dcm2niix's BidsGuess is the only thing that ever
+    returned ``mrs``, and releases before v1.0.20261029 died on spectroscopy on
+    Windows with a stack overflow (``0xC00000FD``) and an empty stderr,
+    measured on two unrelated samples, one Siemens CSA and one stored under
+    the standard SOP class. The series then reached the inventory with no
+    datatype at all, which is what "MRS is not detected" looked like. A DICOM
+    header does not crash, so the datatype does not depend on a converter
+    surviving the file.
 
     Returns an empty dict for anything that is not spectroscopy, so callers
     can merge blindly.

@@ -1656,13 +1656,13 @@ def _mrs_may_overrule(classifier: str) -> bool:
 def _classify_mrs_rows(df: pd.DataFrame) -> None:
     """Classify MR spectroscopy from its DICOM header, not from a conversion.
 
-    ``mrs`` only ever arrived via dcm2niix's BidsGuess, and on Windows
-    dcm2niix does not survive spectroscopy: it dies with a stack overflow
-    (``0xC00000FD``) and an EMPTY stderr. Measured on two unrelated samples,
-    one Siemens CSA non-image and one stored under the standard MR
-    Spectroscopy SOP class; in both, ordinary images in the same study
-    converted fine. The spectroscopy series then reached the inventory with no
-    datatype at all, and a series with no datatype is also the one
+    ``mrs`` only ever arrived via dcm2niix's BidsGuess, and dcm2niix releases
+    before v1.0.20261029 did not survive spectroscopy on Windows: they died
+    with a stack overflow (``0xC00000FD``) and an EMPTY stderr. Measured on two
+    unrelated samples, one Siemens CSA non-image and one stored under the
+    standard MR Spectroscopy SOP class; in both, ordinary images in the same
+    study converted fine. The spectroscopy series then reached the inventory
+    with no datatype at all, and a series with no datatype is also the one
     :func:`_is_spectroscopy_row` cannot rescue from the non-image cull. That
     is what "MRS is not detected" was.
 
@@ -1670,7 +1670,7 @@ def _classify_mrs_rows(df: pd.DataFrame) -> None:
     not wait for a converter. Same contract as :func:`_classify_pet_rows`: it
     fills in only where nothing else has, at a confidence just under
     BidsGuess's 0.85, so a real BidsGuess result still wins where dcm2niix
-    does survive (it does on macOS).
+    gives one.
 
     The suffix comes from the standard rather than from the protocol name:
 

@@ -217,8 +217,9 @@ def _validate_one(
 
 def _check_dataset_description(tree: FileTree, report: ValidationReport) -> None:
     # Only the file-missing case is handled here; the required/recommended fields
-    # of dataset_description.json come from the schema's dataset_metadata rules
-    # (evaluated when the file itself is validated), so nothing is hardcoded.
+    # of dataset_description.json come from the schema's dataset rules
+    # (``rules.dataset_metadata`` up to schema 1.x, ``rules.json.dataset`` from
+    # 2.0; evaluated when the file itself is validated), so nothing is hardcoded.
     if tree.get("dataset_description.json") is None:
         report.dataset_issues.add(
             Issue(
