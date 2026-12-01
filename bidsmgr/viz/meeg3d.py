@@ -107,6 +107,31 @@ def build_scene(geometry, kind: str) -> Scene3D:
         surface_kind=surface_kind, centre=centre, extent=extent)
 
 
+#: Sensors each surface vertex takes its value from (inverse distance).
+FIELD_NEIGHBOURS = 4
+
+
+def surface_field(scene: Scene3D, values) -> Optional[np.ndarray]:
+    """The sensors' ``values`` spread over the scene's surface: each vertex
+    the inverse-distance mean of its nearest sensors with a value (NaN
+    values left out). None without a surface or any value."""
+    from scipy.spatial import cKDTree
+
+    if scene.surface_vertices is None:
+        return None
+    v = np.asarray(values, dtype=float)
+    known = np.isfinite(v)
+    if v.size != len(scene.sensors.positions) or not known.any():
+        return None
+    points = scene.sensors.positions[known]
+    k = min(FIELD_NEIGHBOURS, int(known.sum()))
+    dist, idx = cKDTree(points).query(scene.surface_vertices, k=k)
+    dist = np.asarray(dist, dtype=float).reshape(-1, k)
+    idx = np.asarray(idx).reshape(-1, k)
+    inv = 1.0 / np.maximum(dist, 1e-4) ** 2
+    return (inv * v[known][idx]).sum(axis=1) / inv.sum(axis=1)
+
+
 def head_surface(electrodes, rings: int = 24, segments: int = 48
                  ) -> tuple[np.ndarray, np.ndarray]:
     """A head for EEG electrodes to sit on: a sphere fitted to them, just
@@ -238,4 +263,4 @@ def pick(points, view, projection, width: int, height: int, x: float, y: float,
 
 
 __all__ = ["Camera", "FOV", "PRESETS", "Points", "Scene3D", "build_scene", "eye_position",
-           "head_surface", "look_at", "perspective", "pick", "project"]
+           "head_surface", "look_at", "perspective", "pick", "project", "surface_field"]

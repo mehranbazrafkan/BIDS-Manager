@@ -149,11 +149,15 @@ def test_the_sensor_command_keeps_each_choice() -> None:
     assert tr.sensors and tr.sensors_3d, "choosing 3-D does not hide the map"
     store.run("traces.sensors", ch_type="grad", show="std_z")
     assert (tr.sensors_type, tr.sensors_value, tr.sensors_3d) == ("grad", "std_z", True)
+    assert tr.sensors_field, "the field on by default"
+    store.run("traces.sensors", field=False)
+    assert tr.sensors and not tr.sensors_field
     store.run("traces.sensors")
     assert not tr.sensors and tr.sensors_3d, "hidden, the choices kept"
     from bidsmgr.viz.memory import TRACE_KEYS
 
-    assert {"sensors", "sensors_type", "sensors_value", "sensors_3d"} <= set(TRACE_KEYS)
+    assert {"sensors", "sensors_type", "sensors_value", "sensors_3d",
+            "sensors_field"} <= set(TRACE_KEYS)
 
 
 def test_eeg_electrodes_sit_on_a_head() -> None:
@@ -170,4 +174,26 @@ def test_eeg_electrodes_sit_on_a_head() -> None:
     assert np.allclose(r, 0.09 * 0.97, rtol=0.02), "just inside the electrodes"
     assert vertices[:, 2].min() < electrodes[:, 2].min(), "down past the lowest electrode"
     assert triangles.max() < len(vertices) and triangles.shape[1] == 3
+
+
+def test_the_field_over_the_surface() -> None:
+    from bidsmgr.viz.meeg3d import surface_field
+
+    sensors = np.array([[0.05, 0.0, 0.1], [-0.05, 0.0, 0.1], [0.0, 0.05, 0.1]])
+    surface = np.array([[0.05, 0.0, 0.11], [-0.05, 0.0, 0.11], [0.0, 0.0, 0.11]])
+    scene = Scene3D(frame="head", kind="mag", sensors=Points(sensors),
+                    normals=np.zeros_like(sensors), head_points=Points(np.zeros((0, 3))),
+                    landmarks=Points(np.zeros((0, 3))), coils=Points(np.zeros((0, 3))),
+                    surface_vertices=surface, surface_triangles=np.array([[0, 1, 2]]),
+                    surface_kind="helmet")
+    field = surface_field(scene, [1.0, -1.0, 0.0])
+    assert field[0] > 0.8 and field[1] < -0.8, "each vertex takes its nearest sensor's value"
+    assert abs(field[2]) < 0.2, "between them, between their values"
+    gap = surface_field(scene, [1.0, np.nan, 0.0])
+    assert np.isfinite(gap).all() and gap[1] < 0.6, "a sensor without a value is left out"
+    assert surface_field(scene, [np.nan] * 3) is None
+    bare = Scene3D(frame="head", kind="mag", sensors=Points(sensors),
+                   normals=np.zeros_like(sensors), head_points=Points(np.zeros((0, 3))),
+                   landmarks=Points(np.zeros((0, 3))), coils=Points(np.zeros((0, 3))))
+    assert surface_field(bare, [1.0, 2.0, 3.0]) is None, "no surface, no field"
 

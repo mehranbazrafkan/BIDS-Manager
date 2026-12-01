@@ -100,3 +100,30 @@ def test_a_click_on_a_sensor_names_it(qtbot, gpu) -> None:
         QToolTip.showText = original
     assert names == [f"{scene.sensors.names[k]}: 1.0 fT"], "hover names it and its value"
 
+
+def test_the_field_is_painted_on_the_surface(qtbot, gpu) -> None:
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.meeg3d import Points, Scene3D, head_surface
+
+    rng = np.random.default_rng(0)
+    polar = rng.uniform(0, 1.4, 30)
+    azimuth = rng.uniform(0, 2 * np.pi, 30)
+    electrodes = 0.09 * np.c_[np.sin(polar) * np.cos(azimuth),
+                              np.sin(polar) * np.sin(azimuth), np.cos(polar)]
+    vertices, triangles = head_surface(electrodes)
+    scene = Scene3D(frame="device", kind="eeg", sensors=Points(electrodes),
+                    normals=electrodes / 0.09, head_points=Points(np.zeros((0, 3))),
+                    landmarks=Points(np.zeros((0, 3))), coils=Points(np.zeros((0, 3))),
+                    surface_vertices=vertices, surface_triangles=triangles,
+                    surface_kind="head", extent=0.11)
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(400, 400)
+    view.set_scene(scene)
+    view.set_colours(np.tile([0.5, 0.5, 0.5, 1.0], (30, 1)))
+    plain = _pixels(view.grabFramebuffer())
+    view.set_surface_colours(np.tile([0.0, 0.9, 0.0, 0.85], (len(vertices), 1)))
+    painted = _pixels(view.grabFramebuffer())
+    green = lambda px: ((px[..., 1] > 120) & (px[..., 0] < 90) & (px[..., 2] < 90)).sum()  # noqa: E731
+    assert green(plain) < 50 and green(painted) > 2000, "the head takes the field's colour"
+

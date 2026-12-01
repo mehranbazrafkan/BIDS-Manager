@@ -450,6 +450,14 @@ class SensorMapPanel(QWidget):
         for key, title in (("front", "Front"), ("left", "Left"), ("right", "Right"),
                            ("back", "Back"), ("top", "Top")):
             menu.addAction(title, lambda k=key: self.view3d.view_preset(k))
+        menu.addSeparator()
+        self.field_action = menu.addAction("Values on the helmet")
+        self.field_action.setCheckable(True)
+        self.field_action.setToolTip("Paint the mapped values over the helmet (for EEG, the "
+                                     "head) between the sensors, as the map spreads them")
+        self.field_action.toggled.connect(
+            lambda on: self.ctx.run("traces.sensors", field=bool(on)))
+        menu.setToolTipsVisible(True)
         self.view_button.setMenu(menu)
         self.view_button.setVisible(False)
         header.controls.addWidget(self.view_button)
@@ -628,6 +636,32 @@ class SensorMapPanel(QWidget):
                             0, len(lut) - 1).astype(int)
             rgba[finite, :3] = lut[index]
         view.set_colours(rgba)
+        # The values over the surface, in the same colours.
+        show_field = bool(self.ctx.scene.traces.sensors_field)
+        if self.field_action.isChecked() != show_field:
+            self.field_action.blockSignals(True)
+            self.field_action.setChecked(show_field)
+            self.field_action.blockSignals(False)
+        self.field_action.setText("Values on the head" if scene.surface_kind == "head"
+                                  else "Values on the helmet")
+        surface = None
+        if show_field and canvas._range is not None:
+            from ....viz.meeg3d import surface_field
+
+            spread = surface_field(scene, values)
+            if spread is not None:
+                lo, hi = canvas._range
+                lut = canvas.lut() / 255.0
+                index = np.clip(np.round((spread - lo) / (hi - lo) * (len(lut) - 1)),
+                                0, len(lut) - 1).astype(int)
+                surface = np.c_[lut[index], np.full(len(spread), 0.85)]
+                # The colour is in the field now, as on the map: the
+                # sensors become neutral dots, which coloured ones blended
+                # into it and vanished.
+                neutral = np.asarray(parse_colour(self.ctx.theme.dim)[:3]) / 255.0
+                view.set_colours(np.tile(np.r_[neutral, 1.0], (len(values), 1)))
+        view.sensor_scale = 0.55 if surface is not None else 1.0
+        view.set_surface_colours(surface)
 
     def _describe_sensor(self, name: str) -> str:
         """A 3-D sensor's name and value, as the map says it."""

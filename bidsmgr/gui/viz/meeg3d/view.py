@@ -85,14 +85,17 @@ _MESH_VERT = """
 #version 330 core
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
+layout(location = 2) in vec4 colour;
 uniform mat4 uView;
 uniform mat4 uProj;
 out vec3 vNormal;
 out vec3 vView;
+out vec4 vColour;
 void main() {
     vec4 p = uView * vec4(position, 1.0);
     vNormal = mat3(uView) * normal;
     vView = p.xyz;
+    vColour = colour;
     gl_Position = uProj * p;
 }
 """
@@ -101,14 +104,23 @@ _MESH_FRAG = """
 #version 330 core
 in vec3 vNormal;
 in vec3 vView;
+in vec4 vColour;
 uniform vec4 uColour;
+uniform int uField;
 out vec4 frag;
 void main() {
     vec3 n = normalize(vNormal);
     vec3 v = normalize(-vView);
     float facing = abs(dot(n, v));
     float rim = pow(1.0 - facing, 2.5);
-    frag = vec4(uColour.rgb, uColour.a * (0.35 + 0.65 * rim));
+    if (uField == 1) {
+        // The field painted on the glass, lit a little so the shape reads,
+        // still brighter where the surface is seen edge on.
+        vec3 rgb = vColour.rgb * (0.75 + 0.25 * facing);
+        frag = vec4(rgb, vColour.a * (0.55 + 0.45 * rim));
+    } else {
+        frag = vec4(uColour.rgb, uColour.a * (0.35 + 0.65 * rim));
+    }
 }
 """
 
@@ -172,6 +184,12 @@ class MeegView3D(QOpenGLWidget):
         #: What a hovered sensor says: ``describe(name)`` (its value), else
         #: its name.
         self.describe = None
+        #: Per surface vertex RGBA (0 to 1): the field painted on the glass;
+        #: None draws plain glass.
+        self.surface_colours: Optional[np.ndarray] = None
+        #: The sensors' size as a share of their own (smaller, as dots, when
+        #: the field is painted on the surface).
+        self.sensor_scale = 1.0
         self.gl_ok = False
         self.gl_error = ""
         self._dirty = True
@@ -191,6 +209,12 @@ class MeegView3D(QOpenGLWidget):
     def set_colours(self, colours) -> None:
         """One RGBA (0 to 1) per sensor of the scene."""
         self.colours = np.asarray(colours, dtype=np.float32).reshape(-1, 4)
+        self._dirty = True
+        self.update()
+
+    def set_surface_colours(self, colours) -> None:
+        self.surface_colours = None if colours is None else \
+            np.asarray(colours, dtype=np.float32).reshape(-1, 4)
         self._dirty = True
         self.update()
 
@@ -270,7 +294,7 @@ class MeegView3D(QOpenGLWidget):
         for k, (p, name) in enumerate(zip(scene.sensors.positions,
                                           scene.sensors.names or [""] * n)):
             c = bad if any(part in self.bad for part in name.split("/")) else colours[k]
-            rows.append([*p, *c, scene.sensors.radius])
+            rows.append([*p, *c, scene.sensors.radius * self.sensor_scale])
         if self.show_head:
             dim = _rgba(theme.dim, 1.0)
             rows += [[*p, *dim, scene.head_points.radius] for p in scene.head_points.positions]
@@ -292,15 +316,23 @@ class MeegView3D(QOpenGLWidget):
                 and len(scene.surface_triangles):
             v = np.asarray(scene.surface_vertices, dtype=np.float32)
             nrm = mesh_normals(v, scene.surface_triangles).astype(np.float32)
-            inter = np.ascontiguousarray(np.hstack([v, nrm]), dtype=np.float32)
+            colours = self.surface_colours
+            if colours is None or len(colours) != len(v):
+                colours = np.zeros((len(v), 4), dtype=np.float32)
+            self._field_on = self.surface_colours is not None and \
+                len(self.surface_colours) == len(v)
+            inter = np.ascontiguousarray(np.hstack([v, nrm, colours]), dtype=np.float32)
             tri = np.ascontiguousarray(scene.surface_triangles, dtype=np.uint32)
             GL.glBindVertexArray(self._mesh_vao)
             GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._mesh_vbo)
             GL.glBufferData(GL.GL_ARRAY_BUFFER, inter.nbytes, inter, GL.GL_STATIC_DRAW)
+            stride = 10 * 4                     # position 3, normal 3, colour 4
             GL.glEnableVertexAttribArray(0)
-            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, 24, None)
+            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, None)
             GL.glEnableVertexAttribArray(1)
-            GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, GL.GL_FALSE, 24, ctypes.c_void_p(12))
+            GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(12))
+            GL.glEnableVertexAttribArray(2)
+            GL.glVertexAttribPointer(2, 4, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(24))
             GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, self._mesh_ebo)
             GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, tri.nbytes, tri, GL.GL_STATIC_DRAW)
             GL.glBindVertexArray(0)
@@ -346,6 +378,7 @@ class MeegView3D(QOpenGLWidget):
             GL.glUniformMatrix4fv(m("uProj"), 1, GL.GL_TRUE, proj.astype(np.float32))
             glass = _rgba(theme.plot_foreground, 0.28 if theme.dark else 0.22)
             GL.glUniform4f(m("uColour"), *glass)
+            GL.glUniform1i(m("uField"), 1 if getattr(self, "_field_on", False) else 0)
             GL.glEnable(GL.GL_BLEND)
             GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
             GL.glDepthMask(GL.GL_FALSE)
