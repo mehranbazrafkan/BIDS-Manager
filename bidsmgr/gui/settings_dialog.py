@@ -2113,7 +2113,10 @@ class SettingsDialog(QDialog):
             "finished.\n\n"
             "Higher is slower, and on CPU the difference is very "
             "noticeable; a follow-up question may need more room than "
-            "the first."
+            "the first.\n\n"
+            "With an online provider, a model that stops at this ceiling "
+            "is retried with a larger budget. The prompt log's Generated "
+            "tokens figure is the summarization and final answer combined."
         )
         form.addRow("Answer length:", self._ai_tokens)
 
