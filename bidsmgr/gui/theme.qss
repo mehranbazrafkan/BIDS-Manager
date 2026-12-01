@@ -1689,6 +1689,19 @@ QPushButton#val-ai {
     font-size: 10px;
 }
 QPushButton#val-ai:hover { background: $purple; color: $primary_btn_text; }
+
+/* "Asked" flag on a finding whose AI conversation already has an answer.
+ * It sits beside Ask AI and is what lets somebody scan a pane of warnings
+ * for the ones they have already investigated. */
+QLabel#val-ai-asked {
+    background: $purple_bg;
+    color: $purple;
+    border: 1px solid $purple_border;
+    border-radius: 8px;
+    padding: 1px 6px;
+    font-size: 9px;
+}
+
 QPushButton#val-ai:disabled {
     background: transparent;
     color: $muted;

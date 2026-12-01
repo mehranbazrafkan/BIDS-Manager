@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Iterator, NamedTuple
 
 import pytest
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QLabel, QPushButton
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import QDialog, QLabel, QPushButton
 
 pytest.importorskip("PyQt6")
 
@@ -26,6 +26,7 @@ from bidsmgr.gui.ai_explainer import (                   # noqa: E402
     AiExplainDialog,
     ask,
     build_payload,
+    conversation_key,
 )
 from bidsmgr.gui.app_settings import KEYS, AppSettings    # noqa: E402
 from bidsmgr.gui.widgets.val_message import ValMessage   # noqa: E402
@@ -317,6 +318,56 @@ class TestTheButton:
         msg = _message(qtbot, "err", fix_label="Add the missing key")
         names = {b.objectName() for b in msg.findChildren(QPushButton)}
         assert {"val-fix", "val-ai"} <= names
+
+    def test_an_answer_puts_a_flag_on_the_finding(self, qtbot, monkeypatch):
+        class _AnsweredDialog(QDialog):
+            answered = pyqtSignal(dict)
+
+        dialog = _AnsweredDialog()
+        qtbot.addWidget(dialog)
+        monkeypatch.setattr(ai_explainer, "ask", lambda *a, **k: dialog)
+
+        msg = _message(qtbot, "err", rule="asked.flag.dynamic",
+                       message="A finding nobody else asked about.")
+        flag = msg.findChild(QLabel, "val-ai-asked")
+        btn = _ai_buttons(msg)[0]
+        assert flag is not None
+        assert not flag.isVisible()
+
+        qtbot.mouseClick(btn, Qt.MouseButton.LeftButton)
+        assert not flag.isVisible()
+
+        dialog.answered.emit({"response": "Because the sidecar is empty."})
+
+        assert flag.isVisible()
+        assert "reopen" in btn.toolTip().lower()
+
+    def test_a_reopened_finding_is_flagged_before_it_is_clicked(
+        self, qtbot,
+    ):
+        body = "<code>RepetitionTime</code> is required."
+        rule = "asked.flag.restored"
+        context = {"path": "sub-01/func"}
+        payload = build_payload(
+            severity="err",
+            message=body,
+            rule_id=rule,
+            extra=context,
+        )
+        key = conversation_key(payload)
+        ai_explainer._CONVERSATIONS[key] = [
+            {"role": "user", "content": "Why?"},
+            {"role": "assistant", "content": "Because the sidecar is empty."},
+        ]
+        try:
+            msg = _message(qtbot, "err", rule=rule, message=body,
+                           context=context)
+            flag = msg.findChild(QLabel, "val-ai-asked")
+            assert flag is not None
+            assert flag.isVisible()
+            assert "saved" in _ai_buttons(msg)[0].toolTip().lower()
+        finally:
+            ai_explainer._CONVERSATIONS.pop(key, None)
 
 
 # =====================================================================
@@ -2195,3 +2246,34 @@ class TestStartingTheAgent:
         assert dialog._ai_tokens.value() == 444
         assert dialog._ai_temperature.value() == pytest.approx(1.5)
         assert dialog._ai_device.currentData() == "auto"
+
+
+# =====================================================================
+# The flag in the painted list
+# =====================================================================
+
+
+class TestTheFlagInTheList:
+    def test_a_row_knows_when_its_finding_was_answered(self, qtbot):
+        from bidsmgr.gui.widgets.findings_list import (
+            ASKED_ROLE,
+            Finding,
+            FindingsModel,
+            Group,
+        )
+
+        answered = Finding("err", "The asked error.", rule="a")
+        fresh = Finding("err", "The new error.", rule="b")
+        model = FindingsModel()
+        model.set_groups([Group("sub-01", "key", findings=[answered, fresh])])
+        model.set_asked_checker(
+            lambda _group, finding: finding is answered
+        )
+
+        parent = model.index(0, 0)
+        first = model.index(0, 0, parent)
+        second = model.index(1, 0, parent)
+
+        assert model.data(first, ASKED_ROLE) is True
+        assert model.data(second, ASKED_ROLE) is False
+        assert "AI chat" in model.data(first, Qt.ItemDataRole.ToolTipRole)

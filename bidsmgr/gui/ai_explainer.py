@@ -162,8 +162,8 @@ def conversation_key(payload: dict) -> str:
     ``rule + file + field`` is what a person means by "that error
     again": the same problem in the same place is the same conversation
     however the message happened to be worded. The digest is a fallback
-    for findings that carry none of those — a coherence warning with no
-    path, say — where the whole payload is all there is to go on.
+    for findings that carry none of those - a coherence warning with no
+    path, say - where the whole payload is all there is to go on.
     """
     parts = [
         str(payload.get(k) or "").strip()
@@ -173,6 +173,18 @@ def conversation_key(payload: dict) -> str:
         return "|".join(parts)
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def has_answer(payload: dict) -> bool:
+    """Whether this finding already has an answer in the conversation store.
+
+    A question that was sent but never answered is not enough: the flag on
+    the finding means "there is something to reopen", not "somebody pressed
+    the button once". The store lives for the life of the process, so the
+    flag survives closing and reopening the chat window.
+    """
+    turns = _CONVERSATIONS.get(conversation_key(payload), ())
+    return any(str(turn.get("role") or "") == "assistant" for turn in turns)
 
 
 # =====================================================================
@@ -1910,6 +1922,11 @@ class AiExplainDialog(QDialog):
     cost nothing the second time.
     """
 
+    #: Emitted after an answer joins the transcript. The finding that
+    #: opened the window uses it to show that this conversation is now
+    #: something the user can come back to.
+    answered = pyqtSignal(dict)
+
     def __init__(
         self, payload: dict, parent=None, root: Any = None,
     ) -> None:
@@ -2612,6 +2629,10 @@ class AiExplainDialog(QDialog):
         self._append("assistant", str(result.get("response") or ""), meta=meta)
         self._set_busy(False)
         self._error.setVisible(False)
+        # The finding's row or card listens for this to put its "asked"
+        # flag up. Emitted after the turn is stored, so anything that
+        # reacts by reopening the conversation finds it.
+        self.answered.emit(dict(result))
         # What the answer was built with now reads under the message
         # itself (time, model, tokens, intent) with its own button to the
         # whole record; the summary row keeps only what is true of the
@@ -2959,6 +2980,7 @@ __all__ = [
     "default_prompt",
     "file_digest",
     "hardware_text",
+    "has_answer",
     "include_dataset_structure",
     "include_file_content",
     "plain_text",

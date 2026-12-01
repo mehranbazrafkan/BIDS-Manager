@@ -117,6 +117,9 @@ class ValMessage(QFrame):
     # The "show me" button: open the evidence for this finding (the image
     # header for a header finding). Carries the rule id.
     view_requested = pyqtSignal(str)
+    # The AI window has an answer for this finding. Hosts listing many
+    # findings use it to repaint the row without rebuilding the list.
+    ai_answered = pyqtSignal()
 
     def __init__(
         self,
@@ -151,6 +154,11 @@ class ValMessage(QFrame):
         # read the file itself. Hosts that do not have one pass nothing
         # and the window sends neither.
         self._root = root
+        # The visible "already asked" flag and the button it belongs to.
+        # Both stay ``None`` when this row gets no AI controls.
+        self._ai_btn: Optional[QPushButton] = None
+        self._ai_flag: Optional[QLabel] = None
+        self._ai_payload: Optional[dict] = None
 
         # Vertical, not horizontal. The old layout put the badge in a column
         # beside everything else and the field chip out on the right, which
@@ -192,9 +200,8 @@ class ValMessage(QFrame):
             view.setToolTip("Open the image with the evidence for this finding")
             view.clicked.connect(lambda: self.view_requested.emit(self._rule_id))
             head.addWidget(view, 0, Qt.AlignmentFlag.AlignVCenter)
-        ai_btn = self._ai_button()
-        if ai_btn is not None:
-            head.addWidget(ai_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        for control in self._ai_controls():
+            head.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(head)
 
         # Line 2: WHICH field, on its own row rather than fighting the rule
@@ -299,49 +306,89 @@ class ValMessage(QFrame):
                 lambda: self.fix_requested.emit(self._field_name)
             )
             row.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
-        ai_btn = self._ai_button()
-        if ai_btn is not None:
-            row.addWidget(ai_btn, 0, Qt.AlignmentFlag.AlignTop)
+        for control in self._ai_controls():
+            row.addWidget(control, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(row)
 
     # ------------------------------------------------------------------
     # AI agent
     # ------------------------------------------------------------------
 
-    def _ai_button(self) -> Optional[QPushButton]:
-        """The "Ask AI" button, or ``None`` when it has no business here.
+    def _ai_controls(self) -> list[Any]:
+        """The "Ask AI" button and its answered flag, or nothing.
 
-        Two reasons to withhold it. A clean file ("Entity set is
+        Two reasons to withhold them. A clean file ("Entity set is
         valid.") gets no button: one that explains why nothing is wrong
         is a button nobody presses, and it makes the row read as if it
-        had a problem. And Settings can turn the feature off — which also
+        had a problem. And Settings can turn the feature off - which also
         stops BIDS-Manager starting the agent at all, so the button never
         dangles in front of somebody who did not ask for it.
+
+        The flag is drawn from the conversation store, not from what
+        happened in this widget's lifetime, so a validation pane rebuilt
+        after a rescan still shows which findings have an explanation to
+        reopen.
         """
         if str(self._severity).lower() in ("ok", "info"):
-            return None
+            return []
         try:
-            from ..ai_explainer import ai_enabled
+            from ..ai_explainer import ai_enabled, build_payload, has_answer
         except Exception:                                # pragma: no cover
             log.debug("AI explainer unavailable", exc_info=True)
-            return None
+            return []
         if not ai_enabled():
-            return None
+            return []
+
+        self._ai_payload = self._finding_payload(build_payload)
+        answered = has_answer(self._ai_payload)
+
         btn = QPushButton("Ask AI")
         btn.setObjectName("val-ai")
-        btn.setToolTip(
+        btn.setToolTip(self._ask_tooltip(answered))
+        btn.clicked.connect(self._ask_ai)
+        self._ai_btn = btn
+
+        flag = QLabel("\u2713 Asked")
+        flag.setObjectName("val-ai-asked")
+        flag.setToolTip(
+            "The AI has already explained this finding.\n\n"
+            "The conversation is saved for as long as BIDS-Manager is "
+            "open. Press Ask AI to read it again or ask a follow-up."
+        )
+        flag.setVisible(answered)
+        self._ai_flag = flag
+        return [btn, flag]
+
+    @staticmethod
+    def _ask_tooltip(answered: bool) -> str:
+        if answered:
+            return (
+                "Open the saved AI conversation about this finding\n\n"
+                "An explanation has already been generated. Reopening it "
+                "does not send the finding to the model again; you can "
+                "read the answer or ask a follow-up."
+            )
+        return (
             "Ask the BIDS AI agent\n\n"
             "Sends this finding to the AI agent in bidsmgr/ai_agent and "
             "asks for a plain-language explanation: what is wrong, why, "
             "and how to fix it.\n\n"
             "BIDS-Manager starts that agent for you when it opens, so "
-            "there is nothing to run by hand. If it is still starting — "
-            "the first answer loads a local model — the window waits; "
+            "there is nothing to run by hand. If it is still starting - "
+            "the first answer loads a local model - the window waits; "
             "if it could not start, the window says why and points at "
             "Settings → AI Agent, where you can start it yourself."
         )
-        btn.clicked.connect(self._ask_ai)
-        return btn
+
+    def _finding_payload(self, build_payload) -> dict:
+        return build_payload(
+            severity=str(self._severity),
+            message=self._body_html,
+            rule_id=self._rule_id,
+            field=self._field_name or None,
+            fix_label=self._fix_label,
+            extra=self._context,
+        )
 
     def _ask_ai(self) -> None:
         """Hand this finding over and open the explanation window."""
@@ -350,15 +397,9 @@ class ValMessage(QFrame):
         # the pane renders before anybody has clicked anything.
         from ..ai_explainer import ask, build_payload
 
-        ask(
-            build_payload(
-                severity=str(self._severity),
-                message=self._body_html,
-                rule_id=self._rule_id,
-                field=self._field_name or None,
-                fix_label=self._fix_label,
-                extra=self._context,
-            ),
+        payload = self._ai_payload or self._finding_payload(build_payload)
+        dialog = ask(
+            payload,
             parent=self.window(),
             # Without this the window cannot find the dataset to
             # describe or the file to read: ``context["path"]`` is
@@ -366,6 +407,19 @@ class ValMessage(QFrame):
             # knows what it is relative to.
             root=self._root,
         )
+        if dialog is not None:
+            dialog.answered.connect(self._on_ai_answered)
+
+    def _on_ai_answered(self, _result: dict) -> None:
+        """Put the flag up as soon as the first answer is in the store."""
+        self._mark_asked()
+        self.ai_answered.emit()
+
+    def _mark_asked(self) -> None:
+        if self._ai_flag is not None:
+            self._ai_flag.setVisible(True)
+        if self._ai_btn is not None:
+            self._ai_btn.setToolTip(self._ask_tooltip(answered=True))
 
     def _on_context_menu(self, pos) -> None:
         from PyQt6.QtWidgets import QMenu

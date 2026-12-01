@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from PyQt6.QtCore import (
     QAbstractItemModel,
@@ -73,6 +73,11 @@ class Group:
 KIND_ROLE = Qt.ItemDataRole.UserRole + 1
 FINDING_ROLE = Qt.ItemDataRole.UserRole + 2
 GROUP_ROLE = Qt.ItemDataRole.UserRole + 3
+#: Whether this finding already has an answer in the AI conversation
+#: store. The host installs the checker; the model does not import the
+#: explainer itself, because this widget is also used in the Converter
+#: where the AI feature may be switched off entirely.
+ASKED_ROLE = Qt.ItemDataRole.UserRole + 4
 
 _TOP = 0xFFFFFFFF
 
@@ -85,8 +90,29 @@ class FindingsModel(QAbstractItemModel):
         self._groups: list[Group] = []
         self._shown: list[tuple[Group, list[Finding]]] = []
         self._query = ""
+        self._asked_checker: Optional[Callable[[Group, Finding], bool]] = None
 
     # -- content --------------------------------------------------------
+
+    def set_asked_checker(
+        self, checker: Optional[Callable[[Group, Finding], bool]],
+    ) -> None:
+        """Install the host's "has this finding been answered?" check.
+
+        The list paints up to a few dozen rows at a time, so calling back
+        for each visible finding is cheap. Doing it here rather than
+        copying an ``asked`` field into :class:`Finding` keeps the marker
+        correct after a rescan replaces every finding object.
+        """
+        self._asked_checker = checker
+        if self._shown:
+            top = self.index(0, 0)
+            bottom = self.index(len(self._shown) - 1, 0)
+            self.dataChanged.emit(top, bottom, [ASKED_ROLE])
+
+    def _asked(self, group: Group, finding: Finding) -> bool:
+        return bool(self._asked_checker(group, finding)) \
+            if self._asked_checker is not None else False
 
     def set_groups(self, groups: list[Group]) -> None:
         self.beginResetModel()
@@ -184,13 +210,21 @@ class FindingsModel(QAbstractItemModel):
         finding = self.finding_at(index)
         if finding is None:
             return None
-        if role == Qt.ItemDataRole.DisplayRole:
-            return finding.message
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return finding.message
         if role == FINDING_ROLE:
             return finding
-        return None
+        if role == Qt.ItemDataRole.DisplayRole:
+            return finding.message
+        if role not in (ASKED_ROLE, Qt.ItemDataRole.ToolTipRole):
+            return None
+        group = self.group_at(index)
+        asked = self._asked(group, finding) if group is not None else False
+        if role == ASKED_ROLE:
+            return asked
+        if asked:
+            return (finding.message + "\n\nAI chat: you already asked "
+                    "about this finding. Select it and press Ask AI to "
+                    "reopen the conversation.")
+        return finding.message
 
 
 def plain(html: str) -> str:
@@ -287,10 +321,32 @@ class FindingsDelegate(QStyledItemDelegate):
                              QFontMetrics(mono).elidedText(label, Qt.TextElideMode.ElideRight,
                                                            width))
             x += width + fonts.px(10)
+
+        right = rect.right()
+        if index.data(ASKED_ROLE):
+            # A small "✓ AI" pill, painted rather than given a widget:
+            # this list can hold hundreds of thousands of rows and only
+            # the visible ones pay for it. The mark means the finding has
+            # an answer to reopen, so it belongs at the far right where
+            # it can be scanned in a column.
+            mark_font = fonts.font(9, bold=True)
+            mark_text = "\u2713 AI"
+            mark_metrics = QFontMetrics(mark_font)
+            pill_w = mark_metrics.horizontalAdvance(mark_text) + fonts.px(10)
+            pill = QRect(right - pill_w, cy - mark_metrics.height() // 2 - 1,
+                         pill_w, mark_metrics.height() + 2)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(pal["purple_bg"]))
+            painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
+            painter.setFont(mark_font)
+            painter.setPen(QColor(pal["purple"]))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, mark_text)
+            right = pill.left() - fonts.px(8)
+
         body = fonts.font(12)
         painter.setFont(body)
         painter.setPen(QColor(pal["text"]))
-        text_rect = QRect(x, rect.top(), max(0, rect.right() - x), rect.height())
+        text_rect = QRect(x, rect.top(), max(0, right - x), rect.height())
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                          QFontMetrics(body).elidedText(plain(finding.message),
                                                        Qt.TextElideMode.ElideRight,
@@ -375,6 +431,10 @@ class FindingsList(QWidget):
         # Handed to the AI window beside the file path so it can show
         # the agent the shape of the dataset and read the file itself.
         self._root = root
+        # group -> (group, context, root). Keyed by ``id`` because Group
+        # is a mutable, unhashable dataclass; the stored group guards
+        # against an id being reused after a rescan.
+        self._contexts: dict[int, tuple[Group, Optional[dict], Any]] = {}
 
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
@@ -392,6 +452,7 @@ class FindingsList(QWidget):
 
         self.view = FindingsView(self)
         self.view.activated_group.connect(self.activated)
+        self.view.findings_model().set_asked_checker(self._is_asked)
         v.addWidget(self.view, 1)
 
         self._detail = QWidget(self)
@@ -420,6 +481,7 @@ class FindingsList(QWidget):
     # -- content --------------------------------------------------------
 
     def set_groups(self, groups: list[Group]) -> None:
+        self._contexts.clear()
         self.view.findings_model().set_groups(groups)
         self._after_reset()
 
@@ -453,22 +515,17 @@ class FindingsList(QWidget):
         model = self.view.findings_model()
         self._show(model.group_at(current), model.finding_at(current))
 
-    def _show(self, group: Optional[Group], finding: Optional[Finding]) -> None:
-        from .val_message import ValMessage
+    def _context(self, group: Group) -> tuple[Optional[dict], Any]:
+        """Where this finding is: the AI payload context and dataset root.
 
-        if self._message is not None:
-            self._message.setParent(None)
-            self._message.deleteLater()
-            self._message = None
-        if finding is None:
-            self._detail_hint.setVisible(True)
-            return
-        self._detail_hint.setVisible(False)
-        # Which file this finding is on, when the group is a file. Kept
-        # relative to the dataset — a prompt must not carry the
-        # reviewer's home directory — with the root handed over beside
-        # it, so the explainer can walk the dataset and read the file.
-        # A group that is a table row has neither to give.
+        Kept relative to the dataset - a prompt must not carry the
+        reviewer's home directory - with the root handed over beside it,
+        so the explainer can walk the dataset and read the file. A group
+        that is a table row has neither to give.
+        """
+        cached = self._contexts.get(id(group))
+        if cached is not None and cached[0] is group:
+            return cached[1], cached[2]
         ctx: Optional[dict] = None
         root = self._root
         if isinstance(group.key, Path):
@@ -485,6 +542,48 @@ class FindingsList(QWidget):
                 except (OSError, ValueError):
                     path = group.key
             ctx = {"path": path.as_posix()}
+        self._contexts[id(group)] = (group, ctx, root)
+        return ctx, root
+
+    def _finding_payload(self, group: Group, finding: Finding) -> dict:
+        from ..ai_explainer import build_payload
+
+        ctx, _root = self._context(group)
+        return build_payload(
+            severity=finding.severity,
+            message=finding.message,
+            rule_id=finding.rule,
+            field=finding.field,
+            fix_label=finding.fix_label,
+            extra=ctx,
+        )
+
+    def _is_asked(self, group: Group, finding: Finding) -> bool:
+        from ..ai_explainer import has_answer
+
+        return has_answer(self._finding_payload(group, finding))
+
+    def _refresh_asked(self) -> None:
+        """Repaint the visible rows after the detail's answer arrives."""
+        self.view.viewport().update()
+
+    def _show(self, group: Optional[Group], finding: Optional[Finding]) -> None:
+        from .val_message import ValMessage
+
+        if self._message is not None:
+            self._message.setParent(None)
+            self._message.deleteLater()
+            self._message = None
+        if finding is None:
+            self._detail_hint.setVisible(True)
+            return
+        self._detail_hint.setVisible(False)
+        # Which file this finding is on, when the group is a file. Kept
+        # relative to the dataset — a prompt must not carry the
+        # reviewer's home directory — with the root handed over beside
+        # it, so the explainer can walk the dataset and read the file.
+        # A group that is a table row has neither to give.
+        ctx, root = self._context(group)
         message = ValMessage(finding.severity, finding.rule, finding.message,
                              finding.fix_label, finding.field, finding.schema_rule,
                              context=ctx,
@@ -492,6 +591,7 @@ class FindingsList(QWidget):
                              parent=self._detail)
         message.fix_requested.connect(
             lambda field, key=group.key: self.fix_requested.emit(key, field))
+        message.ai_answered.connect(self._refresh_asked)
         self._detail_layout.addWidget(message)
         self._message = message
 
@@ -499,5 +599,5 @@ class FindingsList(QWidget):
         return self.view.findings_model().finding_at(self.view.currentIndex())
 
 
-__all__ = ["FINDING_ROLE", "Finding", "FindingsList", "FindingsModel", "FindingsView",
-           "GROUP_ROLE", "Group", "KIND_ROLE", "plain"]
+__all__ = ["ASKED_ROLE", "FINDING_ROLE", "Finding", "FindingsList", "FindingsModel",
+           "FindingsView", "GROUP_ROLE", "Group", "KIND_ROLE", "plain"]
