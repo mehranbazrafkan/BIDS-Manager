@@ -35,7 +35,7 @@ VOLUME_LOOK_KEYS = ("display", "render", "clips")
 TRACE_KEYS = ("ch_type", "count", "scale", "width", "normalize", "page_scale", "remove_dc",
               "clip", "butterfly", "events", "event_source", "hp", "lp", "notch", "quality",
               "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "qc_beside",
-              "sensors", "sensors_type", "sensors_value")
+              "sensors", "sensors_type", "sensors_value", "sensors_3d")
 #: The spectrum options kept for the next file (never its phase: that is
 #: the file's).
 SPECTRUM_KEYS = ("domain", "part", "lb_hz", "exclude_water", "metabolites",

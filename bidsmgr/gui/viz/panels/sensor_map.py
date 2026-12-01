@@ -25,12 +25,15 @@ from typing import Optional
 import numpy as np
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QComboBox, QLabel, QToolTip, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QComboBox, QLabel, QPushButton, QStackedWidget, QToolTip, QVBoxLayout, QWidget,
+)
 
 from ....viz.compute import colormaps, topomap
 from ....viz.theme import parse_colour
 from .. import fonts
 from ..bridge import connect_while_alive
+from ..menus import popup_menu
 from .panel_header import PanelHeader, corner_button
 
 #: The colour map of a magnitude (a signed value uses the theme's diverging one).
@@ -44,6 +47,34 @@ def _qcolor(value: str, alpha: Optional[int] = None) -> QColor:
     if alpha is not None:
         c.setAlpha(alpha)
     return c
+
+
+def paint_colour_bar(p: QPainter, bar: QRectF, lut: np.ndarray, value_range, ticks,
+                     unit: str, theme) -> None:
+    """A vertical colour bar in ``bar`` with its ticks on the right and its
+    unit above: the map's, and the 3-D view's over its render."""
+    strip = lut[::-1][:, None, :]
+    rgba = np.concatenate([strip, np.full(strip.shape[:2] + (1,), 255, np.uint8)], axis=2)
+    data = np.ascontiguousarray(rgba, dtype=np.uint8)
+    img = QImage(data.data, 1, len(lut), 4, QImage.Format.Format_RGBA8888)
+    p.drawImage(bar, img)
+    p.setPen(QPen(_qcolor(theme.plot_foreground, 120)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRect(bar)
+    p.setFont(fonts.font(fonts.SMALL_PX))
+    lo, hi = value_range
+    p.setPen(_qcolor(theme.plot_foreground))
+    metrics = p.fontMetrics()
+    for value, text in ticks:
+        if not lo <= value <= hi:
+            continue
+        y = bar.bottom() - (value - lo) / (hi - lo) * bar.height()
+        p.drawLine(QPointF(bar.right(), y), QPointF(bar.right() + fonts.px(4), y))
+        p.drawText(QPointF(bar.right() + fonts.px(6), y + metrics.ascent() / 2.0 - 1), text)
+    if unit:
+        p.drawText(QRectF(bar.left() - fonts.px(20), bar.top() - fonts.px(22),
+                          bar.width() + fonts.px(40), fonts.px(18)),
+                   Qt.AlignmentFlag.AlignCenter, unit)
 
 
 class SensorLayouts:
@@ -311,31 +342,7 @@ class TopomapCanvas(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
         # The colour bar.
         if self._image is not None and self._range is not None:
-            lut = self.lut()
-            strip = np.ascontiguousarray(np.repeat(lut[::-1][:, None, :], 1, axis=1))
-            rgba = np.concatenate([strip, np.full(strip.shape[:2] + (1,), 255, np.uint8)],
-                                  axis=2)
-            self._bar_bytes = np.ascontiguousarray(rgba)
-            img = QImage(self._bar_bytes.data, 1, len(lut), 4, QImage.Format.Format_RGBA8888)
-            p.drawImage(bar, img)
-            p.setPen(QPen(_qcolor(theme.plot_foreground, 120)))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(bar)
-            p.setFont(fonts.font(fonts.SMALL_PX))
-            lo, hi = self._range
-            p.setPen(fg)
-            metrics = p.fontMetrics()
-            for value, text in self._ticks:
-                if not lo <= value <= hi:
-                    continue
-                y = bar.bottom() - (value - lo) / (hi - lo) * bar.height()
-                p.drawLine(QPointF(bar.right(), y), QPointF(bar.right() + fonts.px(4), y))
-                p.drawText(QPointF(bar.right() + fonts.px(6),
-                                   y + metrics.ascent() / 2.0 - 1), text)
-            if self.unit:
-                p.drawText(QRectF(bar.left() - fonts.px(20), bar.top() - fonts.px(22),
-                                  bar.width() + fonts.px(40), fonts.px(18)),
-                           Qt.AlignmentFlag.AlignCenter, self.unit)
+            paint_colour_bar(p, bar, self.lut(), self._range, self._ticks, self.unit, theme)
         # The caption, or the reason there is no map.
         p.setFont(fonts.font(fonts.LABEL_PX))
         caption_h = self._caption_height()
@@ -425,14 +432,48 @@ class SensorMapPanel(QWidget):
                                     "QC measure of each channel (once QC has run)")
         self.value_combo.activated.connect(self._value_chosen)
         header.controls.addWidget(self.value_combo)
+        self.canvas = TopomapCanvas(self.ctx)
+        self.canvas.clicked.connect(self._sensor_clicked)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.canvas)
+        # The 3-D view, where a GPU can draw it: created now, with the
+        # viewer (a GL widget added to a shown window makes Qt rebuild the
+        # native window on Windows and Linux), drawn only when shown.
+        from ..canvases.render import gpu_available
+
+        self.view3d = None
+        self.three_d_button = None
+        self.view_button = QPushButton("View")
+        self.view_button.setObjectName("tb-btn")
+        self.view_button.setToolTip("Look from the front, a side, the back or the top")
+        menu = popup_menu(self.view_button)
+        for key, title in (("front", "Front"), ("left", "Left"), ("right", "Right"),
+                           ("back", "Back"), ("top", "Top")):
+            menu.addAction(title, lambda k=key: self.view3d.view_preset(k))
+        self.view_button.setMenu(menu)
+        self.view_button.setVisible(False)
+        header.controls.addWidget(self.view_button)
+        if gpu_available():
+            from ..meeg3d import MeegView3D
+
+            self.view3d = MeegView3D(self.ctx)
+            self.view3d.clicked.connect(self._sensor_clicked)
+            self.view3d.overlay = self._paint_overlay
+            self.view3d.describe = self._describe_sensor
+            self.stack.addWidget(self.view3d)
+            self.three_d_button = header.add_corner(corner_button(
+                "layout_3d", "3-D: the sensors around the head with the helmet and the "
+                "digitised head; drag to turn, wheel to zoom, double-click to reset",
+                checkable=True))
+            self.three_d_button.toggled.connect(
+                lambda on: self.ctx.run("traces.sensors", three_d=bool(on)))
         self.close_button = header.add_corner(corner_button(
             "close", "Hide the sensor map (M)"))
         self.close_button.clicked.connect(lambda: self.ctx.run("traces.sensors", value=False))
         self.header = header
         v.addWidget(header)
-        self.canvas = TopomapCanvas(self.ctx)
-        self.canvas.clicked.connect(self._sensor_clicked)
-        v.addWidget(self.canvas, 1)
+        v.addWidget(self.stack, 1)
+        self._scenes: dict = {}
         self._layouts: Optional[SensorLayouts] = None
         self._layouts_of = None
         self._page = None
@@ -454,6 +495,7 @@ class SensorMapPanel(QWidget):
             self._layouts = SensorLayouts(src)
             self._layouts_of = src
             self._page = self._page_key = self._wanted_key = None
+            self._scenes = {}
         return self._layouts
 
     def has_positions(self) -> bool:
@@ -535,6 +577,75 @@ class SensorMapPanel(QWidget):
             self._map_measure(kind, entry, shown, label)
         else:
             self._map_signal(src, kind, entry, label)
+        self._sync_3d(src, kind, entry, bads, canvas.focus)
+
+    def _sync_3d(self, src, kind: str, entry: dict, bads: set, focus) -> None:
+        """The 3-D view, when chosen: the same sensors, coloured by the same
+        values with the same colour table."""
+        # A view whose OpenGL could not start gives way to the map.
+        three_d = bool(self.view3d is not None and self.ctx.scene.traces.sensors_3d
+                       and not self.view3d.gl_error)
+        if self.three_d_button is not None and self.three_d_button.isChecked() != three_d:
+            self.three_d_button.blockSignals(True)
+            self.three_d_button.setChecked(three_d)
+            self.three_d_button.blockSignals(False)
+        self.view_button.setVisible(three_d)
+        self.stack.setCurrentWidget(self.view3d if three_d else self.canvas)
+        if not three_d:
+            return
+        from ....viz.data.sensors import sensor_geometry
+        from ....viz.meeg3d import build_scene
+
+        if kind not in self._scenes:
+            self._scenes[kind] = build_scene(sensor_geometry(src.raw.info), kind)
+        scene = self._scenes[kind]
+        view = self.view3d
+        view.reserve_right = (self.canvas._bar_width() + fonts.px(16)
+                              if self.canvas._range is not None else 0)
+        view.set_scene(scene)
+        view.bad, view.focus = bads, focus
+        canvas = self.canvas
+        by_name = {}
+        for pair, value in zip(entry["pairs"], canvas.values):
+            for name in pair:
+                by_name[name] = value
+        values = np.array([next((by_name[n] for n in name.split("/") if n in by_name), np.nan)
+                           for name in scene.sensors.names], dtype=float)
+        rgba = np.tile(np.array([*np.asarray(parse_colour(self.ctx.theme.dim)[:3]) / 255.0,
+                                 1.0]), (len(values), 1))
+        if canvas._range is not None and np.isfinite(values).any():
+            lo, hi = canvas._range
+            lut = canvas.lut() / 255.0
+            finite = np.isfinite(values)
+            index = np.clip(np.round((values[finite] - lo) / (hi - lo) * (len(lut) - 1)),
+                            0, len(lut) - 1).astype(int)
+            rgba[finite, :3] = lut[index]
+        view.set_colours(rgba)
+
+    def _describe_sensor(self, name: str) -> str:
+        """A 3-D sensor's name and value, as the map says it."""
+        parts = name.split("/")
+        for k, pair in enumerate(self.canvas.pairs):
+            if parts[0] in pair:
+                return self.canvas.describe(k)
+        return " / ".join(parts)
+
+    def _paint_overlay(self, p: QPainter, width: int, height: int) -> None:
+        """Over the 3-D render: the map's colour bar and caption."""
+        canvas, theme = self.canvas, self.ctx.theme
+        if canvas._range is not None and canvas._ticks:
+            side = min(width, height)
+            bar = QRectF(width - canvas._bar_width() - fonts.px(4), height / 2 - side * 0.3,
+                         fonts.px(12), side * 0.6)
+            paint_colour_bar(p, bar, canvas.lut(), canvas._range, canvas._ticks, canvas.unit,
+                             theme)
+        text = canvas.message or canvas.caption
+        if text:
+            p.setFont(fonts.font(fonts.LABEL_PX))
+            p.setPen(_qcolor(theme.dim))
+            p.drawText(QRectF(fonts.px(8), height - fonts.px(40), width - fonts.px(16),
+                              fonts.px(36)),
+                       int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), text)
 
     def _map_measure(self, kind: str, entry: dict, key: str, label: str) -> None:
         res = self.presenter.quality_result()
@@ -629,4 +740,5 @@ class SensorMapPanel(QWidget):
         super().resizeEvent(event)
 
 
-__all__ = ["SensorLayouts", "SensorMapPanel", "TopomapCanvas", "page_signal"]
+__all__ = ["SensorLayouts", "SensorMapPanel", "TopomapCanvas", "page_signal",
+           "paint_colour_bar"]

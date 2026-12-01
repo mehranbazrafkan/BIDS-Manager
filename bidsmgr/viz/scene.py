@@ -377,6 +377,8 @@ class TracesState(_Model):
     sensors: bool = False
     sensors_type: str = ""
     sensors_value: str = "signal"
+    #: The sensors in 3-D (the helmet, the head shape) instead of the map.
+    sensors_3d: bool = False
     #: One channel over one stretch, outlined (``traces.go_to``); never
     #: remembered from one file to the next.
     focus: Optional[TraceFocus] = None

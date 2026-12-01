@@ -178,3 +178,19 @@ def test_remembered_for_the_next_recording(qtbot, placed, tmp_path):
     again = _loaded(qtbot, other)
     assert again.scene.traces.sensors
     _map_shown(qtbot, again)
+
+
+def test_without_a_gpu_the_map_stays_2d(qtbot, placed):
+    """The offscreen test platform has no OpenGL: no 3-D view is made, none
+    offered, and asking for it keeps the map (the real GPU render is checked
+    with QOffscreenSurface on a Mac, see QMRI_MEG_PROGRESS.md)."""
+    viewer = _loaded(qtbot, placed)
+    p = viewer.presenter
+    panel = p.sensor_panel
+    assert panel.view3d is None and panel.three_d_button is None
+    viewer.run("traces.sensors", value=True, three_d=True)
+    viewer.qstore.flush()
+    _map_shown(qtbot, viewer)
+    assert viewer.scene.traces.sensors_3d, "remembered for a machine that can draw it"
+    assert panel.stack.currentWidget() is panel.canvas
+    assert not panel.view_button.isVisible()
