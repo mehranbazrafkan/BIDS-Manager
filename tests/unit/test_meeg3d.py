@@ -244,7 +244,7 @@ def test_a_synthetic_meg_recording() -> None:
     with info._unlock():
         info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
     geometry = sensor_geometry(info)
-    scene = build_scene(geometry, "mag", all_meg=False)
+    scene = build_scene(geometry, "mag")
     assert len(scene.tiles) + len(scene.sensors.names) == 12
     assert 0.05 < scene.extent < 0.3
 
@@ -261,12 +261,12 @@ def test_a_vectorview_recording() -> None:
     from bidsmgr.viz.data.sensors import sensor_geometry
 
     geometry = sensor_geometry(open_recording(SAMPLE).info)
-    every = build_scene(geometry, "mag")
-    mag = build_scene(geometry, "mag", all_meg=False)
-    grad = build_scene(geometry, "grad", all_meg=False)
+    every = build_scene(geometry, "meg")
+    mag = build_scene(geometry, "mag")
+    grad = build_scene(geometry, "grad")
     eeg = build_scene(geometry, "eeg")
     assert len(every.tiles) == 306 and every.tiles.kinds.count("grad") == 204, \
-        "every coil: the triplets"
+        "both MEG types: the triplets"
     assert len(mag.tiles) == 102 and set(mag.tiles.kinds) == {"mag"}
     assert len(grad.tiles) == 204, "each gradiometer its own bar"
     assert 0.025 < every.spacing < 0.045, "Vectorview locations about 34 mm apart"
@@ -346,10 +346,12 @@ def test_the_sensor_commands_keep_each_choice() -> None:
     store.run("traces.sensors")
     assert tr.sensors and tr.sensor_view.layout == "map", "no arguments: show or hide"
     store.run("traces.sensor_view", layout="both", outline="none", names=True,
-              colormap="viridis", all_meg=False, opaque=True)
+              colormap="viridis", style="squares", opaque=True, regions=False)
     view = tr.sensor_view
-    assert (view.layout, view.outline, view.names, view.colormap, view.all_meg,
-            view.opaque) == ("both", "none", True, "viridis", False, True)
+    assert (view.layout, view.outline, view.names, view.colormap, view.style,
+            view.opaque, view.regions) == ("both", "none", True, "viridis", "squares", True,
+                                           False)
+    assert view.boxes_bare and not view.boxes_head, "boxes by default with no head only"
     store.run("traces.sensors", ch_type="grad", show="std_z")
     assert (tr.sensors_type, tr.sensors_value) == ("grad", "std_z")
     with pytest.raises(ValueError):
@@ -385,3 +387,33 @@ def test_the_display_is_remembered_field_by_field() -> None:
     restored = restore_traces(opening, odd, Src())
     assert restored["sensor_view"]["colormap"] == "magma"
     assert restored["sensor_view"]["layout"] == "map"
+
+
+@pytest.mark.skipif(not SAMPLE.is_file(), reason="MNE sample data not downloaded")
+def test_the_coil_styles() -> None:
+    """Tiles (the coils' shapes), separate squares (a location's two
+    gradiometers above its magnetometer), dots; each coil its own item, of
+    its own type."""
+    from bidsmgr.util.recordings import open_recording
+    from bidsmgr.viz.data.sensors import sensor_geometry
+    from bidsmgr.viz.meeg3d import STYLES
+
+    geometry = sensor_geometry(open_recording(SAMPLE).info)
+    for style in STYLES:
+        both = build_scene(geometry, "meg", style=style)
+        assert len(both.items) == 306 and both.item_kinds.count("grad") == 204, style
+        mag = build_scene(geometry, "mag", style=style)
+        assert set(mag.item_kinds) == {"mag"} and len(mag.items) == 102, style
+    squares = build_scene(geometry, "meg", style="squares")
+    k = squares.tiles.names.index("MEG 0111")
+    location = [i for i, n in enumerate(squares.tiles.names) if n in
+                ("MEG 0112", "MEG 0113", "MEG 0111")]
+    centres = squares.tiles.centres[location]
+    assert len({tuple(np.round(c, 6)) for c in centres}) == 3, "three separate squares"
+    spread = np.linalg.norm(centres - centres.mean(axis=0), axis=1).max()
+    assert spread < squares.spacing * 0.5, "close together, one location"
+    assert np.allclose(np.linalg.norm(squares.tiles.u[k]), np.linalg.norm(squares.tiles.v[k]))
+    dots = build_scene(geometry, "meg", style="dots")
+    assert len(dots.sensors.names) == 306 and not len(dots.tiles)
+    assert set(dots.sensors.kinds) == {"mag", "grad"}
+    assert dots.sensors.radius < dots.spacing * 0.2, "dots small enough not to touch"

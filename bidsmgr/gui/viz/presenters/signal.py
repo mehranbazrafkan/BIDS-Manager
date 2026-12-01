@@ -1386,9 +1386,19 @@ class SignalPresenter:
         tr = self.ctx.scene.traces
         indices = src.picks_for(tr.ch_type, tr.picks) or list(range(len(src.ch_names)))
         spec = FilterSpec(tr.hp, tr.lp, tr.notch) if filtered else None
+        aperiodic = None
+        if self._file_kind == "meeg":
+            from ....viz.data.signal import line_frequency
+
+            # The QC's own fit range and method, so the spectrum shows what
+            # its "Aperiodic exponent" measures.
+            s = self.ctx.settings.meeg_qc
+            aperiodic = {"low": float(s.slope_low_hz), "high": float(s.slope_high_hz),
+                         "line_freq": line_frequency(src), "method": s.slope_method}
         self.viewer.loading_changed.emit(True, "Computing the spectrum")
         self.psd_button.setEnabled(False)
-        self.ctx.jobs.start("psd", self._generation, psd, src, indices, spec=spec)
+        self.ctx.jobs.start("psd", self._generation, psd, src, indices, spec=spec,
+                            aperiodic=aperiodic)
 
     def open_channel_picker(self) -> None:
         src = self.source

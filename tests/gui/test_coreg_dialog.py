@@ -3,7 +3,9 @@ synthetic dataset that runs anywhere: an ellipsoid head as the T1w, a MEG
 recording whose digitised fiducials and head points lie on it under a known
 transform. The dialog estimates the fit on opening, fits the fiducials,
 refines, and saves the T1w's landmarks and the coordinate system's
-IntendedFor as one undoable step; a view-only folder is never written. The
+IntendedFor as one undoable step; a view-only folder is never written; a
+T1w already in the recording's space is placed as recorded; the sensor map
+finds a recorded coregistration. The
 offscreen platform has no OpenGL, so the 3-D view is absent and placing by a
 click is off (the click itself is tested on a GPU in ``test_meeg3d_gpu``)."""
 
@@ -40,9 +42,10 @@ def _on_head(directions) -> np.ndarray:
     return d * t[:, None] / 1000.0
 
 
-@pytest.fixture(scope="module")
-def dataset(tmp_path_factory) -> Path:
-    root = tmp_path_factory.mktemp("coreg") / "ds"
+def _build(root: Path, *, in_head_space: bool = False) -> Path:
+    """The dataset. ``in_head_space``: the T1w already in the recording's
+    frame (``space-ElektaNeuromag``, named by the coordinate system), as
+    MOUS ships its ``space-CTF`` T1w; nothing recorded in its sidecar."""
     anat, meg = root / "sub-01" / "anat", root / "sub-01" / "meg"
     anat.mkdir(parents=True)
     meg.mkdir(parents=True)
@@ -57,9 +60,16 @@ def dataset(tmp_path_factory) -> Path:
     inside = ((world / AXES) ** 2).sum(axis=1) <= 1.0
     rng = np.random.default_rng(0)
     data = (inside * 100.0 + rng.normal(0, 4, len(world))).reshape(n, n, n).astype(np.float32)
-    nib.save(nib.Nifti1Image(data, affine), str(anat / "sub-01_T1w.nii.gz"))
-    # The digitisation: on the head, carried into the head frame.
     to_head = np.linalg.inv(_true())
+    name = "sub-01_T1w.nii.gz"
+    if in_head_space:
+        # The same image, its world carried into the head frame (mm).
+        mm = to_head.copy()
+        mm[:3, 3] *= 1000.0
+        affine = mm @ affine
+        name = "sub-01_space-ElektaNeuromag_T1w.nii.gz"
+    nib.save(nib.Nifti1Image(data, affine), str(anat / name))
+    # The digitisation: on the head, carried into the head frame.
     up = rng.normal(0, 1, (120, 3))
     up[:, 2] = np.abs(up[:, 2]) + 0.2
     hsp = coreg.apply(to_head, _on_head(up / np.linalg.norm(up, axis=1, keepdims=True)))
@@ -78,9 +88,21 @@ def dataset(tmp_path_factory) -> Path:
     info.set_montage(mne.channels.make_dig_montage(**fids, hsp=hsp, coord_frame="head"))
     raw = mne.io.RawArray(rng.normal(0, 1e-13, (12, 2500)), info, verbose=False)
     raw.save(str(meg / "sub-01_task-rest_meg.fif"), verbose=False)
-    (meg / "sub-01_coordsystem.json").write_text(json.dumps(
-        {"MEGCoordinateSystem": "ElektaNeuromag", "MEGCoordinateUnits": "m"}))
+    system = {"MEGCoordinateSystem": "ElektaNeuromag", "MEGCoordinateUnits": "m"}
+    if in_head_space:
+        system["IntendedFor"] = f"bids::sub-01/anat/{name}"
+    (meg / "sub-01_coordsystem.json").write_text(json.dumps(system))
     return root
+
+
+@pytest.fixture(scope="module")
+def dataset(tmp_path_factory) -> Path:
+    return _build(tmp_path_factory.mktemp("coreg") / "ds")
+
+
+@pytest.fixture(scope="module")
+def head_space(tmp_path_factory) -> Path:
+    return _build(tmp_path_factory.mktemp("coreg_space") / "ds", in_head_space=True)
 
 
 def _viewer(qtbot, dataset: Path, read_only: bool = False) -> Viewer:
@@ -124,6 +146,7 @@ def test_estimate_fit_refine_and_save(qtbot, dataset):
     panel._fill_display_menu()
     titles = [a.text() for a in panel.display_menu.actions()]
     assert "Coregister with the T1w..." in titles, "offered without a GPU too"
+    assert panel._mri_lookup() is None, "nothing recorded yet: no T1w to show"
     dialog = _dialog(qtbot, viewer)
     assert dialog.t1w.name == "sub-01_T1w.nii.gz"
     assert dialog.view is None, "no OpenGL offscreen: no view"
@@ -160,6 +183,32 @@ def test_estimate_fit_refine_and_save(qtbot, dataset):
     again = _dialog(qtbot, viewer)
     assert again.how.startswith("From the fiducials recorded")
     assert _error_mm(again) < 3.5
+    # The sensor map finds the saved coregistration (looked up again after
+    # a save): the T1w, placed by its recorded fiducials.
+    panel._mri = {}
+    assert panel._mri_lookup() == str(dataset / "sub-01/anat/sub-01_T1w.nii.gz")
+    assert panel._mri["how"] == "landmarks" and panel._mri["space"] is None
+
+
+def test_a_t1w_in_the_recordings_space_is_placed_as_recorded(qtbot, head_space):
+    """MOUS's case: the T1w is in the MEG's own frame (``space-<system>``,
+    named by the coordinate system's IntendedFor), with no fiducials in
+    its sidecar. That IS a coregistration: placed as recorded, not
+    estimated, in the dialog and in the sensor map."""
+    viewer = _viewer(qtbot, head_space)
+    panel = viewer.presenter.sensor_panel
+    t1w = head_space / "sub-01/anat/sub-01_space-ElektaNeuromag_T1w.nii.gz"
+    assert panel._mri_lookup() == str(t1w)
+    assert panel._mri["how"] == "space"
+    np.testing.assert_allclose(panel._mri["space"], np.eye(4))
+    dialog = _dialog(qtbot, viewer)
+    assert dialog.t1w == t1w
+    assert "space-ElektaNeuromag" in dialog.how and "placed as recorded" in dialog.how
+    np.testing.assert_allclose(dialog.trans, np.eye(4))
+    assert dialog.fit.median_mm < 2.0, "the head points on the T1w's scalp"
+    assert set(dialog.mri_fids) == {"NAS", "LPA", "RPA"}
+    for name, point in dialog.head_fids.items():
+        np.testing.assert_allclose(dialog.mri_fids[name], point, atol=1e-9)
 
 
 def test_a_view_only_folder_is_never_written(qtbot, dataset):

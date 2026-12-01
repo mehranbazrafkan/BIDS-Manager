@@ -215,6 +215,105 @@ def _clean_radii(grid: np.ndarray) -> np.ndarray:
     return ndimage.gaussian_filter(g, sigma=0.8, mode=("nearest", "wrap"))
 
 
+# -- the T1w as a volume -------------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class Volume:
+    """A T1w ready to draw: 8-bit intensities (voxel order), its affine
+    (voxel to scanner, mm), the head's threshold on the 8-bit scale."""
+
+    data: np.ndarray                           # (X, Y, Z) uint8
+    affine: np.ndarray                         # 4 x 4, mm
+    iso: float                                 # 0 to 1: the skin's level
+    #: The intensity the 8-bit scale's top stands for.
+    top: float = 1.0
+
+
+#: A volume is drawn from at most this many voxels a side.
+VOLUME_MAX = 256
+
+
+def prepare_volume(data: np.ndarray, affine: np.ndarray, threshold: float,
+                   brain: Optional[np.ndarray] = None) -> Volume:
+    """``data`` as 8 bits (its 99.5th percentile the top), halved while a
+    side is over :data:`VOLUME_MAX`; with ``brain`` (a mask on the same grid)
+    only the brain is kept, its level the grey matter's (Otsu inside it)."""
+    d = np.asarray(data, dtype=np.float32)
+    a = np.asarray(affine, dtype=float).copy()
+    mask = None if brain is None else np.asarray(brain) > 0
+    while max(d.shape) > VOLUME_MAX:
+        d = d[::2, ::2, ::2]
+        if mask is not None:
+            mask = mask[::2, ::2, ::2]
+        a[:3, :3] = a[:3, :3] * 2.0
+    top = float(np.percentile(d[d > 0], 99.5)) if (d > 0).any() else 1.0
+    level = float(threshold)
+    if mask is not None:
+        d = np.where(mask, d, 0.0)
+        inside = d[mask]
+        level = otsu(inside) * 0.8 if inside.size else level
+    u8 = np.clip(d / max(top, 1e-6) * 255.0, 0, 255).astype(np.uint8)
+    return Volume(u8, a, float(np.clip(level / max(top, 1e-6), 0.02, 0.98)), top)
+
+
+def texture_matrix(volume: Volume, to_scanner: np.ndarray) -> np.ndarray:
+    """The 4 x 4 matrix from the frame drawn (metres; ``to_scanner`` carries
+    it to the scanner's) to the volume's texture coordinates (0 to 1 over
+    the voxels' extent)."""
+    size = np.asarray(volume.data.shape[:3], dtype=float)
+    to_voxel = np.linalg.inv(volume.affine) @ np.diag([1000.0, 1000.0, 1000.0, 1.0])
+    to_tex = np.diag([*(1.0 / size), 1.0])
+    to_tex[:3, 3] = 0.5 / size
+    return to_tex @ to_voxel @ np.asarray(to_scanner, dtype=float)
+
+
+def volume_corners(volume: Volume, to_scanner: np.ndarray) -> np.ndarray:
+    """The volume's eight corners in the frame drawn (metres)."""
+    size = np.asarray(volume.data.shape[:3], dtype=float)
+    ijk = np.array([[i, j, k] for i in (-0.5, size[0] - 0.5) for j in (-0.5, size[1] - 0.5)
+                    for k in (-0.5, size[2] - 0.5)])
+    scanner = (_world_mm(volume.affine, ijk)) / 1000.0
+    return apply(np.linalg.inv(np.asarray(to_scanner, dtype=float)), scanner)
+
+
+def march(volume: Volume, to_tex: np.ndarray, origin, direction, *, level: Optional[float] = None,
+          step: float = 0.0005, reach: float = 1.0) -> Optional[np.ndarray]:
+    """Where a ray first meets the volume at ``level`` (the skin's by
+    default): the point in the frame drawn, or None. A CPU march for
+    picking (half a millimetre a step, refined to a twentieth)."""
+    from scipy import ndimage
+
+    level = volume.iso if level is None else level
+    o = np.asarray(origin, dtype=float)
+    d = np.asarray(direction, dtype=float)
+    d = d / (np.linalg.norm(d) or 1.0)
+    t = np.arange(0.0, reach, step)
+    pts = o + t[:, None] * d
+    tex = pts @ to_tex[:3, :3].T + to_tex[:3, 3]
+    inside = np.all((tex >= 0.0) & (tex <= 1.0), axis=1)
+    if not inside.any():
+        return None
+    size = np.asarray(volume.data.shape[:3], dtype=float)
+    vox = tex * size - 0.5
+    values = np.zeros(len(t))
+    values[inside] = ndimage.map_coordinates(volume.data, vox[inside].T, order=1,
+                                             mode="nearest") / 255.0
+    hit = np.flatnonzero(inside & (values >= level))
+    if not hit.size:
+        return None
+    k = int(hit[0])
+    lo, hi = max(t[k] - step, 0.0), t[k]
+    for _ in range(5):
+        mid = (lo + hi) / 2.0
+        p = o + mid * d
+        v = ndimage.map_coordinates(volume.data, ((p @ to_tex[:3, :3].T + to_tex[:3, 3])
+                                                  * size - 0.5)[:, None], order=1,
+                                    mode="nearest")[0] / 255.0
+        lo, hi = (lo, mid) if v >= level else (mid, hi)
+    return o + hi * d
+
+
 # -- landmarks ---------------------------------------------------------------------
 
 
@@ -511,6 +610,75 @@ def t1w_for(recording: Path, root: Optional[Path]) -> Optional[Path]:
     return found if found is not None and suffix_of(found.name) == "T1w" else None
 
 
+#: Coordinate systems (BIDS names) that ARE MNE's head frame: right,
+#: anterior, superior, the origin between the preauricular points, the
+#: nasion on +y.
+HEAD_FRAME_SPACES = ("ElektaNeuromag", "CapTrak")
+#: Coordinate systems MNE reaches from its head frame by the recording's
+#: own transform (``info["ctf_head_t"]``): CTF's and 4D's frames (x to the
+#: nasion, y to the left ear).
+DEVICE_HEAD_SPACES = ("CTF", "4DBti")
+
+
+def space_transform(t1w: Path, coordsystem: Optional[Mapping], info) -> Optional[np.ndarray]:
+    """When the T1w is already in the recording's coordinate system (its
+    ``space-<label>`` is the coordinate system file's MEG or EEG coordinate
+    system, as MOUS's ``space-CTF_T1w`` is): the transform from the head
+    frame to the T1w's scanner space (metres). None otherwise, or when the
+    recording does not carry the transform its system needs."""
+    from ..bids import parse_entities
+
+    space = parse_entities(Path(t1w).name).get("space")
+    if not space or not isinstance(coordsystem, Mapping):
+        return None
+    systems = {coordsystem.get("MEGCoordinateSystem"), coordsystem.get("EEGCoordinateSystem")}
+    if space not in systems:
+        return None
+    if space in HEAD_FRAME_SPACES:
+        return np.eye(4)
+    if space in DEVICE_HEAD_SPACES:
+        device = info.get("ctf_head_t") if info is not None else None
+        if device is None:
+            return None
+        # MNE's transform goes from the device's frame to the head frame.
+        return np.linalg.inv(np.asarray(device["trans"], dtype=float))
+    return None
+
+
+def recorded_placement(recording: Path, root: Optional[Path], info
+                       ) -> tuple[Optional[Path], str, Optional[np.ndarray]]:
+    """The T1w for ``recording`` and how its coregistration is recorded:
+    ``(t1w, "landmarks", None)`` when the T1w's sidecar holds its fiducials,
+    ``(t1w, "space", trans)`` when the T1w is already in the recording's
+    coordinate system (``trans`` from the head frame to its space),
+    ``(t1w, "", None)`` when nothing is recorded, ``(None, "", None)``
+    without a T1w. Sidecar reads only."""
+    import json
+
+    from ..bids import sidecar_for
+
+    t1w = t1w_for(Path(recording), root)
+    if t1w is None:
+        return None, "", None
+    try:
+        meta = json.loads(sidecar_for(t1w).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        meta = {}
+    if isinstance(meta, Mapping) and meta.get("AnatomicalLandmarkCoordinates"):
+        return t1w, "landmarks", None
+    coordsystem = coordsystem_for(Path(recording))
+    system = None
+    if coordsystem is not None:
+        try:
+            system = json.loads(coordsystem.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            system = None
+    trans = space_transform(t1w, system, info)
+    if trans is not None:
+        return t1w, "space", trans
+    return t1w, "", None
+
+
 def save_plan(root: Path, recording: Path, t1w: Path, trans: np.ndarray,
               head_fiducials: Mapping[str, np.ndarray], affine: np.ndarray
               ) -> list[tuple[Path, dict]]:
@@ -552,7 +720,9 @@ def save_plan(root: Path, recording: Path, t1w: Path, trans: np.ndarray,
     return out
 
 
-__all__ = ["FIDUCIALS", "FIDUCIAL_WEIGHTS", "Fit", "OUTLIER_DISTANCE", "Scalp",
+__all__ = ["DEVICE_HEAD_SPACES", "FIDUCIALS", "FIDUCIAL_WEIGHTS", "Fit", "HEAD_FRAME_SPACES",
+           "OUTLIER_DISTANCE", "Scalp", "VOLUME_MAX", "recorded_placement", "space_transform",
+           "Volume", "march", "prepare_volume", "texture_matrix", "volume_corners",
            "anatomical_landmarks", "apply", "bids_uri", "coordsystem_for", "distances",
            "estimate", "fit_fiducials", "fit_points", "head_mask", "icp",
            "landmarks_from_sidecar", "landmarks_to_voxels", "otsu", "read_image", "save_plan",

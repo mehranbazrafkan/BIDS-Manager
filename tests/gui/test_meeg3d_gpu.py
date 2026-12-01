@@ -244,3 +244,146 @@ def test_a_click_while_placing_finds_the_scalp(qtbot, gpu) -> None:
          else view.mouseReleaseEvent)(event)
     assert len(hits) == 1 and np.linalg.norm(hits[0] - target) < 0.002
     assert not clicks, "placing is not a sensor click"
+
+
+# -- round 3: the hovered coil, the T1w in 3-D -------------------------------------------
+
+
+def test_the_hovered_sensor_is_drawn_in_the_accent(qtbot, gpu) -> None:
+    """Hovering a coil marks it: drawn in the theme's accent, ringed."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.meeg3d import project
+    from bidsmgr.viz.theme import parse_colour
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(400, 400)
+    scene = _scene()
+    view.set_scene(scene)
+    view.set_colours(np.tile([0.5, 0.5, 0.5, 1.0], (len(scene.sensors.positions), 1)))
+    view.grabFramebuffer()
+    v, p = view.matrices()
+    px, depth = project(scene.sensors.positions, v, p, view.render_width(), view.height())
+    k = int(np.argmin(depth))
+    view._set_hover(k)
+    pixels = _pixels(view.grabFramebuffer()).astype(int)
+    accent = np.array(parse_colour(_Ctx().theme.accent)[:3])
+    dpr = view.devicePixelRatioF()
+    x, y = int(px[k][0] * dpr), int(px[k][1] * dpr)
+    patch = pixels[y - 2:y + 3, x - 2:x + 3, :3].reshape(-1, 3)
+    assert np.abs(patch - accent).sum(axis=1).min() < 90, "the hovered coil in the accent"
+    view.leaveEvent(None)
+    assert view._hover is None
+
+
+def _head(mirrored: bool = False, n: int = 100):
+    """An ellipsoid head volume (2 mm voxels, ``n`` a side) about the
+    origin; ``mirrored``: the same head with its first axis stored
+    backwards (a negative determinant, as FreeSurfer's T1.mgz has)."""
+    from bidsmgr.viz.compute import coreg
+
+    axes = np.array([72.0, 92.0, 85.0])
+    ijk = np.stack(np.meshgrid(*(np.arange(n),) * 3, indexing="ij"), -1).reshape(-1, 3)
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    affine[:3, 3] = -n + 1.0
+    world = ijk @ affine[:3, :3].T + affine[:3, 3]
+    data = (((world / axes) ** 2).sum(axis=1) <= 1.0).reshape(n, n, n) * 100.0
+    if mirrored:
+        data = data[::-1]
+        flip = np.diag([-1.0, 1.0, 1.0, 1.0])
+        flip[0, 3] = n - 1
+        affine = affine @ flip
+    return coreg.prepare_volume(data.astype(np.float32), affine, threshold=50.0)
+
+
+def _empty_scene():
+    from bidsmgr.viz.meeg3d import Points, Scene3D, Tiles
+
+    z = np.zeros((0, 3))
+    return Scene3D(frame="mri", kind="mri", sensors=Points(z), tiles=Tiles(z, z, z, z),
+                   head_points=Points(z), landmarks=Points(z), coils=Points(z), extent=0.11)
+
+
+def _drawn(pixels) -> np.ndarray:
+    """Where something is drawn: off the background (the corner's colour)."""
+    corner = pixels[2, 2, :3].astype(int)
+    return np.abs(pixels[..., :3].astype(int) - corner).sum(axis=2) > 24
+
+
+def test_the_t1w_skin_is_ray_cast_whichever_way_it_is_stored(qtbot, gpu) -> None:
+    """The skin of a head volume fills the head's outline; a volume stored
+    mirrored (negative determinant) draws the same head: its box's faces
+    turned towards the camera are culled by the determinant's sign."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(300, 300)
+    view.set_scene(_empty_scene())
+    view.set_show(cube=False)
+    view.view_preset("front")
+    view.set_volume(_head(), np.eye(4), mode="skin", cut=None)
+    plain = _drawn(_pixels(view.grabFramebuffer()))
+    assert view.gl_ok, view.gl_error
+    h, w = plain.shape
+    assert plain[h // 2, w // 2], "the head at the centre"
+    assert plain.mean() > 0.1, "a head, not a speck"
+    view.set_volume(_head(mirrored=True), np.eye(4), mode="skin", cut=None)
+    mirrored = _drawn(_pixels(view.grabFramebuffer()))
+    overlap = (plain & mirrored).sum() / max((plain | mirrored).sum(), 1)
+    assert overlap > 0.97, f"the same head drawn ({overlap:.3f})"
+
+
+def test_the_t1w_cut_and_sliced(qtbot, gpu) -> None:
+    """A cut takes the near half away (the cut face drawn where the head
+    was); slices draw the head's planes and leave the air out."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(300, 300)
+    view.set_scene(_empty_scene())
+    view.set_show(cube=False)
+    view.view_preset("front")
+    volume = _head()
+    view.set_volume(volume, np.eye(4), mode="skin", cut=None)
+    whole = _pixels(view.grabFramebuffer())
+    view.set_volume(volume, np.eye(4), mode="skin",
+                    cut=(np.array([0.0, 1.0, 0.0]), 0.0))       # the front half away
+    cut = _pixels(view.grabFramebuffer())
+    h, w = cut.shape[:2]
+    assert _drawn(cut)[h // 2, w // 2], "the cut face where the head was"
+    assert not np.array_equal(whole, cut), "the cut changes the picture"
+    view.set_volume(volume, np.eye(4), mode="slices", slice_point=np.zeros(3))
+    sliced = _drawn(_pixels(view.grabFramebuffer()))
+    assert sliced[h // 2, w // 2], "the coronal plane through the head's centre"
+    assert sliced.mean() < _drawn(whole).mean() * 1.2, "the air around the head left out"
+    view.set_volume(None)
+    assert not _drawn(_pixels(view.grabFramebuffer())).any(), "nothing left once removed"
+
+
+def test_the_t1w_is_drawn_with_the_camera_inside_its_box(qtbot, gpu) -> None:
+    """Zoomed in, the camera enters the image's box (not the head): the
+    box's near faces are behind the eye, so the far ones carry the march."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.compute import coreg
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(300, 300)
+    view.set_scene(_empty_scene())
+    view.set_show(cube=False)
+    view.view_preset("front")
+    for mirrored in (False, True):
+        volume = _head(mirrored=mirrored, n=150)           # 300 mm a side
+        view.set_volume(volume, np.eye(4), mode="skin", cut=None)
+        view.camera.zoom = 1.0
+        view.camera.zoom = view.camera.distance(view.scene, 1.0) / 0.125
+        v, _p = view.matrices()
+        eye = np.linalg.inv(v)[:3, 3]
+        tex = coreg.apply(coreg.texture_matrix(volume, np.eye(4)), eye[None])[0]
+        assert np.all((tex > 0) & (tex < 1)), "the eye inside the box"
+        assert np.linalg.norm(eye) > 0.092, "and outside the head"
+        drawn = _drawn(_pixels(view.grabFramebuffer()))
+        h, w = drawn.shape
+        assert drawn[h // 2, w // 2], f"the head ahead is drawn (mirrored={mirrored})"

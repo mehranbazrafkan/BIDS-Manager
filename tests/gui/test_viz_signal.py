@@ -305,10 +305,39 @@ class TestThePowerSpectrum:
         win = p.psd_window
         qtbot.addWidget(win)
         assert win._names == ["Fz", "Cz", "Pz"]
-        assert win.tabs.count() == 2
+        assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
+            "Per channel", "Average (per type)", "Aperiodic (1/f)"]
         win.db_box.setChecked(False)
         win.db_box.setChecked(True)
         assert p.psd_button.isEnabled()
+
+    def test_the_aperiodic_fit_is_shown_on_its_spectrum(self, qtbot, rec):
+        """The QC's aperiodic exponent, on the spectrum it is measured from:
+        the fit range and method from the QC's settings, every channel's
+        exponent in a list with a decimal point, a channel picked from the
+        list shown on the plot."""
+        viewer = _load_signal(qtbot, _open(qtbot, _viewer(qtbot), rec))
+        viewer.run("traces.type", ch_type="eeg")
+        p = viewer.presenter
+        p.show_psd(filtered=False)
+        qtbot.waitUntil(lambda: getattr(p, "psd_window", None) is not None, timeout=30_000)
+        win = p.psd_window
+        qtbot.addWidget(win)
+        fit = win._fit
+        s = viewer.ctx.settings.meeg_qc
+        assert (fit.low, fit.high, fit.method) == (s.slope_low_hz, s.slope_high_hz, "linear")
+        assert fit.exponent.shape == (3,) and np.isfinite(fit.exponent).all()
+        win.tabs.setCurrentIndex(2)
+        assert win.ap_type.count() == 1 and win.ap_table.rowCount() == 3
+        cell = win.ap_table.item(0, 1).text()
+        assert "." in cell and "," not in cell, "a decimal point whatever the locale"
+        assert "exponent median" in win.ap_summary.text()
+        assert "0.5 to 40 Hz" in win.ap_how.text()
+        win.ap_table.selectRow(1)
+        name = win.ap_table.item(1, 0).text()
+        assert win.ap_channel.currentText() == name
+        legend = [item.text for _sample, item in win.aperiodic_plot.getPlotItem().legend.items]
+        assert any(name in t for t in legend) and any("Aperiodic fit" in t for t in legend)
 
     def test_the_filtered_spectrum_says_it_is_filtered(self, qtbot, rec):
         viewer = _load_signal(qtbot, _open(qtbot, _viewer(qtbot), rec))
@@ -792,8 +821,23 @@ class TestReviewing:
         viewer = _load_signal(qtbot, _open(qtbot, _viewer(qtbot), rec, tmp_path))
         return viewer, _traces(viewer)
 
+    def test_a_click_on_a_name_highlights_it_outside_annotation(self, qtbot, tmp_path, rec):
+        """Outside the annotation mode a click never changes the data: it
+        highlights the channel, and a second click lets it go (it marked the
+        channel bad before, whatever the mode)."""
+        viewer, traces = self._meg(qtbot, tmp_path, rec)
+        traces._on_name_clicked(1)               # Cz
+        viewer.qstore.flush()
+        assert viewer.scene.traces.bads is None, "not marked bad"
+        assert viewer.scene.traces.focus.channel == "Cz"
+        assert traces._strip.focus_row == 1, "its name highlighted"
+        traces._on_name_clicked(1)
+        viewer.qstore.flush()
+        assert viewer.scene.traces.focus is None, "a second click lets it go"
+
     def test_a_click_on_a_name_marks_the_channel_bad(self, qtbot, tmp_path, rec):
         viewer, traces = self._meg(qtbot, tmp_path, rec)
+        viewer.trigger("annotate.toggle")
         traces._on_name_clicked(1)               # Cz
         viewer.qstore.flush()
         assert viewer.scene.traces.bads == ["Cz"]
@@ -1191,6 +1235,7 @@ class TestAnnotating:
         eeg = bids_rec.parent
         viewer, traces = self._open(qtbot, bids_rec)
         assert not viewer.action("review.save").isEnabled()
+        viewer.trigger("annotate.toggle")
         traces._on_name_clicked(1)                       # Cz
         viewer.run("annotate.add", onset=10.0, duration=2.5, label="eye")
         viewer.qstore.flush()

@@ -327,11 +327,19 @@ class SensorView(_Model):
     #: The colour map of every value (``viz.compute.colormaps.SENSOR_MAPS``).
     colormap: str = "rdbu"
     reverse: bool = False
+    #: The sensors as boxes (one cell per channel, each its own value)
+    #: instead of a field interpolated between them: with no head (on by
+    #: default) and on a head (off by default). Both MEG types at once are
+    #: always boxes (one field cannot mix two units).
+    boxes_bare: bool = True
+    boxes_head: bool = False
+    #: Boxes edged by brain region (frontal, central, temporal, parietal,
+    #: occipital), with a legend.
+    regions: bool = True
+    #: 3-D: how MEG coils are drawn (``viz.meeg3d.STYLES``).
+    style: Literal["tiles", "squares", "dots"] = "tiles"
     #: 3-D: what is drawn.
     sensors: bool = True
-    #: Every MEG sensor of a location (a magnetometer and two planar
-    #: gradiometers), not only the mapped type's.
-    all_meg: bool = True
     helmet: bool = True
     #: The head: fitted to the digitised points (MEG), or the surface the
     #: EEG electrodes sit on.
@@ -345,8 +353,15 @@ class SensorView(_Model):
     field: bool = True
     #: Helmet and head drawn solid instead of as glass.
     opaque: bool = False
-    #: The participant's T1w scalp, once the recording is coregistered.
-    mri: bool = True
+    #: The participant's T1w in place of the fitted head, once the
+    #: recording is coregistered (the T1w's sidecar holds its fiducials):
+    #: ``off`` (the head fitted to the digitised points), ``skin`` (the
+    #: T1w's own surface, ray cast: the true face), ``brain`` (the T1w
+    #: inside brainchop's brain mask), ``slices`` (three planes through
+    #: the head's centre).
+    mri: Literal["off", "skin", "brain", "slices"] = "skin"
+    #: Half of the T1w cut away, to see inside it (skin and brain).
+    mri_cut: Literal["none", "left", "right", "front", "top"] = "none"
 
 
 #: Where the traces' events come from: chosen, or "auto" (the events table,

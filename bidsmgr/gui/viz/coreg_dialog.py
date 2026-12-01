@@ -29,10 +29,11 @@ from typing import Optional
 import numpy as np
 from PyQt6.QtCore import QLocale, Qt
 from PyQt6.QtWidgets import (
-    QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFileDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
 )
 
+from ...viz.bids import parse_entities
 from ...viz.compute import coreg
 from ...viz.meeg3d import Points, Scene3D, Tiles
 from ...viz.theme import parse_colour
@@ -65,7 +66,22 @@ def read_scalp(path: Path) -> dict:
         meta = json.loads(sidecar_for(Path(path)).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         meta = {}
-    return {"scalp": scalp, "landmarks": coreg.landmarks_from_sidecar(meta, affine)}
+    return {"scalp": scalp, "landmarks": coreg.landmarks_from_sidecar(meta, affine),
+            "volume": coreg.prepare_volume(data, affine, scalp.threshold)}
+
+
+def read_brain(path: Path, threshold: float) -> "coreg.Volume":
+    """Worker side: the T1w inside its brain, found by brainchop's mindgrab
+    (in a subprocess, as the quality check runs it). Raises when the tool
+    cannot run here (no niimath, no brainchop, Python 3.14)."""
+    from ...qc import tools
+
+    why = tools.unavailable_reason()
+    if why:
+        raise RuntimeError(f"the brain cannot be found here: {why}")
+    data, affine = coreg.read_image(path)
+    masks = tools.run_models(Path(path), data.shape, affine, [tools.BRAIN_MODEL])
+    return coreg.prepare_volume(data, affine, threshold, brain=masks[tools.BRAIN_MODEL])
 
 
 class CoregDialog(QDialog):
@@ -88,7 +104,10 @@ class CoregDialog(QDialog):
         self.head_points = np.asarray(geometry.head_points, dtype=float).reshape(-1, 3)
         self.head_fids = {k: np.asarray(v, dtype=float) for k, v in geometry.landmarks.items()}
         self.coils = np.asarray(geometry.head_coils, dtype=float).reshape(-1, 3)
-        self.t1w: Optional[Path] = coreg.t1w_for(self.recording, self.root)
+        self.t1w, how, trans = coreg.recorded_placement(self.recording, self.root, src.raw.info)
+        #: The head frame to the T1w when the T1w is already in the
+        #: recording's coordinate system (``space-CTF``), else None.
+        self.space_trans: Optional[np.ndarray] = trans if how == "space" else None
         self.scalp: Optional[coreg.Scalp] = None
         self.mri_fids: dict = {}
         self.trans: Optional[np.ndarray] = None
@@ -97,6 +116,12 @@ class CoregDialog(QDialog):
         self._generation = 0
         self._placing: Optional[str] = None
         self.saved = False
+        #: The T1w as a volume (its skin drawn, picked), and its brain once
+        #: found.
+        self.volume: Optional[coreg.Volume] = None
+        self.brain: Optional[coreg.Volume] = None
+        self.show_mode = "skin"
+        self.cut = "none"
 
         self.setWindowTitle("Coregistration with the T1w")
         outer = QVBoxLayout(self)
@@ -274,8 +299,44 @@ class CoregDialog(QDialog):
         body.addWidget(frame)
         # 5. Display.
         frame, lay = dialog_chrome.card("Display")
+        from ..widgets.primitives import Segmented
+
+        self.mode_switch = Segmented([
+            ("skin", "Skin", "The T1w's own skin, ray cast: the true face and ears"),
+            ("brain", "Brain", "The T1w inside its brain, found by brainchop's mindgrab"),
+            ("slices", "Slices", "Three planes through the T1w, moved with the sliders"),
+            ("surface", "Fitted", "The smoothed surface the fit measures distances to")])
+        self.mode_switch.changed.connect(self._mode_chosen)
+        lay.addWidget(self.mode_switch)
+        cut_row = QHBoxLayout()
+        cut_label = QLabel("Cut away")
+        cut_label.setObjectName("sidecar-footer-summary")
+        cut_row.addWidget(cut_label)
+        self.cut_combo = QComboBox()
+        for key, text in (("none", "Nothing"), ("left", "The left half"),
+                          ("right", "The right half"), ("front", "The front half"),
+                          ("top", "The top half")):
+            self.cut_combo.addItem(text, key)
+        self.cut_combo.setToolTip("Cut the head open: the cut face shows the anatomy on it")
+        self.cut_combo.activated.connect(lambda _i: self._cut_chosen())
+        cut_row.addWidget(self.cut_combo, 1)
+        lay.addLayout(cut_row)
+        self.slice_sliders = []
+        grid = QGridLayout()
+        from .controls import NumberControl
+
+        for r, axis in enumerate(("Left to right", "Back to front", "Bottom to top")):
+            slider = NumberControl(0.0, 100.0, step=1.0, unit="%", default=50.0, decimals=0)
+            slider.setToolTip(f"Where the slice across {axis.lower()} cuts the head")
+            slider.value_changed.connect(lambda _v: self._refresh_view())
+            label = QLabel(axis)
+            label.setObjectName("sidecar-footer-summary")
+            grid.addWidget(label, r, 0)
+            grid.addWidget(slider, r, 1)
+            self.slice_sliders.append((label, slider))
+        lay.addLayout(grid)
         self.see_through = QCheckBox("See through the scalp")
-        self.see_through.setToolTip("The scalp as glass: head points inside it show")
+        self.see_through.setToolTip("The fitted surface as glass: head points inside it show")
         self.see_through.toggled.connect(lambda _on: self._refresh_view())
         self.see_through.setEnabled(self.view is not None)
         lay.addWidget(self.see_through)
@@ -299,27 +360,53 @@ class CoregDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "Choose a T1w", start,
                                               "Images (*.nii *.nii.gz *.mgz)")
         if path:
+            import json
+
             self.t1w = Path(path)
+            # A chosen T1w in the recording's own space is placed as such.
+            found = coreg.coordsystem_for(self.recording)
+            try:
+                system = json.loads(found.read_text(encoding="utf-8-sig")) if found else None
+            except (OSError, ValueError):
+                system = None
+            self.space_trans = coreg.space_transform(self.t1w, system,
+                                                     self.presenter.source.raw.info)
             self.load(self.t1w)
 
     def load(self, path: Path) -> None:
         """Read the T1w's scalp on the job runner's thread."""
         self._generation += 1
         self.scalp = None
+        self.volume = self.brain = None
         self.how = "Reading the T1w..."
         self.ctx.jobs.start("coreg", self._generation, read_scalp, Path(path))
         self._sync()
 
     def _on_job_done(self, tag: str, generation: int, result) -> None:
+        if tag == "coreg.brain" and generation == self._generation:
+            self.brain = result
+            self.how = "The brain, found by brainchop's mindgrab."
+            self._sync()
+            return
         if tag != "coreg" or generation != self._generation:
             return
         self.scalp = result["scalp"]
+        self.volume = result.get("volume")
         recorded = result["landmarks"]
         if len(recorded) == 3 and len(self.head_fids) == 3:
             self.mri_fids = dict(recorded)
             self.trans = coreg.fit_fiducials(self.head_fids, self.mri_fids,
                                              {n: 1.0 for n in coreg.FIDUCIALS})
             self.how = "From the fiducials recorded in the T1w's sidecar."
+        elif self.space_trans is not None and len(self.head_fids) == 3:
+            # The T1w is in the recording's own frame: its fiducials are
+            # where the recording's are, carried into it.
+            self.trans = self.space_trans
+            self.mri_fids = {n: coreg.apply(self.trans, self.head_fids[n][None])[0]
+                             for n in coreg.FIDUCIALS}
+            space = parse_entities(self.t1w.name).get("space", "")
+            self.how = (f"The T1w is in the recording's coordinate system (space-{space}): "
+                        "placed as recorded.")
         else:
             self.estimate(note=(
                 "Estimated from the head shape (the T1w's sidecar records no fiducials): "
@@ -328,9 +415,37 @@ class CoregDialog(QDialog):
         self._measure()
 
     def _on_job_failed(self, tag: str, generation: int, message: str) -> None:
+        if tag == "coreg.brain" and generation == self._generation:
+            self.how = f"The brain could not be shown: {message}"
+            self.mode_switch.set_current("skin")
+            self.show_mode = "skin"
+            self._sync()
+            return
         if tag == "coreg" and generation == self._generation:
             self.how = f"The T1w could not be read: {message}"
             self._sync()
+
+    def _mode_chosen(self, mode: str) -> None:
+        self.show_mode = mode
+        if mode == "brain" and self.brain is None and self.t1w is not None \
+                and self.scalp is not None:
+            self.how = "Finding the brain (brainchop's mindgrab; up to a minute)..."
+            self.ctx.jobs.start("coreg.brain", self._generation, read_brain, Path(self.t1w),
+                                self.scalp.threshold)
+        self._sync()
+
+    def _cut_chosen(self) -> None:
+        self.cut = self.cut_combo.currentData()
+        self._refresh_view()
+
+    def cut_plane(self):
+        """The cut-away half-space through the head's centre (scanner)."""
+        if self.cut == "none" or self.scalp is None:
+            return None
+        normal = {"left": (-1.0, 0.0, 0.0), "right": (1.0, 0.0, 0.0),
+                  "front": (0.0, 1.0, 0.0), "top": (0.0, 0.0, 1.0)}[self.cut]
+        n = np.asarray(normal)
+        return n, float(n @ self.scalp.centre)
 
     # -- fiducials -----------------------------------------------------------
 
@@ -465,7 +580,8 @@ class CoregDialog(QDialog):
         vertices = mesh.vertices
         centre = (vertices.min(axis=0) + vertices.max(axis=0)) / 2.0
         extent = float(np.max(np.linalg.norm(vertices - centre, axis=1)))
-        head = None if self.see_through.isChecked() else mesh
+        surface = self.show_mode == "surface" or self.volume is None
+        head = mesh if (surface and not self.see_through.isChecked()) else None
         return Scene3D(frame="mri", kind="mri", sensors=Points(z), tiles=Tiles(z, z, z, z),
                        head_points=none, landmarks=Points(positions, names, radius=0.004),
                        coils=none, head=head, centre=centre, extent=extent)
@@ -497,8 +613,27 @@ class CoregDialog(QDialog):
             self.view.set_extra()
             return
         meshes = []
-        if self.see_through.isChecked():
+        surface = self.show_mode == "surface" or self.volume is None
+        if surface and self.see_through.isChecked():
             meshes.append((self.scalp.mesh, _rgba(self.ctx.theme.plot_foreground, 0.30)))
+        # The T1w itself: its skin, its brain, or three slices.
+        volume = None
+        if not surface:
+            volume = self.brain if self.show_mode == "brain" else self.volume
+            if self.show_mode == "brain" and volume is None:
+                volume = self.volume                 # the skin while the brain is found
+        point = None
+        if self.show_mode == "slices" and self.volume is not None:
+            from ...viz.compute.coreg import volume_corners
+
+            corners = volume_corners(self.volume, np.eye(4))
+            lo, hi = corners.min(axis=0), corners.max(axis=0)
+            fractions = np.array([s_.value() for _l, s_ in self.slice_sliders]) / 100.0
+            point = lo + fractions * (hi - lo)
+        self.view.set_volume(volume, np.eye(4),
+                             mode=("skin" if self.show_mode == "brain" and self.brain is None
+                                   else self.show_mode) if volume is not None else None,
+                             cut=self.cut_plane(), slice_point=point)
         points = []
         if self.trans is not None:
             if len(self.head_points):
@@ -550,6 +685,13 @@ class CoregDialog(QDialog):
             "further red, left out grey.")
         ready = self.scalp is not None
         has_points = bool(len(self.head_points))
+        slices = self.show_mode == "slices"
+        for label, slider in self.slice_sliders:
+            label.setVisible(slices)
+            slider.setVisible(slices)
+        self.cut_combo.setEnabled(self.show_mode in ("skin", "brain"))
+        self.see_through.setVisible(self.show_mode == "surface")
+        self.mode_switch.setEnabled(ready and self.view is not None)
         self.fit_fids_button.setEnabled(ready and len(self.mri_fids) == 3)
         self.refine_button.setEnabled(ready and has_points)
         self.estimate_button.setEnabled(ready and has_points)

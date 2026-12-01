@@ -205,17 +205,28 @@ def test_the_three_outlines_and_names(qtbot, placed):
     assert np.linalg.norm(canvas.grid.boundary, axis=1).min() > 1.0, "and the map with them"
     viewer.run("traces.sensor_view", outline="none", names=True)
     viewer.qstore.flush()
-    qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and bool(canvas.scales), timeout=10_000)
     assert canvas.outline == {}, "no head"
+    assert {c for box in canvas.boxes for c in box.channels} == set(NAMES), \
+        "with no head the sensors are boxes by default, one per electrode"
+    assert canvas.regions["Fp1"] == ("left", "frontal"), "edged by brain region"
+    canvas.resize(900, 900)
     canvas.repaint()
-    assert canvas.labels[NAMES.index("Cz")] == "Cz"
     assert canvas.names_drawn >= len(NAMES) // 2, "the names painted"
     panel._fill_display_menu()
     titles = _menu_titles(panel.display_menu)
     assert {"Sensors inside the head", "Sensors around the head, as placed",
-            "Sensor layout, no head", "Channel names", "Colour map"} <= set(titles)
+            "Sensor layout, no head", "Sensors as boxes", "Brain regions", "Channel names",
+            "Colour map"} <= set(titles)
     checked = [a.text() for a in panel.display_menu.actions() if a.isChecked()]
-    assert "Sensor layout, no head" in checked and "Channel names" in checked
+    assert {"Sensor layout, no head", "Sensors as boxes", "Brain regions",
+            "Channel names"} <= set(checked)
+    # Boxes off: a field again, over the sensors' hull.
+    viewer.run("traces.sensor_view", boxes_bare=False)
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "field" and canvas._image is not None,
+                    timeout=10_000)
+    assert canvas.outline == {} and canvas.labels[NAMES.index("Cz")] == "Cz"
 
 
 def test_one_colour_map_for_every_value(qtbot, placed):
@@ -348,3 +359,85 @@ def test_without_a_gpu_the_map_stays_2d(qtbot, placed):
     panel._fill_display_menu()
     titles = _menu_titles(panel.display_menu)
     assert "3-D VIEW" not in titles and "No transparency" not in titles
+
+
+@pytest.fixture
+def triplets(tmp_path) -> Path:
+    """A Neuromag-like helmet: 18 locations, each a magnetometer (``MEGxx1``)
+    and two planar gradiometers (``MEGxx2``, ``MEGxx3``) at one place."""
+    rng = np.random.default_rng(2)
+    names, types, places = [], [], []
+    for k in range(18):
+        theta, phi = np.deg2rad(15 + 25 * (k % 3)), 2 * np.pi * k / 18
+        d = np.array([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
+        for j, kind in ((1, "mag"), (2, "grad"), (3, "grad")):
+            names.append(f"MEG{k + 1:02d}{j}")
+            types.append(kind)
+            places.append(d)
+    info = mne.create_info(names, SFREQ, types, verbose=False)
+    with info._unlock():
+        for ch, d in zip(info["chs"], places):
+            ex = np.cross([0.0, 0.0, 1.0], d)
+            ex = ex / np.linalg.norm(ex) if np.linalg.norm(ex) > 1e-6 else np.array([1.0, 0, 0])
+            ch["loc"][:3] = 0.11 * d
+            ch["loc"][3:6] = ex
+            ch["loc"][6:9] = np.cross(d, ex)
+            ch["loc"][9:12] = d
+        info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
+    n = int(20 * SFREQ)
+    scale = np.array([2e-13 if t == "mag" else 4e-12 for t in types])
+    data = rng.normal(0, 1, (len(names), n)) * scale[:, None]
+    path = tmp_path / "sub-05_task-rest_meg.fif"
+    mne.io.RawArray(data, info, verbose=False).save(str(path), verbose=False)
+    return path
+
+
+def test_both_meg_types_as_boxes_each_on_its_own_scale(qtbot, triplets):
+    """Round 3, request 3: one type list, and where a system has both MEG
+    types at shared locations, "Magnetometers and gradiometers": boxes of
+    three cells (an interpolated field cannot mix two units), each cell its
+    channel's value on its type's scale, two colour bars."""
+    viewer = _loaded(qtbot, triplets)
+    panel = viewer.presenter.sensor_panel
+    viewer.run("traces.sensors", value=True, ch_type="meg")
+    viewer.qstore.flush()
+    combo = panel.type_combo
+    assert [combo.itemData(i) for i in range(combo.count())] == ["mag", "grad", "meg"]
+    assert combo.itemText(2) == "MEG mag and grad"
+    canvas = panel.canvas
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and len(canvas.scales) == 2,
+                    timeout=20_000)
+    assert viewer.scene.traces.sensor_view.outline == "inside", \
+        "boxes even on the head: both types never make a field"
+    assert [s.kind for s in canvas.scales] == ["mag", "grad"]
+    assert canvas.scale_of("mag").unit == "fT" and canvas.scale_of("grad").unit == "fT/cm"
+    assert len(canvas.boxes) == 18 and all(len(b.channels) == 3 for b in canvas.boxes)
+    assert all(b.channels[-1].endswith("1") for b in canvas.boxes), \
+        "each location's gradiometers, then its magnetometer"
+    assert len(canvas.channel_values) == 54
+    assert canvas.describe_channel("MEG012").endswith("fT/cm")
+    panel._fill_display_menu()
+    boxes = next(a for a in panel.display_menu.actions() if a.text() == "Sensors as boxes")
+    assert boxes.isChecked() and not boxes.isEnabled(), "fixed for both types, and said"
+    # One type again: its own map, one scale.
+    viewer.run("traces.sensors", ch_type="grad")
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "field" and canvas.scale is not None
+                    and canvas.scale.kind == "grad", timeout=20_000)
+    assert len(canvas.scales) <= 1
+
+
+def test_the_participants_mri_is_offered_only_with_a_gpu(qtbot, placed):
+    """The T1w in 3-D (round 3, request 6) is drawn on the graphics card:
+    without one the menu offers coregistration only where a recording has
+    its fiducials, and never the T1w's display (checked on a GPU in
+    ``test_meeg3d_gpu.py``, its lookup in ``test_coreg_dialog.py``)."""
+    viewer = _loaded(qtbot, placed)
+    panel = viewer.presenter.sensor_panel
+    viewer.run("traces.sensors", value=True)
+    viewer.qstore.flush()
+    _map_shown(qtbot, viewer)
+    panel._fill_display_menu()
+    titles = _menu_titles(panel.display_menu)
+    assert "T1w: skin" not in titles and "Cut away" not in titles
+    assert viewer.scene.traces.sensor_view.mri == "skin", "the default, for a GPU"

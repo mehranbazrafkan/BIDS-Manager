@@ -253,3 +253,117 @@ def test_mne_bids_reads_the_saved_landmarks_as_our_transform(tmp_path) -> None:
     to_scanner = image.affine @ np.linalg.inv(image.header.get_vox2ras_tkr())
     to_scanner[:3, 3] /= 1000.0
     assert np.allclose(to_scanner @ theirs["trans"], trans, atol=1e-4)
+
+
+# -- the T1w in 3-D (round 3, request 6) -----------------------------------------------
+
+
+def test_a_volume_is_ready_to_draw() -> None:
+    data, affine = _head_volume(voxel=2.0)          # 130 a side
+    volume = coreg.prepare_volume(data, affine, threshold=50.0)
+    assert volume.data.dtype == np.uint8 and volume.data.shape == data.shape
+    np.testing.assert_allclose(volume.affine, affine)
+    assert volume.iso == pytest.approx(50.0 / volume.top)
+    # Over VOLUME_MAX a side: halved, the affine following (the first
+    # voxel stays where it was, each voxel twice the size).
+    big = np.zeros((300, 120, 80), np.float32)
+    big[100:200, 40:80, 20:60] = 100.0
+    halved = coreg.prepare_volume(big, np.eye(4), threshold=50.0)
+    assert halved.data.shape == (150, 60, 40)
+    np.testing.assert_allclose(halved.affine[:3, :3], np.eye(3) * 2.0)
+    np.testing.assert_allclose(halved.affine[:3, 3], 0.0)
+    # With a brain mask: only the brain kept.
+    mask = np.zeros(data.shape, bool)
+    mask[50:80, 50:80, 50:80] = True
+    brain = coreg.prepare_volume(data, affine, threshold=50.0, brain=mask)
+    assert not brain.data[~mask].any() and brain.data[mask].any()
+
+
+def test_the_volumes_texture_and_corners_agree() -> None:
+    data, affine = _head_volume(voxel=2.0)
+    volume = coreg.prepare_volume(data, affine, threshold=50.0)
+    to_scanner = np.eye(4)
+    to_scanner[:3, :3] = coreg._rotation(np.radians([10.0, 0.0, -20.0]))
+    to_scanner[:3, 3] = [0.01, -0.02, 0.03]
+    to_tex = coreg.texture_matrix(volume, to_scanner)
+    size = np.array(data.shape, float)
+    # A voxel's centre (scanner mm) seen from the frame drawn lands at the
+    # middle of its texel.
+    ijk = np.array([[0, 0, 0], [7, 30, 99], [129, 129, 129]], float)
+    scanner_m = (ijk @ affine[:3, :3].T + affine[:3, 3]) / 1000.0
+    drawn = coreg.apply(np.linalg.inv(to_scanner), scanner_m)
+    np.testing.assert_allclose(coreg.apply(to_tex, drawn), (ijk + 0.5) / size, atol=1e-9)
+    # The corners are the texture's 0 and 1.
+    corners = coreg.apply(to_tex, coreg.volume_corners(volume, to_scanner))
+    np.testing.assert_allclose(np.sort(np.unique(np.round(corners, 9))), [0.0, 1.0])
+
+
+def test_a_ray_finds_the_skin() -> None:
+    data, affine = _head_volume(voxel=2.0)
+    volume = coreg.prepare_volume(data, affine, threshold=50.0)
+    to_tex = coreg.texture_matrix(volume, np.eye(4))
+    centre = CENTRE / 1000.0
+    for direction in ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.3, 0.4, 0.86]):
+        d = np.asarray(direction) / np.linalg.norm(direction)
+        origin = centre + d * 0.2                     # 20 cm out, looking in
+        hit = coreg.march(volume, to_tex, origin, -d)
+        assert hit is not None
+        surface = _on_ellipsoid(d[None])[0] / 1000.0
+        assert np.linalg.norm(hit - surface) < 0.003, "within a voxel and a half"
+    assert coreg.march(volume, to_tex, centre + [0.3, 0.0, 0.0], [1.0, 0.0, 0.0]) is None, \
+        "a ray that misses the head"
+
+
+class _Info(dict):
+    """What ``space_transform`` reads of an MNE ``Info``."""
+
+
+def test_a_t1w_in_the_recordings_space() -> None:
+    turn = np.eye(4)
+    turn[:3, :3] = coreg._rotation(np.radians([0.0, 0.0, 90.0]))
+    turn[:3, 3] = [0.0, 0.002, 0.0]
+    ctf = _Info(ctf_head_t={"trans": turn})            # MNE: CTF frame to head
+    meg = {"MEGCoordinateSystem": "CTF"}
+    got = coreg.space_transform(Path("sub-01_space-CTF_T1w.nii"), meg, ctf)
+    np.testing.assert_allclose(got, np.linalg.inv(turn)), "head frame to CTF"
+    np.testing.assert_allclose(
+        coreg.space_transform(Path("sub-01_space-ElektaNeuromag_T1w.nii.gz"),
+                              {"MEGCoordinateSystem": "ElektaNeuromag"}, _Info()), np.eye(4))
+    np.testing.assert_allclose(
+        coreg.space_transform(Path("sub-01_space-CapTrak_T1w.nii.gz"),
+                              {"EEGCoordinateSystem": "CapTrak"}, _Info()), np.eye(4))
+    assert coreg.space_transform(Path("sub-01_space-CTF_T1w.nii"),
+                                 {"MEGCoordinateSystem": "ElektaNeuromag"}, ctf) is None, \
+        "another system's space"
+    assert coreg.space_transform(Path("sub-01_T1w.nii"), meg, ctf) is None, "no space"
+    assert coreg.space_transform(Path("sub-01_space-CTF_T1w.nii"), meg, _Info()) is None, \
+        "a CTF space without the recording's CTF transform"
+    assert coreg.space_transform(Path("sub-01_space-KitYokogawa_T1w.nii"),
+                                 {"MEGCoordinateSystem": "KitYokogawa"}, ctf) is None
+
+
+def test_how_a_coregistration_is_recorded(tmp_path) -> None:
+    root = tmp_path / "ds"
+    anat, meg = root / "sub-01" / "anat", root / "sub-01" / "meg"
+    anat.mkdir(parents=True)
+    meg.mkdir(parents=True)
+    recording = meg / "sub-01_task-rest_meg.fif"
+    recording.write_bytes(b"")
+    info = _Info()
+    assert coreg.recorded_placement(recording, root, info) == (None, "", None)
+    t1w = anat / "sub-01_T1w.nii.gz"
+    t1w.write_bytes(b"")
+    assert coreg.recorded_placement(recording, root, info) == (t1w, "", None)
+    (anat / "sub-01_T1w.json").write_text(json.dumps(
+        {"AnatomicalLandmarkCoordinates": {"NAS": [1, 2, 3], "LPA": [1, 2, 3],
+                                           "RPA": [1, 2, 3]}}))
+    assert coreg.recorded_placement(recording, root, info) == (t1w, "landmarks", None)
+    space = anat / "sub-01_space-ElektaNeuromag_T1w.nii.gz"
+    space.write_bytes(b"")
+    (meg / "sub-01_coordsystem.json").write_text(json.dumps(
+        {"MEGCoordinateSystem": "ElektaNeuromag",
+         "IntendedFor": "bids::sub-01/anat/sub-01_space-ElektaNeuromag_T1w.nii.gz"}))
+    found, how, trans = coreg.recorded_placement(recording, root, info)
+    assert (found, how) == (space, "space")
+    np.testing.assert_allclose(trans, np.eye(4))
+

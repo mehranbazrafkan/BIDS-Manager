@@ -54,6 +54,8 @@ class Points:
     positions: np.ndarray                      # (n, 3) m
     names: tuple[str, ...] = ()
     radius: float = 0.004                      # m
+    #: Per point, the channel type it is (sensors drawn as dots).
+    kinds: tuple[str, ...] = ()
 
 
 def _no_points(radius: float = 0.004) -> Points:
@@ -122,6 +124,12 @@ class Scene3D:
         return tuple(self.sensors.names) + tuple(self.tiles.names)
 
     @property
+    def item_kinds(self) -> tuple[str, ...]:
+        """The channel type of each of :attr:`items`."""
+        spheres = tuple(self.sensors.kinds) or (self.kind,) * len(self.sensors.names)
+        return spheres + tuple(self.tiles.kinds)
+
+    @property
     def item_positions(self) -> np.ndarray:
         return np.vstack([self.sensors.positions.reshape(-1, 3),
                           self.tiles.centres.reshape(-1, 3)])
@@ -155,14 +163,23 @@ def location_spacing(positions) -> float:
     return float(np.median(d[:, 1])) or 0.03
 
 
-def build_scene(geometry, kind: str, *, all_meg: bool = True) -> Scene3D:
-    """The scene of ``kind``'s sensors (mag, grad, eeg) in ``geometry``.
-    MEG: with ``all_meg`` every MEG coil is drawn (the other type's are
-    coloured neutral by the view), else only ``kind``'s."""
+#: How MEG sensors are drawn: ``tiles`` (each location's magnetometer a
+#: square crossed by its two gradiometers' bars, the coils' own shapes as MNE
+#: draws them), ``squares`` (each coil its own square, a location's two
+#: gradiometers side by side above its magnetometer, as the Neuromag layout
+#: draws them), ``dots`` (one sphere per coil, as Brainstorm does).
+STYLES = ("tiles", "squares", "dots")
+
+
+def build_scene(geometry, kind: str, *, style: str = "tiles") -> Scene3D:
+    """The scene of ``kind``'s sensors in ``geometry``: ``mag``, ``grad``,
+    ``eeg``, or ``meg`` (every MEG coil: magnetometers and gradiometers),
+    MEG coils drawn in ``style`` (:data:`STYLES`); EEG electrodes are always
+    spheres."""
     from .data.sensors import _sphere_centre
 
-    meg = kind in ("mag", "grad")
-    kinds = ("mag", "grad") if (meg and all_meg) else (kind,)
+    meg = kind in ("mag", "grad", "meg")
+    kinds = ("mag", "grad") if kind == "meg" else (kind,)
     chosen = [s for s in geometry.sensors if s.kind in kinds
               and np.all(np.isfinite(s.position))]
     head = np.asarray(geometry.head_points, dtype=float).reshape(-1, 3)
@@ -171,23 +188,42 @@ def build_scene(geometry, kind: str, *, all_meg: bool = True) -> Scene3D:
     coils = np.asarray(geometry.head_coils, dtype=float).reshape(-1, 3)
 
     spacing = location_spacing([s.position for s in chosen]) if chosen else 0.03
-    sphere_names, sphere_pos = [], []
     tiles = _no_tiles()
-    if meg:
-        middle = _sphere_centre(np.asarray([s.position for s in chosen])) if chosen \
-            else np.zeros(3)
-        framed = [s for s in chosen if np.any(s.ex) and np.any(s.ey)]
-        tiles = _coil_tiles(framed, spacing, middle)
-        for s in chosen:
-            if not (np.any(s.ex) and np.any(s.ey)):
-                sphere_names.append(s.name)
-                sphere_pos.append(np.asarray(s.position, dtype=float))
+    sphere_names, sphere_pos, sphere_kinds = [], [], []
+    radius = 0.004 if kind == "eeg" else 0.0045
+    if meg and chosen:
+        middle = _sphere_centre(np.asarray([s.position for s in chosen]))
+        if style == "tiles":
+            framed = [s for s in chosen if np.any(s.ex) and np.any(s.ey)]
+            tiles = _coil_tiles(framed, spacing, middle)
+            for s in chosen:
+                if not (np.any(s.ex) and np.any(s.ey)):
+                    sphere_names.append(s.name)
+                    sphere_pos.append(np.asarray(s.position, dtype=float))
+                    sphere_kinds.append(s.kind)
+        else:
+            placed = _arranged(chosen, spacing, middle)
+            if style == "squares":
+                tiles = Tiles(np.asarray([c for c, *_r in placed]),
+                              np.asarray([e1 * h for _c, e1, _e2, _n, h, _s in placed]),
+                              np.asarray([e2 * h for _c, _e1, e2, _n, h, _s in placed]),
+                              np.asarray([n * HALF_THICKNESS * spacing
+                                          for _c, _e1, _e2, n, _h, _s in placed]),
+                              tuple(s.name for *_r, s in placed),
+                              tuple(s.kind for *_r, s in placed))
+            else:
+                sphere_pos = [c for c, *_r in placed]
+                sphere_names = [s.name for *_r, s in placed]
+                sphere_kinds = [s.kind for *_r, s in placed]
+                radius = min(float(np.median([h for *_r, h, _s in placed])) * 0.85,
+                             0.16 * spacing)
     else:
         for s in chosen:
             sphere_names.append(s.name)
             sphere_pos.append(np.asarray(s.position, dtype=float))
+            sphere_kinds.append(s.kind)
     spheres = Points(np.asarray(sphere_pos, dtype=float).reshape(-1, 3), tuple(sphere_names),
-                     radius=0.004 if kind == "eeg" else 0.0045)
+                     radius=radius, kinds=tuple(sphere_kinds))
 
     helmet = None
     if meg and geometry.helmet_vertices is not None:
@@ -222,6 +258,62 @@ def build_scene(geometry, kind: str, *, all_meg: bool = True) -> Scene3D:
         coils=Points(coils, tuple(f"HPI coil {k + 1}" for k in range(len(coils))),
                      radius=0.003),
         helmet=helmet, head=head_mesh, centre=centre, extent=extent, spacing=spacing)
+
+
+def _frame(sensors, middle) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A location's own frame: the magnetometer's coil axes (else the first
+    framed coil's), else any frame about the outward direction; the normal
+    points away from the head."""
+    p = np.mean([s.position for s in sensors], axis=0)
+    framed = sorted((s for s in sensors if np.any(s.ex) and np.any(s.ey)),
+                    key=lambda s: s.kind != "mag")
+    if framed:
+        e1, e2 = np.asarray(framed[0].ex, float), np.asarray(framed[0].ey, float)
+        n = np.cross(e1, e2)
+    else:
+        n = p - middle
+        e1 = np.cross([0.0, 0.0, 1.0], n)
+        if np.linalg.norm(e1) < 1e-9:
+            e1 = np.array([1.0, 0.0, 0.0])
+        e2 = np.cross(n, e1)
+    n = n / (np.linalg.norm(n) or 1.0)
+    if np.dot(n, p - middle) < 0:
+        n = -n
+    e1 = e1 / (np.linalg.norm(e1) or 1.0)
+    e2 = np.cross(n, e1)
+    return e1, e2, n
+
+
+def _arranged(sensors, spacing: float, middle) -> list[tuple]:
+    """Each coil's place when a location's coils are drawn apart: per coil
+    ``(centre, e1, e2, normal, half side, sensor)``. A location holding two
+    gradiometers and a magnetometer puts the gradiometers side by side above
+    the magnetometer (the Neuromag layout's arrangement); two coils side by
+    side; one alone, larger."""
+    groups: dict = {}
+    for s in sensors:
+        key = s.group if s.group >= 0 else ("alone", s.name)
+        groups.setdefault(key, []).append(s)
+    d = float(spacing)
+    out = []
+    for members in groups.values():
+        members = sorted(members, key=lambda s: (s.kind != "grad", s.name))
+        e1, e2, n = _frame(members, middle)
+        p = np.mean([s.position for s in members], axis=0)
+        m = len(members)
+        if m == 1:
+            places, half = [(0.0, 0.0)], 0.30
+        elif m == 2:
+            places, half = [(-0.19, 0.0), (0.19, 0.0)], 0.16
+        elif m == 3:
+            places, half = [(-0.19, 0.17), (0.19, 0.17), (0.0, -0.19)], 0.15
+        else:
+            step = 0.8 / m
+            places, half = [((k - (m - 1) / 2.0) * step, 0.0) for k in range(m)], step * 0.42
+        for (a, b), s in zip(places, members):
+            centre = p + e1 * (a * d) + e2 * (b * d)
+            out.append((centre, e1, e2, n, half * d, s))
+    return out
 
 
 def _coil_tiles(sensors, spacing: float, middle) -> Tiles:
@@ -639,7 +731,7 @@ def pick_surface(mesh: Mesh, view, projection, width: int, height: int, x: float
 
 
 __all__ = ["Camera", "DRAG_DEGREES", "FOV", "FieldSpread", "MIN_FIT_POINTS", "Mesh", "PRESETS",
-           "Points",
+           "Points", "STYLES",
            "Scene3D", "Tiles", "build_scene", "cap_directions", "cap_mesh", "cap_triangles",
            "eye_position", "fit_head_surface", "head_surface", "location_spacing", "look_at",
            "perspective", "pick", "pick_item", "pick_surface", "pick_tiles", "project", "ray",

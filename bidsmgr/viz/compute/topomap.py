@@ -335,6 +335,179 @@ def compact_names(groups) -> list[str]:
     return out
 
 
+# -- sensor boxes and brain regions ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Box:
+    """A sensor location drawn as a box: its centre and side (head units)
+    and one cell per channel, ``(x0, y0, x1, y1)`` with +y the front."""
+
+    centre: tuple[float, float]
+    side: float
+    channels: tuple[str, ...]
+    cells: tuple[tuple[float, float, float, float], ...]
+
+
+#: A box's side as a share of the distance between near locations (the
+#: 15th percentile of each location's nearest: the median let the closer
+#: pairs of a Neuromag layout overlap).
+BOX_SHARE = 0.92
+BOX_PERCENTILE = 15
+
+
+def box_layout(groups, xy, side: Optional[float] = None) -> list[Box]:
+    """Boxes for sensor locations: ``groups`` the channel names at each
+    location (a Neuromag location: its two gradiometers, then its
+    magnetometer), ``xy`` their positions. One channel fills its box; two
+    share it side by side; three put the first two side by side above the
+    third, as the Neuromag layout draws a location."""
+    from scipy.spatial import cKDTree
+
+    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+    if side is None:
+        if len(xy) >= 2:
+            d, _ = cKDTree(xy).query(xy, k=2)
+            side = BOX_SHARE * float(np.percentile(d[:, 1], BOX_PERCENTILE))
+        else:
+            side = 0.2
+    xy = separate(xy, side * 1.06)
+    h = side / 2.0
+    out = []
+    for names, (x, y) in zip(groups, xy):
+        names = tuple(names)
+        x0, x1, y0, y1 = x - h, x + h, y - h, y + h
+        if len(names) == 1:
+            cells = ((x0, y0, x1, y1),)
+        elif len(names) == 2:
+            cells = ((x0, y0, x, y1), (x, y0, x1, y1))
+        elif len(names) == 3:
+            cells = ((x0, y, x, y1), (x, y, x1, y1), (x0, y0, x1, y))
+        else:
+            step = side / len(names)
+            cells = tuple((x0 + k * step, y0, x0 + (k + 1) * step, y1)
+                          for k in range(len(names)))
+        out.append(Box((float(x), float(y)), float(side), names, cells))
+    return out
+
+
+def separate(xy, side: float, rounds: int = 60) -> np.ndarray:
+    """Positions moved apart until no two squares of ``side`` about them
+    overlap: each overlapping pair pushed apart, half each, along the axis
+    it overlaps least, so the layout keeps its shape. Layouts place a few
+    locations closer than the rest (MNE's Vectorview: 9 pairs overlapped)."""
+    p = np.array(xy, dtype=float).reshape(-1, 2)
+    for _ in range(rounds):
+        moved = False
+        d = p[:, None, :] - p[None, :, :]
+        overlap = side - np.abs(d)
+        both = (overlap[..., 0] > 1e-9) & (overlap[..., 1] > 1e-9)
+        np.fill_diagonal(both, False)
+        if not both.any():
+            break
+        push = np.zeros_like(p)
+        for i, j in zip(*np.nonzero(np.triu(both))):
+            axis = int(np.argmin(overlap[i, j]))
+            sign = np.sign(d[i, j, axis]) or (1.0 if i < j else -1.0)
+            step = overlap[i, j, axis] / 2.0 + 1e-6
+            push[i, axis] += sign * step
+            push[j, axis] -= sign * step
+            moved = True
+        p += push
+        if not moved:
+            break
+    return p
+
+
+#: The brain regions sensors are grouped by, front to back.
+LOBES = ("frontal", "central", "temporal", "parietal", "occipital")
+#: MNE's Vectorview selections, as (side, lobe).
+_VECTORVIEW = {"Left-frontal": ("left", "frontal"), "Right-frontal": ("right", "frontal"),
+               "Left-temporal": ("left", "temporal"), "Right-temporal": ("right", "temporal"),
+               "Left-parietal": ("left", "parietal"), "Right-parietal": ("right", "parietal"),
+               "Left-occipital": ("left", "occipital"),
+               "Right-occipital": ("right", "occipital")}
+_CTF_SIDE = {"L": "left", "R": "right", "Z": "midline"}
+_CTF_LOBE = {"F": "frontal", "C": "central", "T": "temporal", "P": "parietal",
+             "O": "occipital"}
+
+
+def _ten_twenty(name: str) -> Optional[tuple[str, str]]:
+    """An EEG name of the 10-20/10-10/10-05 systems as (side, lobe)."""
+    import re
+
+    m = re.match(r"^(Fp|AF|FC|FT|TP|CP|PO|F|C|T|P|O|I|N)(z|\d+)?h?$", name.strip(),
+                 re.IGNORECASE)
+    if not m:
+        return None
+    letters, number = m.group(1).upper(), (m.group(2) or "").lower()
+    lobe = {"FP": "frontal", "AF": "frontal", "F": "frontal", "N": "frontal",
+            "FC": "central", "C": "central",
+            "FT": "temporal", "T": "temporal", "TP": "temporal",
+            "CP": "parietal", "P": "parietal",
+            "PO": "occipital", "O": "occipital", "I": "occipital"}[letters]
+    if number in ("", "z"):
+        side = "midline"
+    else:
+        side = "left" if int(number) % 2 else "right"
+    return side, lobe
+
+
+def _by_position(x: float, y: float) -> tuple[str, str]:
+    """A region from a 2-D position (head units, +y front, +x right): the
+    fallback for a system whose names say nothing."""
+    side = "midline" if abs(x) < 0.12 else ("left" if x < 0 else "right")
+    if y > 0.35:
+        lobe = "frontal"
+    elif y < -0.5:
+        lobe = "occipital"
+    elif abs(x) > 0.6:
+        lobe = "temporal"
+    elif y > -0.05:
+        lobe = "central"
+    else:
+        lobe = "parietal"
+    return side, lobe
+
+
+def brain_regions(names, xy=None, info=None) -> dict[str, tuple[str, str]]:
+    """Each channel's brain region as ``(side, lobe)``: a Neuromag channel by
+    MNE's Vectorview selections, a CTF channel by its name (``MLF`` left
+    frontal, ``MZC`` midline central), an EEG electrode by its 10-20 name,
+    anything else by its position (``xy``)."""
+    names = list(names)
+    out: dict[str, tuple[str, str]] = {}
+    if info is not None:
+        try:
+            import mne
+
+            for selection, region in _VECTORVIEW.items():
+                for n in mne.read_vectorview_selection(selection, info=info):
+                    if n in names and n not in out:
+                        out[n] = region
+        except Exception:  # noqa: BLE001 - not a Vectorview/TRIUX recording
+            pass
+    import re
+
+    for k, n in enumerate(names):
+        if n in out:
+            continue
+        ctf = re.match(r"^M([LRZ])([FCTPO])", n)
+        if ctf:
+            out[n] = (_CTF_SIDE[ctf.group(1)], _CTF_LOBE[ctf.group(2)])
+            continue
+        ten = _ten_twenty(n.split()[-1] if n.split() else n)
+        if ten is not None:
+            out[n] = ten
+        elif xy is not None and k < len(xy):
+            out[n] = _by_position(float(xy[k][0]), float(xy[k][1]))
+    return out
+
+
+def region_title(side: str, lobe: str) -> str:
+    return lobe.capitalize() if side == "midline" else f"{side.capitalize()} {lobe}"
+
+
 def contour_segments(image, levels) -> list[np.ndarray]:
     """Contour lines of ``image`` (NaN outside the map) at each of
     ``levels``: per level a ``(k, 4)`` array of segments ``u0, v0, u1, v1``
@@ -411,7 +584,8 @@ def value_range(values) -> Optional[tuple[float, float]]:
     return lo, hi
 
 
-__all__ = ["BY_KEY", "EXTENT", "GRID", "GROUPS", "HULL_MARGIN", "MEASURES", "MEASURE_KEYS",
+__all__ = ["BOX_SHARE", "BY_KEY", "Box", "EXTENT", "GRID", "GROUPS", "LOBES", "HULL_MARGIN", "MEASURES", "MEASURE_KEYS",
            "Measure", "SIGNAL", "SIGNAL_UNIT", "TopoGrid", "boundary_for", "build_grid",
            "circle", "combine_pairs", "compact_names", "contour_segments", "gradiometer_pairs",
-           "hull", "inside_polygon", "measure_values", "symmetric_range", "value_range"]
+           "box_layout", "brain_regions", "hull", "inside_polygon", "measure_values",
+           "region_title", "separate", "symmetric_range", "value_range"]
