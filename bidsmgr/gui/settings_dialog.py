@@ -1760,6 +1760,66 @@ class SettingsDialog(QDialog):
         python_row.addWidget(python_btn, 0)
         form.addRow("Python:", python_row)
 
+        # -- which backend writes the answers -------------------------
+        self._ai_provider = _ScrollSafeComboBox()
+        self._ai_provider.addItem(
+            "Local model (runs on this machine)", "local",
+        )
+        self._ai_provider.addItem(
+            "OpenAI-compatible API", "openai",
+        )
+        self._ai_provider.setToolTip(
+            "Where the answer is generated.\n\n"
+            "Local runs the selected Hugging Face checkpoint inside the "
+            "AI agent, so nothing leaves your machine.\n\n"
+            "OpenAI-compatible sends both the evidence summary and the "
+            "final answer to an API that implements the standard "
+            "/chat/completions route: OpenAI itself, Ollama, LM Studio, "
+            "vLLM, llama.cpp's server and similar services."
+        )
+        self._ai_provider.currentIndexChanged.connect(
+            self._on_ai_provider_changed
+        )
+        form.addRow("Provider:", self._ai_provider)
+
+        # API settings live together and are shown only for a remote
+        # provider, so the local model controls below keep their meaning.
+        self._ai_api_box = QWidget()
+        api_form = QFormLayout(self._ai_api_box)
+        api_form.setContentsMargins(0, 0, 0, 0)
+        api_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self._ai_api_base = QLineEdit()
+        self._ai_api_base.setPlaceholderText("https://api.openai.com/v1")
+        self._ai_api_base.setToolTip(
+            "The root URL of the OpenAI-compatible API, normally ending "
+            "in /v1.\n\n"
+            "For a local Ollama server this is usually "
+            "http://127.0.0.1:11434/v1; for LM Studio it is usually "
+            "http://127.0.0.1:1234/v1."
+        )
+        api_form.addRow("Base URL:", self._ai_api_base)
+        self._ai_api_key = QLineEdit()
+        self._ai_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ai_api_key.setPlaceholderText("Not needed by a local server")
+        self._ai_api_key.setToolTip(
+            "Bearer token sent with every request.\n\n"
+            "Leave empty for a local server that does not require one. "
+            "The key is stored by the agent in its own config.json and is "
+            "never shown back in this window."
+        )
+        api_form.addRow("API key:", self._ai_api_key)
+        self._ai_api_model = QLineEdit()
+        self._ai_api_model.setPlaceholderText("gpt-4o-mini")
+        self._ai_api_model.setToolTip(
+            "The model id the endpoint expects, for example gpt-4o-mini "
+            "at OpenAI or qwen2.5:7b at a local Ollama server.\n\n"
+            "The same model writes the evidence summary and the final "
+            "answer."
+        )
+        api_form.addRow("API model:", self._ai_api_model)
+        self._ai_api_box.setVisible(False)
+        form.addRow(self._ai_api_box)
+
         # -- which model ----------------------------------------------
         model_row = QHBoxLayout()
         model_row.setSpacing(8)
@@ -2757,7 +2817,15 @@ class SettingsDialog(QDialog):
             llm = cfg.get("llm") if isinstance(cfg, dict) else {}
             if not isinstance(llm, dict):
                 llm = {}
-            current = str(llm.get("model_name") or "").strip()
+            current = str(
+                llm.get("active_model")
+                or (
+                    llm.get("api_model")
+                    if str(llm.get("provider") or "") == "openai"
+                    else llm.get("model_name")
+                )
+                or ""
+            ).strip()
         except (AgentError, AttributeError, TypeError):
             current = ""
 
@@ -2946,6 +3014,23 @@ class SettingsDialog(QDialog):
         the other four right, and a missing one should leave the widget
         as the user set it.
         """
+        provider = str(llm.get("provider") or "").strip().lower()
+        if provider in ("local", "openai", "openai-compatible"):
+            index = self._ai_provider.findData(
+                "openai" if provider in ("openai", "openai-compatible")
+                else "local"
+            )
+            if index >= 0:
+                self._ai_provider.setCurrentIndex(index)
+                self._on_ai_provider_changed()
+
+        api_base = str(llm.get("api_base_url") or "").strip()
+        if api_base:
+            self._ai_api_base.setText(api_base)
+        api_model = str(llm.get("api_model") or "").strip()
+        if api_model:
+            self._ai_api_model.setText(api_model)
+
         try:
             tokens = int(llm["max_new_tokens"])
         except (KeyError, TypeError, ValueError):
@@ -2988,6 +3073,26 @@ class SettingsDialog(QDialog):
     def _on_ai_model_picked(self, _index: int) -> None:
         """Remember that the model choice came from the user."""
         self._ai_model_picked = True
+
+    def _on_ai_provider_changed(self, _index: int = -1) -> None:
+        """Show the fields the selected provider actually uses.
+
+        The local controls stay in place but are disabled for a remote
+        provider: the download button, model list, device and thinking
+        switch describe a checkpoint that will not be loaded.  The API
+        box is hidden in the other direction, so a local user is not
+        asked to fill in a URL.
+        """
+        remote = (self._ai_provider.currentData() or "local") == "openai"
+        if hasattr(self, "_ai_api_box"):
+            self._ai_api_box.setVisible(remote)
+        for name in (
+            "_ai_model", "_ai_download_btn", "_ai_models_dir",
+            "_ai_device", "_ai_hardware", "_ai_think",
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(not remote)
 
     def _reset_ai_system_prompt(self) -> None:
         """Put the latest built-in prompt back in the editor."""
@@ -3140,6 +3245,13 @@ class SettingsDialog(QDialog):
         self._ai_enabled.setChecked(s.ai_enabled)
         self._ai_timeout.setValue(max(5, int(s.ai_timeout)))
         self._ai_python.setText(s.ai_python)
+        self._ai_provider.setCurrentIndex(
+            max(0, self._ai_provider.findData(s.ai_provider))
+        )
+        self._ai_api_base.setText(s.ai_api_base_url)
+        self._ai_api_key.setText(s.ai_api_key)
+        self._ai_api_model.setText(s.ai_api_model)
+        self._on_ai_provider_changed()
         self._set_agent_model(s.ai_model)
         self._ai_model_picked = False
         # The boxes show the folder in force, not an empty box with the
@@ -3304,6 +3416,13 @@ class SettingsDialog(QDialog):
         # agent itself, so the only address worth trusting is the one it
         # just bound, and a saved URL is a stale one by construction.
         s.ai_python = self._ai_python.text().strip()
+        s.ai_provider = self._ai_provider.currentData() or "local"
+        s.ai_api_base_url = (
+            self._ai_api_base.text().strip()
+            or "https://api.openai.com/v1"
+        )
+        s.ai_api_key = self._ai_api_key.text().strip()
+        s.ai_api_model = self._ai_api_model.text().strip()
         if self._ai_model_picked:
             s.ai_model = (self._ai_model.currentData() or "").strip()
         s.ai_models_dir = self._stored_folder(

@@ -1687,6 +1687,78 @@ class TestSettings:
         assert after.ai_include_dataset_structure is False
         assert after.ai_include_file_content is False
 
+    def test_the_provider_and_its_api_knobs_survive_a_round_trip(self, qtbot):
+        """A remote provider is a stored choice, not a per-session flag."""
+        from bidsmgr.gui.settings_dialog import SettingsDialog
+
+        s = AppSettings()
+        s.ai_enabled = False
+        s.ai_provider = "openai"
+        s.ai_api_base_url = "http://127.0.0.1:11434/v1"
+        s.ai_api_key = "sk-test"
+        s.ai_api_model = "qwen2.5:7b"
+        dialog = SettingsDialog(s)
+        qtbot.addWidget(dialog)
+
+        assert dialog._ai_provider.currentData() == "openai"
+        assert dialog._ai_api_base.text() == "http://127.0.0.1:11434/v1"
+        assert dialog._ai_api_key.text() == "sk-test"
+        assert dialog._ai_api_model.text() == "qwen2.5:7b"
+        # The local-only controls are present but inactive.
+        assert not dialog._ai_api_box.isHidden()
+        assert not dialog._ai_model.isEnabled()
+        assert not dialog._ai_download_btn.isEnabled()
+
+        dialog._ai_api_model.setText("gpt-4o-mini")
+        dialog._on_save()
+
+        after = AppSettings.load()
+        assert after.ai_provider == "openai"
+        assert after.ai_api_base_url == "http://127.0.0.1:11434/v1"
+        assert after.ai_api_key == "sk-test"
+        assert after.ai_api_model == "gpt-4o-mini"
+
+    def test_switching_back_to_local_restores_the_local_controls(self, qtbot):
+        from bidsmgr.gui.settings_dialog import SettingsDialog
+
+        s = AppSettings()
+        s.ai_enabled = False
+        s.ai_provider = "openai"
+        dialog = SettingsDialog(s)
+        qtbot.addWidget(dialog)
+
+        dialog._ai_provider.setCurrentIndex(
+            dialog._ai_provider.findData("local")
+        )
+
+        assert dialog._ai_api_box.isHidden()
+        assert dialog._ai_model.isEnabled()
+        assert dialog._ai_download_btn.isEnabled()
+
+    def test_the_config_payload_names_only_the_selected_provider(self):
+        """The agent must not receive a stale local model while it is
+        pointed at a remote API, or vice versa."""
+        s = AppSettings()
+        s.ai_provider = "openai"
+        s.ai_api_base_url = "https://api.example.test/v1"
+        s.ai_api_key = "sk-live"
+        s.ai_api_model = "answer-model"
+        s.ai_model = "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+
+        payload = ai_explainer.llm_config_payload(s)
+
+        assert payload["provider"] == "openai"
+        assert payload["api_base_url"] == "https://api.example.test/v1"
+        assert payload["api_key"] == "sk-live"
+        assert payload["api_model"] == "answer-model"
+        assert "model_name" not in payload
+
+        s.ai_provider = "local"
+        payload = ai_explainer.llm_config_payload(s)
+        assert payload["provider"] == "local"
+        assert payload["model_name"] == "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+        assert "api_key" not in payload
+
     def test_a_model_the_user_picks_is_saved(self, qtbot):
         """The read-back selection is not a choice; an activated row is."""
         from bidsmgr.gui.settings_dialog import SettingsDialog

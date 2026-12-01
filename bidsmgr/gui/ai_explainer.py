@@ -1209,7 +1209,12 @@ def llm_config_payload(settings: Any) -> dict:
     names a pre-quantized checkpoint, and a stale value from the old Memory
     dropdown must not make the agent quantize that checkpoint again.
     """
+    provider = str(getattr(settings, "ai_provider", "local") or "local").strip().lower()
+    if provider not in ("local", "openai", "openai-compatible"):
+        provider = "local"
     payload: dict[str, Any] = {
+        "provider": "openai" if provider in ("openai", "openai-compatible")
+        else "local",
         "max_new_tokens": int(settings.ai_max_new_tokens),
         "temperature": float(settings.ai_temperature),
         "enable_thinking": bool(settings.ai_enable_thinking),
@@ -1229,9 +1234,24 @@ def llm_config_payload(settings: Any) -> dict:
             getattr(settings, "ai_include_file_content", True)
         ),
     }
-    model = str(getattr(settings, "ai_model", "") or "").strip()
-    if model:
-        payload["model_name"] = model
+    if payload["provider"] == "openai":
+        payload["api_base_url"] = str(
+            getattr(settings, "ai_api_base_url", "")
+            or "https://api.openai.com/v1"
+        ).strip()
+        payload["api_key"] = str(
+            getattr(settings, "ai_api_key", "") or ""
+        ).strip()
+        payload["api_model"] = str(
+            getattr(settings, "ai_api_model", "") or ""
+        ).strip()
+        payload["api_timeout"] = float(
+            getattr(settings, "ai_timeout", 120) or 120
+        )
+    else:
+        model = str(getattr(settings, "ai_model", "") or "").strip()
+        if model:
+            payload["model_name"] = model
     return payload
 
 

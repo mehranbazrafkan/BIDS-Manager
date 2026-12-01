@@ -132,7 +132,11 @@ KEYS = {
     # is deliberately NOT one of these: the app starts the service, so it
     # already knows where it is.
     "ai_python":        "ai/python",         # "" = auto-detect an interpreter
-    "ai_model":         "ai/model",          # "" = whatever the agent runs
+    "ai_provider":      "ai/provider",       # local | openai
+    "ai_api_base_url":  "ai/api_base_url",   # OpenAI-compatible root URL
+    "ai_api_key":       "ai/api_key",        # bearer token; empty = none
+    "ai_api_model":     "ai/api_model",      # model id at that endpoint
+    "ai_model":         "ai/model",          # local model repo; "" = agent's own
     "ai_models_dir":    "ai/models_dir",     # "" = per-user application data folder
     "ai_chat_log_dir":  "ai/chat_log_dir",   # "" = application data + /chat-logs
     "ai_max_new_tokens": "ai/max_new_tokens",
@@ -149,6 +153,10 @@ KEYS = {
 # rejects anything else before it can reach the model) and the Settings
 # combos (which must offer exactly what the loader accepts).
 AI_DEVICE_MAPS = ("auto", "cpu", "cuda", "mps")
+#: Answer-generation backends offered by Settings.  ``local`` runs the
+#: selected Hugging Face checkpoint in the agent process; ``openai`` sends
+#: both planner stages to an OpenAI-compatible ``/chat/completions`` API.
+AI_PROVIDERS = ("local", "openai")
 #: Kept for reading settings written by older builds. The Settings tab no
 #: longer exposes it: quantization now comes from the selected model, and
 #: the app sends ``"none"`` so a stale value cannot quantize twice.
@@ -399,7 +407,15 @@ class AppSettings:
     # laya. The venv BIDS Manager installs into normally cannot.
     ai_python: str = ""
     # LLM settings, pushed to the agent over PUT /config once it is up.
-    # Empty model = leave whatever the agent's own config.json says.
+    # The provider decides which model field below is meaningful: ``local``
+    # uses ``ai_model`` (a Hugging Face repository) through transformers;
+    # ``openai`` uses ``ai_api_model`` at ``ai_api_base_url`` for both the
+    # summarization and final-answer stages.
+    ai_provider: str = "local"
+    ai_api_base_url: str = "https://api.openai.com/v1"
+    ai_api_key: str = ""
+    ai_api_model: str = ""
+    # Local model. Empty = leave whatever the agent's own config.json says.
     ai_model: str = ""
     # Where downloaded models live. "" means the per-user application
     # data folder (QStandardPaths.AppLocalDataLocation + /models), which
@@ -736,6 +752,22 @@ class AppSettings:
         if out.ai_timeout < 5:
             out.ai_timeout = 120
         out.ai_python = _as_str(s.value(KEYS["ai_python"]), out.ai_python).strip()
+        provider = _as_str(
+            s.value(KEYS["ai_provider"]), out.ai_provider,
+        ).strip().lower()
+        out.ai_provider = provider if provider in AI_PROVIDERS else "local"
+        out.ai_api_base_url = (
+            _as_str(
+                s.value(KEYS["ai_api_base_url"]), out.ai_api_base_url,
+            ).strip()
+            or out.ai_api_base_url
+        )
+        out.ai_api_key = _as_str(
+            s.value(KEYS["ai_api_key"]), out.ai_api_key,
+        ).strip()
+        out.ai_api_model = _as_str(
+            s.value(KEYS["ai_api_model"]), out.ai_api_model,
+        ).strip()
         out.ai_model = _as_str(s.value(KEYS["ai_model"]), out.ai_model).strip()
         out.ai_models_dir = _as_str(
             s.value(KEYS["ai_models_dir"]), out.ai_models_dir,
@@ -906,6 +938,10 @@ class AppSettings:
         s.setValue(KEYS["ai_base_url"], self.ai_base_url)
         s.setValue(KEYS["ai_timeout"], int(self.ai_timeout))
         s.setValue(KEYS["ai_python"], self.ai_python)
+        s.setValue(KEYS["ai_provider"], self.ai_provider)
+        s.setValue(KEYS["ai_api_base_url"], self.ai_api_base_url)
+        s.setValue(KEYS["ai_api_key"], self.ai_api_key)
+        s.setValue(KEYS["ai_api_model"], self.ai_api_model)
         s.setValue(KEYS["ai_model"], self.ai_model)
         s.setValue(KEYS["ai_models_dir"], self.ai_models_dir)
         s.setValue(KEYS["ai_chat_log_dir"], self.ai_chat_log_dir)
