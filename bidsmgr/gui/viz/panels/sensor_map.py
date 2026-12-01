@@ -478,12 +478,18 @@ class SensorMapPanel(QWidget):
         self._layouts_of = None
         self._page = None
         self._page_key = None
+        self._page_kind = None
         self._wanted_key = None
         self._generation = 0
         self.ctx.jobs.done.connect(self._on_job_done)
         self.ctx.jobs.failed.connect(self._on_job_failed)
-        connect_while_alive(self.ctx.theme_hub.changed, self,
-                            lambda w, _t: w.canvas.refresh_theme())
+        # A theme change recolours both views: the diverging table's middle
+        # is the theme's card colour, the head points its dim colour.
+        connect_while_alive(self.ctx.theme_hub.changed, self, lambda w, _t: w._retheme())
+
+    def _retheme(self) -> None:
+        self.canvas.refresh_theme()
+        self.refresh()
 
     # -- what is placed ------------------------------------------------------
 
@@ -495,6 +501,7 @@ class SensorMapPanel(QWidget):
             self._layouts = SensorLayouts(src)
             self._layouts_of = src
             self._page = self._page_key = self._wanted_key = None
+            self._page_kind = None
             self._scenes = {}
         return self._layouts
 
@@ -684,7 +691,10 @@ class SensorMapPanel(QWidget):
                 self._generation += 1
                 self.ctx.jobs.start("sensors", self._generation, page_signal, src, indices,
                                     t0, t1, spec)
-            if self._page is None:
+            # Within one type the last page's map stays until the new one is
+            # read (no flicker while scrolling); another type's map under
+            # this type's sensors would be wrong, so that says it is reading.
+            if self._page is None or self._page_kind != kind:
                 self.canvas.set_message("Reading the page...")
             return
         # The cursor when it is on this page, else the page's middle: a
@@ -716,6 +726,7 @@ class SensorMapPanel(QWidget):
             return
         self._page = result
         self._page_key = self._wanted_key
+        self._page_kind = self._wanted_key[1] if self._wanted_key else None
         if result is None:
             self.canvas.set_message("Nothing to read on this page.")
             return

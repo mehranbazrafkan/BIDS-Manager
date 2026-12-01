@@ -180,6 +180,46 @@ def test_remembered_for_the_next_recording(qtbot, placed, tmp_path):
     _map_shown(qtbot, again)
 
 
+@pytest.fixture
+def meg_and_eeg(tmp_path) -> Path:
+    """12 magnetometers on a sphere (head frame) and 19 EEG electrodes."""
+    rng = np.random.default_rng(1)
+    names = [f"MAG{k:03d}" for k in range(12)] + NAMES
+    info = mne.create_info(names, SFREQ, ["mag"] * 12 + ["eeg"] * len(NAMES), verbose=False)
+    info.set_montage("standard_1020", on_missing="ignore")
+    with info._unlock():
+        for k in range(12):
+            theta, phi = np.deg2rad(20 + 40 * (k % 3) / 2), 2 * np.pi * k / 12
+            d = np.array([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi),
+                          np.cos(theta)])
+            info["chs"][k]["loc"][:3] = 0.12 * d
+            info["chs"][k]["loc"][9:12] = d
+        info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
+    n = int(30 * SFREQ)
+    data = rng.normal(0, 1, (len(names), n)) * np.r_[np.full(12, 2e-13), np.full(19, 1e-5)][:, None]
+    path = tmp_path / "sub-04_task-rest_meg.fif"
+    mne.io.RawArray(data, info, verbose=False).save(str(path), verbose=False)
+    return path
+
+
+def test_another_type_never_shows_the_last_types_map(qtbot, meg_and_eeg):
+    viewer = _loaded(qtbot, meg_and_eeg)
+    p = viewer.presenter
+    viewer.run("traces.sensors", value=True, ch_type="mag")
+    viewer.qstore.flush()
+    canvas = _map_shown(qtbot, viewer)
+    assert len(canvas.pairs) == 12 and "MEG mag" in canvas.caption
+    combo = p.sensor_panel.type_combo
+    assert [combo.itemData(i) for i in range(combo.count())] == ["mag", "eeg"]
+    viewer.run("traces.sensors", ch_type="eeg")
+    viewer.qstore.flush()
+    assert canvas.message == "Reading the page..." or "EEG" in canvas.caption, \
+        "while EEG is read, never the magnetometers' map under the electrodes"
+    qtbot.waitUntil(lambda: canvas._image is not None and "EEG" in canvas.caption,
+                    timeout=20_000)
+    assert len(canvas.pairs) == len(NAMES) == canvas.values.size
+
+
 def test_without_a_gpu_the_map_stays_2d(qtbot, placed):
     """The offscreen test platform has no OpenGL: no 3-D view is made, none
     offered, and asking for it keeps the map (the real GPU render is checked
