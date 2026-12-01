@@ -161,6 +161,7 @@ NAMES: dict[str, tuple[str, str]] = {
     "layout_mosaic":  ("mdi6.view-comfy-outline",     "text"),
     "timecourse":     ("mdi6.chart-line",             "text"),
     "qc":             ("mdi6.clipboard-pulse-outline", "accent"),
+    "sensor_map":     ("mdi6.head-dots-horizontal-outline", "text"),
     "save":           ("mdi6.content-save-outline",   "text"),
     "controls":       ("mdi6.tune-vertical",          "text"),
     "shortcuts":      ("mdi6.keyboard-outline",       "text"),

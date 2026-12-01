@@ -358,6 +358,12 @@ ACTIONS: tuple[ActionDef, ...] = (
             "noisy, flat, uncorrelated or carry line noise, by STD and peak-to-peak; and "
             "the segments where a type's channels go off or muscle shows. Its parameters "
             "are in the advanced controls", icon="qc"),
+    _a("traces.sensors", "Sensor map", "traces.sensors", category="Signals",
+       keys=("M",), when="traces && meeg && sensors.placed", shown="meeg", short="Sensors",
+       checked="sensors",
+       help="The sensors on a map of the head beside the traces, coloured by the signal "
+            "at the time cursor or by a QC measure; click a sensor to show its channel",
+       icon="sensor_map"),
     _a("annotate.toggle", "Annotation mode", "annotate.mode", category="Annotation",
        keys=("A",), when="traces && meeg", shown="meeg", short="Annotate",
        checked="annotate",

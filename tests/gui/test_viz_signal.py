@@ -1557,9 +1557,9 @@ class TestQcPlots:
         viewer.qstore.flush()
         assert "muscle:mag" in p.qc_tracks.track_ids(), "asking for it again brings it back"
         p.qc_max_button.click()
-        assert p._traces_holder.isHidden()
+        assert p.map_split.isHidden(), "the traces (and the sensor map) give up their room"
         p.qc_max_button.click()
-        assert not p._traces_holder.isHidden()
+        assert not p.map_split.isHidden()
 
     def test_hover_reads_the_segment_and_a_click_goes_there(self, qtbot, mixed_rec):
         viewer, p = self._qc(qtbot, mixed_rec)

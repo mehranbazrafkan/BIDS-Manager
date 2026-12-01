@@ -74,6 +74,15 @@ def test_the_projection_agrees_with_mnes_topomap() -> None:
     assert procrustes(reference, layout.xy)[2] < 0.03
 
 
+def test_electrodes_below_the_equator_stay_on_the_head() -> None:
+    names = ["Fz", "Cz", "Pz", "T7", "T8", "TP9", "TP10", "P9", "P10", "Iz", "O1", "O2"]
+    layout = layout_2d(_eeg(names, "standard_1020"), "eeg")
+    radius = np.linalg.norm(layout.xy, axis=1)
+    assert radius.max() == pytest.approx(0.95), "the outermost at the edge, all inside"
+    cz = layout.xy[layout.names.index("Cz")]
+    assert np.linalg.norm(cz) < 0.2, "the shape kept: the vertex still at the centre"
+
+
 def test_the_head_outline() -> None:
     outline = head_outline()
     assert set(outline) == {"head", "nose", "left_ear", "right_ear"}

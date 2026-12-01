@@ -444,16 +444,10 @@ class TrackCard(QFrame):
         card can be reused)."""
         if not name:
             return None
-        if name == "diverging":
-            theme = self.panel.theme()
-            mid = np.asarray(parse_colour(theme.plot_background)[:3], dtype=float)
-            blue = np.array([59.0, 130.0, 246.0])
-            red = np.array([239.0, 68.0, 68.0])
-            t = np.linspace(0.0, 1.0, 128)[:, None]
-            low = blue + (mid - blue) * t
-            high = mid + (red - mid) * t
-            return np.clip(np.rint(np.vstack([low, high])), 0, 255).astype(np.uint8)
         from ....viz.compute import colormaps
+
+        if name == "diverging":
+            return colormaps.diverging(self.panel.theme().plot_background)
 
         return colormaps.lut(name) if colormaps.exists(name) else None
 

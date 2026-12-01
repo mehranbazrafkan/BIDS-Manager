@@ -53,7 +53,8 @@ _DECIMALS = 3
 #: (``panels.signal_controls``), grouped the same way.
 TOOLBAR_ROWS = (
     ("widget:count", "widget:scale", "traces.reset", "|", "widget:preset", "|",
-     "traces.quality", "annotate.toggle", "review.save", "|", "widget:psd", "stretch",
+     "traces.quality", "traces.sensors", "annotate.toggle", "review.save", "|", "widget:psd",
+     "stretch",
      "help.shortcuts", "signal.close"),
 )
 
@@ -164,7 +165,19 @@ class SignalPresenter:
         self._traces_slot.setContentsMargins(0, 0, 0, 0)
         self._traces_slot.setSpacing(0)
         self._traces_holder = holder
-        self.qc_split.addWidget(holder)
+        # The traces and, beside them, the sensor map (shown on request).
+        from ..panels.sensor_map import SensorMapPanel
+
+        self.map_split = Splitter(Qt.Orientation.Horizontal)
+        self.map_split.setChildrenCollapsible(False)
+        self.map_split.setHandleWidth(6)
+        self.map_split.addWidget(holder)
+        self.sensor_panel = SensorMapPanel(self)
+        self.sensor_panel.setVisible(False)
+        self.map_split.addWidget(self.sensor_panel)
+        self.map_split.setStretchFactor(0, 3)
+        self.map_split.setStretchFactor(1, 1)
+        self.qc_split.addWidget(self.map_split)
         self.quality_row = self._build_quality_row()
         self.qc_split.addWidget(self.quality_row)
         self.qc_split.setStretchFactor(0, 3)
@@ -539,7 +552,40 @@ class SignalPresenter:
         self._run_ui("traces.qc_view", hidden=list(tr.qc_hidden) + [track_id])
 
     def _maximise_qc(self, on: bool) -> None:
-        self._traces_holder.setVisible(not on)
+        self.map_split.setVisible(not on)
+
+    # -- the sensor map ----------------------------------------------------------
+
+    def _sync_sensor_map(self, paths=()) -> None:
+        """Show or hide the map with the scene, and bring it up to date when
+        something it shows changed."""
+        tr = self.ctx.scene.traces
+        panel = self.sensor_panel
+        want = bool(tr.sensors and self.source is not None and panel.has_positions())
+        if want != panel.isVisibleTo(self.map_split):
+            panel.setVisible(want)
+            if want:
+                total = self.map_split.width() or 1000
+                self.map_split.setSizes([int(total * 0.7), int(total * 0.3)])
+            return
+        if want and (not paths or any(
+                p in ("traces.sensors", "traces.time", "cursor.time", "traces.filter",
+                      "traces.look", "traces.quality", "scene") or p.startswith("sources")
+                for p in paths)):
+            panel.refresh()
+
+    def show_channel(self, name: str) -> None:
+        """A sensor clicked on the map: its channel on the traces, outlined at
+        the time cursor (the page's middle without one)."""
+        src = self.source
+        if src is None or name not in src.ch_names:
+            return
+        tr = self.ctx.scene.traces
+        cursor = self.ctx.scene.cursor.time
+        onset = (float(cursor) if cursor is not None
+                 else float(src.start_time) + float(tr.t0) + float(tr.width) / 2.0)
+        self._run_ui("traces.go_to", channel=name, onset=onset)
+        self.viewer.status_message.emit(f"{name} (outlined on the traces)")
 
     def _describe_qc_x(self, x: float) -> str:
         from ....viz.compute.meeg_qc import window_at
@@ -1132,6 +1178,7 @@ class SignalPresenter:
                 self.sync_widgets()
                 self.viewer.refresh_actions()
             self._sync_quality()
+            self._sync_sensor_map(("traces.quality",))
             self.controls.sync()
             self.viewer.status_message.emit(f"QC: {result['summary']}")
         elif tag == "psd":
@@ -1362,6 +1409,7 @@ class SignalPresenter:
                 p.startswith("traces") and p not in ("traces.annotations",) for p in paths):
             self._memory_timer.start()
         self._sync_quality()
+        self._sync_sensor_map(paths)
         self.sync_widgets()
         self.viewer.update_footer()
 
@@ -1469,6 +1517,8 @@ class SignalPresenter:
             "fit": showing and self._file_kind == "physio",
             "filtered": bool(tr.hp or tr.lp or tr.notch),
             "events": bool(src and src.event_sources()),
+            "sensors": tr.sensors,
+            "sensors.placed": bool(src is not None and self.sensor_panel.has_positions()),
             "events.on": tr.events,
             "normalize": tr.normalize,
             "relatives": len(self._relatives) > 1,

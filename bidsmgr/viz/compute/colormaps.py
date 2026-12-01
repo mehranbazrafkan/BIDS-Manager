@@ -108,4 +108,21 @@ def swatch(name: str, width: int = 128) -> np.ndarray:
     return table[pos][None, :, :]
 
 
-__all__ = ["FAVOURITES", "exists", "lut", "names", "suggested_window", "swatch"]
+def diverging(middle: str, size: int = 256) -> np.ndarray:
+    """A ``(size, 3)`` uint8 table for a signed value: blue, ``middle`` (the
+    plot's own background), red. What is normal (0) fades into the card in
+    either theme and only what departs from it shows (GUI_LOOK_AND_FEEL
+    4.9). A named map with a coloured middle painted the whole card loud."""
+    from ..theme import parse_colour
+
+    mid = np.asarray(parse_colour(middle)[:3], dtype=float)
+    blue = np.array([59.0, 130.0, 246.0])
+    red = np.array([239.0, 68.0, 68.0])
+    half = size // 2
+    t = np.linspace(0.0, 1.0, half)[:, None]
+    low = blue + (mid - blue) * t
+    high = mid + (red - mid) * np.linspace(0.0, 1.0, size - half)[:, None]
+    return np.clip(np.rint(np.vstack([low, high])), 0, 255).astype(np.uint8)
+
+
+__all__ = ["FAVOURITES", "diverging", "exists", "lut", "names", "suggested_window", "swatch"]

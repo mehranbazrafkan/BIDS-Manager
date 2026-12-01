@@ -275,8 +275,22 @@ def layout_2d(info, kind: str, geometry: Optional[SensorGeometry] = None) -> Lay
                 centres = box[:, :2] + box[:, 2:4] / 2
                 return Layout2D(kind, names, _fit_in_head(centres),
                                 f"MNE layout {layout.kind}", head_outline())
-    return Layout2D(kind, names, _project([s.position for s in wanted]), "projection",
-                    head_outline())
+    return Layout2D(kind, names, _inside_head(_project([s.position for s in wanted])),
+                    "projection", head_outline())
+
+
+#: The outermost projected sensor sits at most here (head circle 1).
+PROJECTION_EDGE = 0.95
+
+
+def _inside_head(xy: np.ndarray) -> np.ndarray:
+    """A projection pulled in so that every sensor is on the head: EEG
+    electrodes below the head's equator (temporal rows, the neck) project
+    beyond radius 1, where the head is not drawn and a map cannot reach
+    them (MNE's sample had 9 of 60 there, the furthest at 1.21). Scaled as a whole, so the shape
+    of the layout is kept."""
+    radius = float(np.max(np.linalg.norm(xy, axis=1))) if len(xy) else 0.0
+    return xy * (PROJECTION_EDGE / radius) if radius > PROJECTION_EDGE else xy
 
 
 def _fit_in_head(xy: np.ndarray) -> np.ndarray:

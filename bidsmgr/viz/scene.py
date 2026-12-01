@@ -371,6 +371,12 @@ class TracesState(_Model):
     qc_scroll: bool = False
     #: The QC plots to the right of the traces instead of under them.
     qc_beside: bool = False
+    #: The sensor map beside the traces: shown, for which channel type
+    #: ("" = the first the recording has), of which value ("signal" at the
+    #: time cursor, or a QC measure: ``viz.compute.topomap`` MEASURES).
+    sensors: bool = False
+    sensors_type: str = ""
+    sensors_value: str = "signal"
     #: One channel over one stretch, outlined (``traces.go_to``); never
     #: remembered from one file to the next.
     focus: Optional[TraceFocus] = None
