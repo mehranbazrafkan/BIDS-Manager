@@ -107,8 +107,11 @@ def _overlaps(top: QWidget) -> list[str]:
 def _check(qtbot, dialog, scale: float) -> None:
     qtbot.addWidget(dialog)
     dialog.resize(760, 720)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    # ``waitExposed`` is a context manager: called bare it waits for nothing,
+    # and the layout was measured before a single event had run.
+    with qtbot.waitExposed(dialog):
+        dialog.show()
+    qtbot.wait(50)
     bad = _overlaps(dialog)
     assert not bad, (
         f"at font scale {scale}, {type(dialog).__name__} paints text on "
@@ -175,10 +178,14 @@ def test_deface(qtbot, dataset, scaled):
 
 
 def test_the_check_would_have_caught_the_reported_one(qtbot, dataset, qapp):
-    """The fix was to stop word-wrapping a label inside a nested widget.
+    """The check has to see text drawn on text, or it is decoration.
 
-    Putting the wrap back has to make the check fail, or the check is
-    decoration.
+    It was written for a word-wrapped label inside a nested widget that
+    squeezed the rows below it. Since the preview splitter holds the controls
+    at the height their wrapped text needs (``PreviewSplit.fit_controls``), no
+    layout reproduces that any more (a window too short for them clips them
+    instead), so one drop-down list is put on top of another by hand and the
+    check must report it.
     """
     from bidsmgr.gui.edit_entities_dialog import EditEntitiesDialog
 
@@ -191,16 +198,12 @@ def test_the_check_would_have_caught_the_reported_one(qtbot, dataset, qapp):
         )
         dialog = EditEntitiesDialog(dataset, [physio])
         qtbot.addWidget(dialog)
-        bar = dialog._scope_bar
-        bar._summary.setVisible(True)
-        bar._summary.setWordWrap(True)
-        bar._summary.setText(
-            "a summary long enough to need a second line at this font scale, "
-            "which is what the reported screenshot had"
-        )
         dialog.resize(760, 720)
-        dialog.show()
-        qtbot.waitExposed(dialog)
+        with qtbot.waitExposed(dialog):
+            dialog.show()
+        qtbot.wait(50)
+        assert not _overlaps(dialog)
+        dialog._value.move(dialog._entity.pos())
         assert _overlaps(dialog), "the check no longer detects the bug"
     finally:
         ThemeManager(qapp, font_scale=1.0).apply("dark")

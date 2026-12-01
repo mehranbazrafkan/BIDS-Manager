@@ -41,6 +41,10 @@ from .values import validate_value
 # VENDORED CHANGE: ``json`` was missing, so no coordsystem.json was ever
 # checked: an MEG one without MEGCoordinateSystem passed, which the reference
 # validator reports as JSON_KEY_REQUIRED.
+#
+# Schema 2.0 (BIDS 1.11.2) moved ``dataset_metadata`` into ``json`` (``json.dataset``,
+# ``json.atlas``, ``json.genetics``); a group a schema lacks is skipped, so the
+# list serves every bundled schema.
 _EVALUATED_GROUPS = ("checks", "sidecars", "dataset_metadata", "tabular_data", "json")
 
 # Context fields/aggregates not yet populated with real data. A rule that

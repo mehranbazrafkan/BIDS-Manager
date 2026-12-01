@@ -60,6 +60,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_chrome import run_modal
 from ..inventory.rebuild import InventoryVersionError
 from ..project import Project, ScanImported, StageCompleted
 from ..workers import ConvertWorker, MetadataWorker, ScanWorker, ValidateWorker
@@ -160,6 +161,9 @@ class ConverterPanel(QWidget):
         self._model: Optional[InventoryTableModel] = None
         self._scan_worker: Optional[ScanWorker] = None
         self._convert_worker: Optional[ConvertWorker] = None
+        #: The last conversion's counts, kept after its worker is gone
+        #: (the dialog can open after the post-convert chain).
+        self._convert_summary = None
         self._metadata_worker: Optional[MetadataWorker] = None
         self._validate_worker: Optional[ValidateWorker] = None
         # The folder the Raw input bar shows: what Scan reads next. With a
@@ -687,7 +691,7 @@ class ConverterPanel(QWidget):
         self._model = InventoryTableModel(df, project=self._project, parent=self)
         self._guide_row_clicks = 0
         self._guide_tables += 1
-        # Apply the user's "Highlight aborts" preference to the fresh model.
+        # Apply the user's "Highlight repeats" preference to the fresh model.
         self._model.set_highlight_aborts(self._aborts_btn.isChecked())
         self._table.setModel(self._model)
         self._apply_column_widths()
@@ -804,6 +808,7 @@ class ConverterPanel(QWidget):
             subject_from=subject_from,
             name_entities=name_entities,
             classifier_config=AppSettings.load().classifier(),
+            meg_config=AppSettings.load().meg(),
             parent=self,
         )
         worker.progress.connect(self._on_progress)
@@ -948,16 +953,16 @@ class ConverterPanel(QWidget):
         # they're available before _build_inspection_pane runs, but
         # they're added to the inspection pane's footer (closer to the
         # table they act on), not to this toolbar.
-        self._aborts_btn = QPushButton("  Highlight aborts")
+        self._aborts_btn = QPushButton("  Highlight repeats")
         self._aborts_btn.setObjectName("tb-btn-toggle")
         icons.apply_button(self._aborts_btn, "highlight")
         self._aborts_btn.setCheckable(True)
         self._aborts_btn.setChecked(self._app_settings.highlight_aborts)
         self._aborts_btn.setToolTip(
-            "Highlight in purple any row the scanner flagged as "
-            "``suspected_abort`` (operator restart after a noisy / blurry "
-            "attempt). These rows are already auto-deselected; the "
-            "overlay just makes them easy to spot."
+            "Highlight the rows the scan found repeated: a stopped attempt "
+            "and a second copy of one series (both left out), and a complete "
+            "run started again soon after (kept, for you to decide). Each "
+            "row's issues say why, with the numbers."
         )
         self._aborts_btn.toggled.connect(self._on_aborts_toggled)
 
@@ -1406,7 +1411,7 @@ class ConverterPanel(QWidget):
         """Popup to toggle every column at once, with per-column notes."""
         from .column_manager_dialog import ColumnManagerDialog
         dlg = ColumnManagerDialog(dict(self._column_visible), self)
-        if dlg.exec() == dlg.DialogCode.Accepted:
+        if run_modal(dlg) == dlg.DialogCode.Accepted:
             self.set_columns_visible(dlg.result_visibility())
             if dlg.order_was_reset():
                 self.reset_column_order()
@@ -1459,7 +1464,7 @@ class ConverterPanel(QWidget):
             eyetrack=df is not None and "modality" in df.columns
             and bool((df["modality"].astype(str) == "eyetrack").any()),
         )
-        if not dlg.exec():
+        if not run_modal(dlg):
             return
         if self._model is not None:
             # Re-flow the saved dataset defaults into every inherited row.
@@ -2158,7 +2163,7 @@ class ConverterPanel(QWidget):
         convert = box.addButton("Convert", QMessageBox.ButtonRole.AcceptRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(convert)
-        box.exec()
+        run_modal(box)
         return box.clickedButton() is convert
 
     def start_convert(self, bids_parent: Path, *, n_jobs: Optional[int] = None) -> ConvertWorker:
@@ -2193,6 +2198,7 @@ class ConverterPanel(QWidget):
             drop_volumes=self._app_settings.convert_drop_volumes,
             physio_layout=self._app_settings.convert_physio_layout,
             physio_align=self._app_settings.convert_physio_align,
+            meg_config=self._app_settings.meg(),
             parent=self,
         )
         worker.progress.connect(self._on_progress)
@@ -2201,6 +2207,7 @@ class ConverterPanel(QWidget):
         worker.stopped.connect(self._on_convert_stopped)
         worker.finished.connect(self._on_convert_worker_qt_finished)
         self._convert_worker = worker
+        self._convert_summary = worker.summary
         # Flip the Run button to "Stop conversion" and lock out Scan.
         self._set_convert_running(True)
         worker.start()
@@ -2235,19 +2242,39 @@ class ConverterPanel(QWidget):
         self._show_convert_dialog(rc, bids_parent)
 
     def _show_convert_dialog(self, rc: int, bids_parent: Path) -> None:
+        summary = self._convert_summary
+        failed = summary.failed_recordings if summary is not None else 0
         msg = QMessageBox(self)
-        if rc == 0:
+        if rc == 0 and not failed:
             msg.setIcon(QMessageBox.Icon.Information)
             msg.setWindowTitle("Conversion complete")
             msg.setText(f"Output written to: {bids_parent}")
+        elif rc == 0:
+            # Every subject committed, but not every recording in them: a
+            # dataset with a recording missing must not read as complete.
+            msg.setIcon(QMessageBox.Icon.Warning)
+            msg.setWindowTitle("Conversion finished, some recordings failed")
+            msg.setText(
+                f"Output written to: {bids_parent}\n\n"
+                f"{failed} recording(s) could not be converted and are not in the "
+                f"dataset. The Log panel says which and why."
+            )
         else:
             msg.setIcon(QMessageBox.Icon.Warning)
             msg.setWindowTitle("Conversion finished with errors")
-            msg.setText(
-                f"{rc} subject(s) failed. See "
-                f"<bids_root>/.bidsmgr/errors/ for per-subject logs."
-            )
-        msg.exec()
+            text = (f"{rc} subject(s) failed. See "
+                    f"<bids_root>/.bidsmgr/errors/ for per-subject logs.")
+            if failed:
+                text += f"\n\n{failed} recording(s) could not be converted."
+            msg.setText(text)
+        # What the scan left out (stopped runs, by-products, uncorrected
+        # reconstructions) is not a failure, but a dataset without it must
+        # not look complete either: said under the result, with where the
+        # source files are.
+        note = summary.left_out_note() if summary is not None else ""
+        if note:
+            msg.setInformativeText(note)
+        run_modal(msg)
 
     # ------------------------------------------------------------------
     # Post-convert chain
@@ -2805,7 +2832,7 @@ class ConverterPanel(QWidget):
         from . import icons
         from .viz.menus import popup_menu
 
-        menu = popup_menu(parent)
+        menu = popup_menu(parent, transient=True)
         menu.setToolTipsVisible(True)
         if len(rows) == 1:
             dicom = self._dicom_header_action(menu, rows[0])
@@ -2897,8 +2924,7 @@ class ConverterPanel(QWidget):
         people = plan_renumber(self._model.dataframe(), rows, taken,
                                width=int(width) if width else None)
         dlg = RenumberDialog(people, taken, self)
-        self._renumber_dialog = dlg
-        if dlg.exec() != dlg.DialogCode.Accepted:
+        if run_modal(dlg) != dlg.DialogCode.Accepted:
             return None
         changed = apply_renumbering(self._model, dlg.mapping())
         self.log_message.emit(f"New subject numbers: {changed} row(s) changed")
@@ -2967,7 +2993,7 @@ class ConverterPanel(QWidget):
         from .bulk_edit_dialog import BulkEditDialog
         dlg = BulkEditDialog(self._model, rows, parent=self)
         with self._model.edit_group():
-            dlg.exec()
+            run_modal(dlg)
         # A removal applies row by row, so some rows can be left alone. Say
         # so: "24 rows changed" must never quietly mean "and 6 were not".
         skipped = dlg.skipped_count()

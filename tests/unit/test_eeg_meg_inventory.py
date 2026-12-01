@@ -530,3 +530,80 @@ def test_pdf_documents_are_never_scanned(tmp_path):
     # A full scan yields no rows at all (and no "unsupported format" rows).
     df = scan_eeg_meg(tmp_path, dataset="study")
     assert df.empty
+
+
+class TestMegNames:
+    """A MaxFilter output is named by what MaxFilter did, an empty room is
+    task-noise, and a dewar position the file cannot decide is asked
+    (phase 2, plan section 4)."""
+
+    def _scan(self, tmp_path, monkeypatch, headers: dict, recording_time: str = "", **kw):
+        from bidsmgr.recording_meta.meg_header import MegHeader
+
+        _patch_probe(monkeypatch, datatype="meg")
+        if recording_time:
+            monkeypatch.setattr(eeg_meg_mod, "_probe", lambda path: _StubProbe(
+                source=path, datatype="meg", recording_time=recording_time))
+        folder = tmp_path / "sub-01"
+        folder.mkdir()
+        for name in headers:
+            if name.endswith(".ds"):
+                (folder / name).mkdir()          # a CTF recording is a folder
+            else:
+                (folder / name).write_bytes(b"x")
+        monkeypatch.setattr(eeg_meg_mod, "_meg_header",
+                            lambda path, cfg=None: headers.get(path.name) or MegHeader())
+        return scan_eeg_meg(tmp_path, dataset="ds", **kw)
+
+    def _headers(self):
+        from bidsmgr.recording_meta.meg_header import MaxFilterStep, MegHeader
+
+        person = dict(system="TRIUX", has_device_to_head=True, coil_freqs=(261.3,),
+                      gantry_angle=68.0, gantry_limits=(("Upright", 68.0),))
+        return {
+            "task_click.fif": MegHeader(**person),
+            "task_click_tsss.fif": MegHeader(**person, maxfilter=(MaxFilterStep(tsss=True),)),
+            "task_empty.fif": MegHeader(system="TRIUX", gantry_angle=68.0,
+                                        gantry_limits=(("Upright", 68.0),)),
+        }
+
+    def test_maxfilter_and_empty_room_names(self, tmp_path, monkeypatch) -> None:
+        df = self._scan(tmp_path, monkeypatch, self._headers())
+        names = sorted(df["bids_name"])
+        assert names == ["sub-001_task-click_meg", "sub-001_task-click_proc-tsss_meg",
+                         "sub-001_task-noise_meg"], "no second run, no task-empty"
+        proc = df[df["bids_name"].str.contains("proc-tsss")].iloc[0]
+        assert json.loads(proc["entities"])["processing"] == "tsss"
+        assert (df["issues"] == "").all(), "the dewar position was decided"
+        derived = json.loads(df[df["bids_name"] == "sub-001_task-click_meg"].iloc[0]["_derived_fields"])
+        assert derived["DewarPosition"] == "upright" and derived["Manufacturer"] == "MEGIN"
+
+    def test_a_shared_empty_room(self, tmp_path, monkeypatch) -> None:
+        from bidsmgr.recording_meta.meg_config import MegConfig
+
+        config = MegConfig.model_validate({"empty_room": {"place": "shared"}})
+        df = self._scan(tmp_path, monkeypatch, self._headers(), meg_config=config,
+                        recording_time="2026-11-25T14:52:59+00:00")
+        room = df[df["bids_name"].str.contains("task-noise")].iloc[0]
+        assert room["participant_id"] == "sub-emptyroom" and room["session"] == "ses-20261125"
+        assert room["bids_name"] == "sub-emptyroom_ses-20261125_task-noise_meg"
+
+    def test_a_named_participant_is_said(self, tmp_path, monkeypatch, caplog) -> None:
+        import dataclasses
+
+        headers = {k: dataclasses.replace(v, identifiers=("first_name",))
+                   for k, v in self._headers().items()}
+        with caplog.at_level("INFO", logger=eeg_meg_mod.log.name):
+            self._scan(tmp_path, monkeypatch, headers)
+        assert any("3 MEG recording(s) name the participant" in r.getMessage()
+                   for r in caplog.records)
+
+    def test_an_undecided_dewar_position_is_asked(self, tmp_path, monkeypatch) -> None:
+        from bidsmgr.recording_meta.meg_header import MegHeader
+
+        df = self._scan(tmp_path, monkeypatch, {"rec.ds": MegHeader(format="ctf",
+                                                                     has_device_to_head=True,
+                                                                     coil_freqs=(1.0,))})
+        assert df.iloc[0]["issues"] == ("dewar position not recorded in the file: state it "
+                                        "(Dataset metadata, MEG acquisition, or this row in "
+                                        "Properties)")

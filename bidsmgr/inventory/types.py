@@ -48,6 +48,19 @@ class InventoryRow(BaseModel):
     image_type: Optional[str] = None  # third DICOM ImageType element (M / P / ND / …)
 
 
+#: Repetition verdicts (``cli.scan._detect_aborts``) that leave their row out
+#: of the conversion: a stopped attempt, a second copy of one series, a
+#: by-product. Here, not in the scan command, for the same reason as below.
+EXCLUDING_REPEATS = frozenset({"suspected_abort", "trivial", "duplicate"})
+#: The verdicts worth a look, highlighted together in the table ("Highlight
+#: repeats"): stopped, copied, and complete-but-redone (kept).
+FLAGGED_REPEATS = frozenset({"suspected_abort", "repeated", "duplicate"})
+
+#: How the note of an uncorrected reconstruction left out by the setting
+#: begins (``classifier.qmri.name_uncorrected``); the conversion counts the
+#: rows that carry it among the recordings the scan left out.
+UNCORRECTED_ISSUE_TOKEN = "uncorrected: a reconstruction without distortion correction"
+
 #: The note a series with no pixel data carries (``cli.scan`` writes it,
 #: the GUI keys its "not an image" state on the token). Here, not in the
 #: scan command, so reading it costs the GUI no import of the scanner.
@@ -59,4 +72,5 @@ NONIMAGE_ISSUE = (
     "diffusion TENSOR map. Excluded from conversion."
 )
 
-__all__ = ["InventoryRow", "Modality", "NONIMAGE_ISSUE", "NONIMAGE_ISSUE_TOKEN"]
+__all__ = ["EXCLUDING_REPEATS", "FLAGGED_REPEATS", "InventoryRow", "Modality", "NONIMAGE_ISSUE",
+           "NONIMAGE_ISSUE_TOKEN", "UNCORRECTED_ISSUE_TOKEN"]

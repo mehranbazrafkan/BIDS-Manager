@@ -128,8 +128,8 @@ def test_the_dialog_paints_and_stops_when_hidden(qtbot, isolated_settings, theme
     ThemeManager(QApplication.instance()).apply(theme_id)
     dialog = sr.StarDialog(asked=True)
     qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
     assert dialog.canvas.is_running()
     for t in (0.0, 1.0, sr.GATHER_AT + 0.7, sr.MORPH_AT + 0.5, sr.WALK_AT + 1.0,
               sr.PRESS_AT + 0.1, sr.CHEER_AT + 0.4, sr.SETTLED + 3.0):

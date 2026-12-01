@@ -48,8 +48,8 @@ def pane(qtbot, root: Path) -> SidecarFormPane:
     pane = SidecarFormPane()
     qtbot.addWidget(pane)
     pane.resize(560, 700)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_file(root / "sub-01" / "anat" / "sub-01_T1w.json", root, None)
     return pane
 

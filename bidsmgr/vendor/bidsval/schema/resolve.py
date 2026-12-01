@@ -35,7 +35,7 @@ from . import cache
 SchemaSelector = str | Path | None
 
 #: The BIDS version used when no selector is given. Must match a bundled file.
-DEFAULT_VERSION = "1.11.1"
+DEFAULT_VERSION = "1.11.2"
 
 
 class SchemaNotAvailable(Exception):

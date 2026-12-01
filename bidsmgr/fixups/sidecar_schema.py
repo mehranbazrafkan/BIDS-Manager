@@ -508,13 +508,12 @@ def _rows_from_inventory(inventory) -> tuple[dict[str, str], dict[str, dict]]:
     return by_basename, cells
 
 
-_TASK_RE = re.compile(r"_task-([A-Za-z0-9]+)")
-
-
 def _task_of(path: Path) -> Optional[str]:
-    """The BIDS task label in a filename, if it carries one."""
-    m = _TASK_RE.search(path.name)
-    return m.group(1) if m else None
+    """The BIDS task label in a filename, if it carries one (a ``+`` is part
+    of a label, so the name's entities, not a pattern that stopped at it)."""
+    from .. import schema as schema_mod
+
+    return schema_mod.name_entities(path.name).get("task")
 
 
 def _row_id_for(sidecar: Path, row_by_basename: dict[str, str]) -> str:

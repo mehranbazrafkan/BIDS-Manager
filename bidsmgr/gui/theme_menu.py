@@ -74,7 +74,7 @@ def build_theme_menu(parent: QWidget, current: str,
     from .viz import fonts
     from .viz.menus import popup_menu
 
-    menu = popup_menu(parent)
+    menu = popup_menu(parent, transient=True)
     group = QActionGroup(menu)
     group.setExclusive(True)
     side = fonts.px(16)

@@ -55,6 +55,10 @@ class ConvertTask(BaseModel):
     basename: str
     expected_outputs: tuple[str, ...] = (".nii.gz", ".json")
     repetition_type: str = ""
+    #: The series is one enhanced DICOM holding two images as two kinds of
+    #: frame (Siemens rf_map: its image as M frames, its flip-angle map as P
+    #: frames). The converter writes each kind as a file of its own.
+    split_frame_kinds: bool = False
 
     # When True (default), the MRI backend drops dcm2niix "residual"
     # secondary outputs -- the derived single-volume duplicates dcm2niix

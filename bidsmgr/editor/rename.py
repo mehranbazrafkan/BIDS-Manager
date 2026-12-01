@@ -120,13 +120,15 @@ PATH_FIELDS = (
     "AnatomicalImage",      # mrs: the anat this spectroscopy corresponds to
 )
 
-# Table columns that hold an entity value rather than a path. Each is the same
-# shape as ``participant_id``, which was handled alone for the same reason
-# ``IntendedFor`` was: it is the one somebody hit first.
+# The column that holds an entity's value (rather than a path) in a table.
+# WHICH tables have the column is the standard's answer
+# (``schema.tables_with_column``): ``participant_id`` is in participants.tsv,
+# samples.tsv and every phenotype/*.tsv, and a subject rename that updated
+# only the first left the others naming a subject that no longer exists.
 ENTITY_COLUMNS = {
-    "sub": ("participants.tsv", "participant_id"),
-    "ses": ("_sessions.tsv", "session_id"),
-    "sample": ("samples.tsv", "sample_id"),
+    "sub": "participant_id",
+    "ses": "session_id",
+    "sample": "sample_id",
 }
 
 
@@ -275,11 +277,11 @@ class RenamePlan:
 
 
 def _stem_and_ext(name: str) -> tuple[str, str]:
-    for ext in (".nii.gz", ".tsv.gz", ".fif.gz"):
-        if name.endswith(ext):
-            return name[: -len(ext)], ext
-    p = Path(name)
-    return p.stem, p.suffix
+    """Split at the first dot (``schema.split_name``): ``.ome.tif`` and
+    ``.dlabel.nii`` stay whole, which a list of three doubles did not."""
+    from .. import schema as schema_mod
+
+    return schema_mod.split_name(name)
 
 
 def entity_value(name: str, entity: str) -> Optional[str]:
@@ -627,21 +629,21 @@ def _plan_content_edits(
 def _entity_tables(root: Path, entity: str) -> list[tuple[Path, str]]:
     """The tables that LIST this entity, and the column that names it.
 
-    ``participants.tsv`` and ``samples.tsv`` sit at the dataset root and there
-    is one of each. ``*_sessions.tsv`` is per subject, so there are as many as
-    there are subjects and they are found rather than named.
+    Found where the schema says tables with that column live: one
+    ``participants.tsv`` and ``samples.tsv`` at the root, a
+    ``*_sessions.tsv`` per subject, every table under ``phenotype/``.
     """
-    try:
-        name, column = ENTITY_COLUMNS[entity]
-    except KeyError:
+    from .. import schema as schema_mod
+
+    column = ENTITY_COLUMNS.get(entity)
+    if column is None:
         return []
-    if name.startswith("_"):
-        return [
-            (p, column) for p in sorted(root.rglob(f"*{name}"))
-            if p.is_file() and not _skip(p, root)
-        ]
-    table = root / name
-    return [(table, column)] if table.exists() else []
+    found: list[tuple[Path, str]] = []
+    for pattern in schema_mod.tables_with_column(column):
+        for p in sorted(root.glob(pattern)):
+            if p.is_file() and not _skip(p, root) and (p, column) not in found:
+                found.append((p, column))
+    return found
 
 
 def _task_name_follows(data: dict, old: str) -> bool:

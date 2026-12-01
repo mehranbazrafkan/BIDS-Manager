@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
+from ..dialog_chrome import run_modal
 from ...viz import actions as A
 from ...viz import inputmap, keynames
 from .bridge import ThemeHub
@@ -312,7 +313,7 @@ def edit_shortcuts(parent: QWidget) -> bool:
     buttons.accepted.connect(dlg.accept)
     buttons.rejected.connect(dlg.reject)
     lay.addWidget(buttons)
-    if dlg.exec() != QDialog.DialogCode.Accepted:
+    if run_modal(dlg) != QDialog.DialogCode.Accepted:
         return False
     hub.update(page.apply_to)
     return True

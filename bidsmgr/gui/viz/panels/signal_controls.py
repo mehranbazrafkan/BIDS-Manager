@@ -174,6 +174,15 @@ class SignalControls(QWidget):
         heading = QLabel("Parameters")
         heading.setObjectName("viewer-meta-section")
         s.add_row("params", None, heading, span=True)
+
+        def group_heading(title: str) -> None:
+            # The parameters by purpose: a flat list of 27 read as one form.
+            label = QLabel(title)
+            label.setObjectName("viz-param-group")
+            s.add_row(f"qc.group.{title}", None, label, span=True)
+
+        group = "Data and segments"
+        group_heading(group)
         # Which channel types QC runs on: one box per type in THIS recording.
         self.qc_types_bar = FlowBar(h_spacing=10, v_spacing=4)
         self._qc_type_boxes: dict[str, Any] = {}
@@ -186,6 +195,10 @@ class SignalControls(QWidget):
             control = _control_for(info)
             if control is None:
                 continue
+            wanted = (info.json_schema_extra or {}).get("group", group)
+            if wanted != group:
+                group = wanted
+                group_heading(group)
             if isinstance(control.widget, QAbstractSpinBox):
                 # A decimal point whatever the system locale, like every
                 # other number in the viewer ("0,010" reads as ten).

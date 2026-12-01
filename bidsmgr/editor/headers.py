@@ -41,8 +41,6 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
-#: Datatypes whose NIfTI header is an MR image's.
-MRI_DATATYPES = frozenset({"anat", "func", "dwi", "fmap", "perf"})
 
 #: Extensions MNE reads, by the datatype they are recorded under in BIDS.
 MEEG_EXTENSIONS = frozenset({
@@ -216,7 +214,10 @@ def _nifti(path: Path, datatype: str, suffix: str) -> HeaderRead:
     import nibabel as nib
 
     header = nib.load(str(path)).header
-    if datatype not in MRI_DATATYPES:
+    # An MR image's header: the standard's MRI datatypes (``rules.modalities``).
+    from .. import schema as schema_mod
+
+    if datatype not in schema_mod.modality_datatypes("mri"):
         return HeaderRead(reader="the NIfTI header", note=(
             "A PET image's header holds none of the fields the standard asks "
             "for: the tracer, the dose and the frame times are only in the "
@@ -296,7 +297,6 @@ def _float32_tidy(value):
 def _meeg(path: Path, datatype: str) -> HeaderRead:
     import json
 
-    import mne
     import mne_bids
     from mne_bids.config import MANUFACTURERS
 
@@ -312,7 +312,9 @@ def _meeg(path: Path, datatype: str) -> HeaderRead:
             except Exception:  # noqa: BLE001 - fall back to the file alone
                 log.debug("read_raw_bids failed for %s", path, exc_info=True)
         if raw is None:
-            raw = mne.io.read_raw(str(path), preload=False, verbose=False)
+            from ..util.recordings import open_recording
+
+            raw = open_recording(path, verbose=False)
 
     task = _entity(path.name, "task") or ""
     manufacturer = MANUFACTURERS.get(ext, "n/a")
@@ -345,6 +347,6 @@ def _entity(name: str, key: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
-__all__ = ["EEG_DATATYPES", "HeaderRead", "MEEG_EXTENSIONS", "MEG_DATATYPES", "MRI_DATATYPES",
+__all__ = ["EEG_DATATYPES", "HeaderRead", "MEEG_EXTENSIONS", "MEG_DATATYPES",
            "NIFTI_DATATYPES", "READABLE_EXTENSIONS", "ROUNDED_TE", "datatypes_for",
            "default_suffix", "echo_time", "extension", "guess_kind", "read_header"]

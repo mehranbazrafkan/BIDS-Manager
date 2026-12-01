@@ -547,6 +547,8 @@ class BidsIgnorePane(QWidget):
         if self._root is None or self._listing is None or not picked:
             return None
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         round_menu(menu)
         menu.setToolTipsVisible(True)
         if stop:
@@ -583,6 +585,8 @@ class BidsIgnorePane(QWidget):
         from ..combo_popup import round_menu
 
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         round_menu(menu)
         added = False
         if any(self._model.why(p) is None for p in picked):
@@ -641,6 +645,8 @@ class BidsIgnorePane(QWidget):
         lines = self._current_lines() if item.isSelected() else [line]
         n = len(lines)
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         round_menu(menu)
         menu.addAction("Show their files" if n > 1 else "Show its files").triggered.connect(
             lambda: self._set_focus(tuple(lines)))

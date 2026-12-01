@@ -64,6 +64,9 @@ RARE_MIN_PEERS = 6
 #: ones and they number at least this share of the recordings carrying them.
 ID_LIKE_MIN = 10
 ID_LIKE_SHARE = 0.5
+#: Within one subject, a label with a run of this many digits reads as
+#: generated (a series or file number), not a protocol's word.
+_DIGIT_RUN = re.compile(r"\d{3,}")
 #: Two label values at least this similar (difflib's ratio) read as one value
 #: spelled two ways.
 SIMILAR_RATIO = 0.75
@@ -389,17 +392,30 @@ def recording_groups(df, *, level: str = "labels") -> list[RecordingGroup]:
 
 
 def _id_like(rows: list[_Row]) -> dict[str, int]:
-    """Entities whose labels differ for nearly every recording carrying them."""
+    """Entities whose labels differ for nearly every recording carrying them.
+
+    A protocol's labels recur from subject to subject and an identifier's do
+    not, so that is what decides once two subjects carry the entity. One
+    person's session cannot show it (a quantitative MRI session has a dozen
+    acquisitions, each named once: ``headT1w``, ``famp``, ``tfl3p2``), so
+    there the labels themselves must look generated (``S001R01``)."""
     values: dict[str, set] = defaultdict(set)
     carried: Counter = Counter()
+    subjects: dict[str, set] = defaultdict(set)
     for row in rows:
         for key, value in row.pairs:
             if key in _ROW_ENTITIES:
                 continue
             values[key].add(value)
             carried[key] += 1
+            subjects[key].add(row.subject)
+
+    def generated(seen: set) -> bool:
+        return sum(bool(_DIGIT_RUN.search(v)) for v in seen) >= ID_LIKE_SHARE * len(seen)
+
     return {key: len(seen) for key, seen in values.items()
-            if len(seen) >= ID_LIKE_MIN and len(seen) >= ID_LIKE_SHARE * carried[key]}
+            if len(seen) >= ID_LIKE_MIN and len(seen) >= ID_LIKE_SHARE * carried[key]
+            and (len(subjects[key]) >= 2 or generated(seen))}
 
 
 def _choose_level(level: str, columns: dict[str, int], id_like: dict[str, int]) -> str:
@@ -533,6 +549,7 @@ def _findings(ov: Overview, rows: list[_Row], converting: list[_Row],
     found += _visit_findings(ov, rows)
     found += _modality_findings(ov, rows)
     found += _id_like_findings(ov, converting)
+    found += _qmri_findings(converting)
     found += _cell_findings(ov, groups, kind_modality)
     order = {id(f): n for n, f in enumerate(found)}
     return sorted(found, key=lambda f: (_SEVERITY_ORDER.get(f.severity, 3), order[id(f)]))
@@ -569,6 +586,43 @@ def _table_findings(rows: list[_Row], converting: list[_Row]) -> list[Finding]:
             + ("is" if len(check) == 1 else "are")
             + " marked to check: the acquisition parameters did not settle "
             + ("it." if len(check) == 1 else "them."), check))
+    return out
+
+
+def _qmri_findings(converting: list[_Row]) -> list[Finding]:
+    """An MPM set, said as one thing: its contrasts, and whether each has the
+    head and body receive-field images (RB1COR) the hMRI toolbox corrects
+    with, when the session has any."""
+    import re
+
+    visits: dict[tuple[str, str], dict[str, list[_Row]]] = defaultdict(
+        lambda: {"MPM": [], "RB1COR": []})
+    for r in converting:
+        if r.suffix in ("MPM", "RB1COR"):
+            visits[(r.subject, r.session)][r.suffix].append(r)
+    out = []
+    for (subject, session), found in visits.items():
+        if not found["MPM"]:
+            continue
+        contrasts = sorted({dict(r.pairs).get("acq", "") for r in found["MPM"]} - {""})
+        coils: dict[str, set] = defaultdict(set)
+        for r in found["RB1COR"]:
+            m = re.match(r"(head|body)(.*)$", dict(r.pairs).get("acq", ""))
+            if m:
+                coils[m.group(2)].add(m.group(1))
+        missing = [c for c in contrasts if coils and coils.get(c) != {"head", "body"}]
+        where = f"{subject} {session}".strip()
+        pairs = ", each with its head and body receive-field pair" if coils and not missing else ""
+        rows = tuple(r.pos for r in found["MPM"] + found["RB1COR"])
+        out.append(Finding("mpm-set", "info",
+                           f"{where}: a multi-parameter mapping (MPM) set for the hMRI toolbox, "
+                           f"{_listed(contrasts) or 'contrasts not named'}{pairs}.", rows))
+        if missing:
+            out.append(Finding("mpm-pairs", "warn",
+                               f"{where}: {_listed(missing)} "
+                               + ("has" if len(missing) == 1 else "have")
+                               + " no complete head and body receive-field pair (RB1COR).",
+                               rows))
     return out
 
 

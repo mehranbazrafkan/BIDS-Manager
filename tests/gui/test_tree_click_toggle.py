@@ -156,8 +156,8 @@ class TestTheOutputTree:
         (tmp_path / "study" / "sub-001" / "x.tsv").write_text("a\n")
         pane = OutputFsPane()
         qtbot.addWidget(pane)
-        pane.show()
-        qtbot.waitExposed(pane)
+        with qtbot.waitExposed(pane):
+            pane.show()
         pane.set_root(tmp_path)
         qtbot.waitUntil(lambda: not pane._scan_in_progress, timeout=10_000)
 

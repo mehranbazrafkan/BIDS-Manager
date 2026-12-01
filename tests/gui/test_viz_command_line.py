@@ -42,8 +42,8 @@ def viewer(qtbot, ds) -> Viewer:
     v = Viewer(kind="volume")
     qtbot.addWidget(v)
     v.resize(900, 600)
-    v.show()
-    qtbot.waitExposed(v)
+    with qtbot.waitExposed(v):
+        v.show()
     with qtbot.waitSignal(v.loaded, timeout=20_000):
         v.set_file(ds / "sub-01" / "anat" / "sub-01_T1w.nii.gz", ds)
     qtbot.waitUntil(v.is_loaded, timeout=20_000)

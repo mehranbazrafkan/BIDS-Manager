@@ -16,6 +16,7 @@ import time
 
 import pandas as pd
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, Qt
 from PyQt6.QtWidgets import QApplication
 
@@ -61,8 +62,8 @@ def window(qtbot, qapp):
     win = MainWindow(ThemeManager(qapp))
     qtbot.addWidget(win)
     win.resize(1400, 900)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win._apply_active_view("converter", persist=False)
     win.converter.load_inventory(_rows())
     qtbot.wait(50)
@@ -89,7 +90,9 @@ def test_a_floating_panel_keeps_the_focus_through_clicks(qtbot, qapp, window, fr
     frame.detach()
     floating = frame._detached
     qtbot.addWidget(floating)
-    qtbot.waitExposed(floating)
+    # detach() already showed it, so wait for the exposure itself; a bare
+    # qtbot.waitExposed() call returns a context manager and waits for nothing.
+    assert QTest.qWaitForWindowExposed(floating)
     floating.activateWindow()
     _settle(qtbot)
     spy = _WindowSpy()
@@ -135,11 +138,11 @@ def test_a_right_click_menu_stays_open_on_a_row_not_selected(qtbot, window) -> N
         rect = conv._table.visualRect(conv._model.index(row, 3))
         conv._on_table_menu(rect.center())
         menu = conv._table_menu
-        qtbot.addWidget(menu)
         _settle(qtbot, 200)
         assert menu.isVisible(), f"row {row}: the menu closed by itself"
         assert conv._properties._row == row, "Properties follows the right-click"
         menu.close()
+        qtbot.waitUntil(lambda m=menu: sip.isdeleted(m), timeout=2000)  # one per right-click
 
 
 def test_the_log_has_one_header_and_its_buttons_travel_with_it(qtbot, window) -> None:
@@ -184,8 +187,8 @@ def test_a_pane_rebuilt_twice_in_a_row_opens_no_window(qtbot, qapp, tmp_path) ->
 
     pane = ValidationPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     spy = _WindowSpy()
     qapp.installEventFilter(spy)
     try:

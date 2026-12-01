@@ -124,3 +124,38 @@ def _help(module) -> str:
     with contextlib.suppress(SystemExit), contextlib.redirect_stdout(buf):
         module.main(["--help"])
     return buf.getvalue()
+
+
+def test_the_home_folder_is_not_a_dataset(tmp_path, monkeypatch):
+    """``~/.bidsmgr`` is BIDS Manager's own folder (logs of runs without a
+    dataset, the update log), not a dataset: a path under the home folder
+    with no dataset of its own belongs to none. It used to return the home
+    folder, so on Windows, where pytest's temporary folders sit under the
+    home folder, the suite logged into the user's real log folder."""
+    home = tmp_path / "home"
+    (home / ".bidsmgr" / "logs").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert oplog.dataset_root_for(home / "projects" / "raw") is None
+    assert oplog.dataset_root_for(home) is None
+    dataset = home / "studies" / "ds"
+    (dataset / ".bidsmgr").mkdir(parents=True)
+    (dataset / "dataset_description.json").write_text("{}")
+    assert oplog.dataset_root_for(dataset / "sub-01" / "anat") == dataset
+
+
+def test_a_log_folder_alone_is_not_a_dataset_whatever_home_says(tmp_path, monkeypatch):
+    """A CLI run in a subprocess may be given another ``HOME`` (the test
+    suite's scratch home); the real home folder above it still holds the
+    user's ``.bidsmgr`` with logs only, and must not be taken for a dataset
+    (it was, 2026-11-30 on Linux: ten test logs in the user's folder)."""
+    real_home = tmp_path / "real_home"
+    (real_home / ".bidsmgr" / "logs").mkdir(parents=True)
+    work = real_home / "testbench" / "run" / "tmp"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "scratch_home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "scratch_home"))
+    assert oplog.dataset_root_for(work) is None
+    project = real_home / "studies" / "p"
+    (project / ".bidsmgr" / "project").mkdir(parents=True)
+    assert oplog.dataset_root_for(project / "sub-01") == project

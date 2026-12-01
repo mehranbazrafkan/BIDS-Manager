@@ -47,8 +47,10 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import defaultdict
 from pathlib import Path
-from typing import Iterable, NamedTuple, Optional
+from dataclasses import dataclass, field
+from typing import Iterable, NamedTuple, Optional, Sequence
 
 import pandas as pd
 from joblib import delayed  # pools are built by bidsmgr.util.parallel
@@ -262,6 +264,75 @@ def _apply_pet_metadata_json(spec, path: Path, df) -> object:
     return spec.model_copy(update={"pet_overrides": overrides})
 
 
+#: Why the scan left a recording out of the conversion, as a summary says it
+#: (one, several). A ``duplicate`` is not here: it is a second copy of a series
+#: that IS converted, so nothing of it is missing from the dataset.
+LEFT_OUT_KINDS = {
+    "suspected_abort": ("stopped run", "stopped runs"),
+    "trivial": ("short by-product of a run", "short by-products of a run"),
+    "uncorrected": ("uncorrected reconstruction", "uncorrected reconstructions"),
+}
+
+
+def left_out_kind(row) -> str:
+    """Why the scan left ``row`` out (a :data:`LEFT_OUT_KINDS` key), or ""
+    when it is converted or the user is the one who left it out."""
+    from ..inventory.types import UNCORRECTED_ISSUE_TOKEN
+
+    if str(row.get("include", "1")).strip() == "1":
+        return ""
+    repetition = str(row.get("repetition_type", "") or "")
+    if repetition in LEFT_OUT_KINDS:
+        return repetition
+    if UNCORRECTED_ISSUE_TOKEN in str(row.get("issues", "") or ""):
+        return "uncorrected"
+    return ""
+
+
+def describe_left_out(counts: dict) -> str:
+    """``{"suspected_abort": 2, "uncorrected": 1}`` as "2 stopped runs and 1
+    uncorrected reconstruction", in :data:`LEFT_OUT_KINDS` order."""
+    parts = [f"{counts[k]} {LEFT_OUT_KINDS[k][counts[k] != 1]}"
+             for k in LEFT_OUT_KINDS if counts.get(k)]
+    if len(parts) < 2:
+        return "".join(parts)
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+@dataclass
+class ConvertSummary:
+    """What a conversion counted, filled by :func:`run_convert` when given."""
+
+    failed_subjects: int = 0
+    failed_recordings: int = 0
+    #: Recordings the scan left out (:func:`left_out_kind`), by kind: not in
+    #: the dataset.
+    left_out: dict = field(default_factory=dict)
+    #: How many of them have their source files kept in ``sourcedata/``.
+    left_out_kept: int = 0
+
+    def left_out_total(self) -> int:
+        return sum(self.left_out.values())
+
+    def left_out_note(self, how: str = "choose Settings > Convert > Keep in sourcedata/") -> str:
+        """One sentence on the recordings the scan left out, "" when none;
+        ``how`` says how to keep a copy (the GUI's setting by default, the
+        command line passes its flag)."""
+        total = self.left_out_total()
+        if not total:
+            return ""
+        what = describe_left_out(self.left_out)
+        if self.left_out_kept >= total:
+            return (f"The scan left out {what}: not in the dataset, their source "
+                    f"files kept in sourcedata/.")
+        if self.left_out_kept:
+            return (f"The scan left out {what}: not in the dataset; the source files "
+                    f"of {self.left_out_kept} of them kept in sourcedata/, the rest "
+                    f"stay where they were scanned.")
+        return (f"The scan left out {what}: not in the dataset. Their source files "
+                f"stay where they were scanned; to keep a copy in the dataset, {how}.")
+
+
 @logged("convert", lambda a: (
     dataset_root_for(Path(a["tsv"]).parent)
     or (Path(a["bids_parent"]) / a["dataset"] if a["dataset"] else None),
@@ -272,6 +343,7 @@ def _apply_pet_metadata_json(spec, path: Path, df) -> object:
      "source data kept": a["sourcedata"],
      "volumes removed from functional runs": a["drop_volumes"],
      "physiology": f'{a["physio_layout"]}{", aligned to the run" if a["physio_align"] else ""}'}))
+
 def run_convert(
     tsv: Path,
     bids_parent: Path,
@@ -300,8 +372,13 @@ def run_convert(
     physio_layout: str = "by_rate",
     physio_align: bool = False,
     compress: bool = True,
+    summary: Optional["ConvertSummary"] = None,
+    meg_config=None,
 ) -> int:
     """Convert every commit-ready row in ``tsv`` to BIDS under ``bids_parent``.
+
+    ``meg_config`` (``recording_meta.meg_config.MegConfig``, default the
+    defaults) decides how MEG sidecars are completed from the recordings.
 
     ``compress`` (default True) writes NIfTI images as ``.nii.gz``; False
     writes ``.nii``. Both are valid BIDS.
@@ -314,7 +391,10 @@ def run_convert(
     n/a between a slower channel's samples); ``physio_align`` crops physiology
     to its run.
 
-    Returns 0 on success, non-zero if any subject failed.
+    Returns 0 on success, non-zero if any subject failed. A recording that
+    fails inside a subject that still commits leaves the return code 0 (the
+    GUI then runs its post-convert steps on what was written); it is counted
+    in ``summary`` when one is passed, and the command line exits 1 for it.
 
     ``recording_meta`` points at an optional recording-metadata JSON. Its
     dataset defaults supply EEG/MEG ``line_freq`` / ``montage`` when the
@@ -337,8 +417,10 @@ def run_convert(
 
     ``sourcedata`` (``none``, ``copy``, ``archive``) keeps each subject's
     source files in ``<dataset>/sourcedata/`` for ``sourcedata_modalities``
-    (``converter/sourcedata``). Refused before anything is written when the
-    disk cannot hold them.
+    (``converter/sourcedata``), with those of the recordings the scan left out
+    (:func:`left_out_kind`). Refused before anything is written when the
+    disk cannot hold them. ``summary`` also receives how many recordings the
+    scan left out, and how many of them are kept.
     """
     from ..converter.physio_cmrr import LAYOUTS as _PHYSIO_LAYOUTS
 
@@ -407,9 +489,16 @@ def run_convert(
         for w in rebuild_report.warnings[:5]:
             log.warning("rebuild: %s", w)
 
+    left_out = _left_out_rows(df)
     df = _filter_convertible_rows(df)
     if dataset:
         df = df[df["dataset"] == dataset].copy()
+        left_out = left_out[left_out["dataset"] == dataset]
+    # Each MEG recording is linked to the empty room of its day, found over
+    # the whole conversion (a shared sub-emptyroom is another subject).
+    from ..fixups.meg_sidecar import empty_room_links
+
+    empty_rooms = empty_room_links(df)
 
     # Nothing is written until every row is known to want a different name.
     # The scan resolves what BIDS has an answer for and flags the rest, but a
@@ -494,8 +583,9 @@ def run_convert(
         needed = 0
         for _name, dataset_df in df.groupby("dataset"):
             for _subject, subject_df in dataset_df.groupby("participant_id"):
+                rows = pd.concat([subject_df, _rows_of(left_out, _name, _subject)])
                 needed += _sd.estimate(_sd.plan(_build_tasks_for_subject(
-                    subject_df, bids_parent, files_by_uid,
+                    rows, bids_parent, files_by_uid,
                     source_search_roots=source_search_roots,
                     skip_residuals=skip_residuals, force_edf=force_edf, spec=spec,
                     options=task_options,
@@ -511,7 +601,12 @@ def run_convert(
     n_failed = 0
     n_new = 0
     n_merged = 0
+    # Tasks that failed inside a subject that still committed (e.g. one
+    # recording not found): counted apart from subjects that raised, and
+    # making the exit code non-zero like them.
+    n_task_failed = 0
     n_collision = 0
+    n_left_out_kept = 0
     cancelled = False
     for dataset_name, dataset_df in df.groupby("dataset"):
         if cancelled:
@@ -566,8 +661,19 @@ def run_convert(
             existed = (
                 bids_root / f"sub-{safe_path_component(tasks[0].subject)}"
             ).exists()
+            # The recordings the scan left out are kept with the rest of the
+            # subject's source data when that is asked for: nothing the scan
+            # judged a stopped run or a by-product is lost on a guess.
+            kept_too: list[ConvertTask] = []
+            if src_options.enabled:
+                kept_too = _build_tasks_for_subject(
+                    _rows_of(left_out, dataset_name, subject), bids_root, files_by_uid,
+                    source_search_roots=source_search_roots,
+                    skip_residuals=skip_residuals, force_edf=force_edf, spec=spec,
+                    options=task_options,
+                )
             try:
-                _convert_subject(
+                n_task_failed += _convert_subject(
                     tasks, bids_root, backends,
                     n_jobs=n_jobs, on_existing=on_existing,
                     dcm2niix_version=dcm2niix_version,
@@ -579,7 +685,11 @@ def run_convert(
                     intended_for=intended_for,
                     b0_field=b0_field,
                     sourcedata=src_options,
+                    sourcedata_also=kept_too,
+                    meg_config=meg_config,
+                    empty_rooms=empty_rooms,
                 )
+                n_left_out_kept += _kept_in_sourcedata(bids_root, tasks[0].subject, kept_too)
                 if existed:
                     n_merged += 1
                 else:
@@ -604,11 +714,23 @@ def run_convert(
         parts.append(f"{n_collision} collision(s)")
     if n_failed:
         parts.append(f"{n_failed} failed")
+    if n_task_failed:
+        parts.append(f"{n_task_failed} recording(s) failed")
     log.info("convert summary: %s", ", ".join(parts))
+    counts = {k: int(n) for k, n in left_out["left_out_kind"].value_counts().items()}
+    note = ConvertSummary(left_out=counts, left_out_kept=n_left_out_kept).left_out_note(
+        "convert with --sourcedata copy (or archive)")
+    if note and not dry_run:
+        log.info("%s", note)
 
     if cancelled:
         log.warning("conversion stopped by user before all subjects were processed")
         return 130  # 128 + SIGINT, conventional "interrupted" code
+    if summary is not None:
+        summary.failed_subjects = n_failed
+        summary.failed_recordings = n_task_failed
+        summary.left_out = counts
+        summary.left_out_kept = n_left_out_kept
     return 0 if n_failed == 0 else 1
 
 
@@ -633,9 +755,15 @@ def _convert_subject(
     intended_for: str = "uri",
     b0_field: bool = True,
     sourcedata: Optional[SourcedataOptions] = None,
-) -> None:
+    sourcedata_also: Sequence[ConvertTask] = (),
+    meg_config=None,
+    empty_rooms: Optional[dict[str, str]] = None,
+) -> int:
     """Run Phases 1–3 for a single (dataset, subject, session) group, then
-    keep its source data when asked."""
+    keep its source data when asked, with that of ``sourcedata_also`` (the
+    subject's recordings the scan left out). Returns how many of its tasks
+    failed (a task can fail while the subject still commits what the others
+    made)."""
     subject = tasks[0].subject
     # Subject label is inventory-derived (user-editable). Sanitise into
     # a portable path component so a stray ``|``, ``:`` or trailing dot
@@ -646,6 +774,7 @@ def _convert_subject(
     source_staging = bids_root / ".tmp_bidsmgr" / "sourcedata" / subj_segment
 
     results: list[ConvertResult] = []
+    n_task_failed = 0
     failed_phase: Optional[str] = None
     exception_obj: Optional[BaseException] = None
 
@@ -666,6 +795,15 @@ def _convert_subject(
         # EEG/MEG sidecar/channels/events enrichment from the recording-
         # metadata spec (no-op for MRI-only subjects or when spec is None).
         n_enriched = enrich_recording_sidecars(staging, tasks, spec)
+        # MEG: what the recording says that mne-bids leaves out (dewar
+        # position, filters, model, coils, MaxFilter), the empty room of the
+        # day, and the coordinate system's landmarks and coils kept apart.
+        from ..fixups.meg_sidecar import enrich_meg_sidecars
+        from ..recording_meta.meg_config import DEFAULT as _MEG_DEFAULT
+
+        n_enriched += enrich_meg_sidecars(staging, tasks,
+                                          config=meg_config or _MEG_DEFAULT,
+                                          empty_rooms=empty_rooms)
         # PET sidecar enrichment: rename DICOM-derived keys to their BIDS
         # names, fill the radiochemistry the scanner cannot record, fix the
         # fields BIDS types as per-frame arrays, and prune the patient
@@ -760,8 +898,17 @@ def _convert_subject(
         )
         log.info("committed sub-%s to %s", subject, target)
         if sourcedata is not None and sourcedata.enabled:
-            _keep_source_data(tasks, sourcedata, bids_root, subj_segment, source_staging,
-                              on_existing=on_existing, cancel_check=cancel_check)
+            _keep_source_data([*tasks, *sourcedata_also], sourcedata, bids_root, subj_segment,
+                              source_staging, on_existing=on_existing,
+                              cancel_check=cancel_check)
+        else:
+            # A MaxFilter output's log is kept even without the source data:
+            # small, and the only record of how the file was processed (D8).
+            logs = _maxfilter_logs(tasks)
+            if logs:
+                _keep_source_data(logs, SourcedataOptions.parse("copy", "meg"), bids_root,
+                                  subj_segment, source_staging, on_existing=on_existing,
+                                  cancel_check=cancel_check)
 
     except OperationCancelled:
         # User Stop, not a failure: no forensic error log. The ``finally``
@@ -824,6 +971,7 @@ def _convert_subject(
         if exception_obj is None:
             for r in results:
                 if not r.success:
+                    n_task_failed += 1
                     log.warning(
                         "sub-%s task %s failed: %s",
                         subject, r.task.basename, r.error,
@@ -840,6 +988,7 @@ def _convert_subject(
                             "sub-%s task %s dcm2niix stderr (tail):\n%s",
                             subject, r.task.basename, tail,
                         )
+    return n_task_failed
 
 
 def _phase1_parallel_dcm2niix(
@@ -1194,6 +1343,35 @@ def _merge_commit(
         _rename_into_place(staging_subject, target)
         return (len(staged), 0, 0)
 
+    # A series already in this subject under ANOTHER name (a re-scan named it
+    # differently: a changed setting, a new classifier default) is not a file
+    # collision, so the name-by-name merge below would add a second copy of
+    # it. Names once converted stay: it is kept out unless "replace" says to
+    # write it anyway.
+    again = _already_converted(staging_subject, target)
+    held_back = 0
+    if again:
+        lines = [f"{new} (in the dataset as {', '.join(old)})" for new, old in sorted(again.items())]
+        if on_existing == "error":
+            raise CollisionAbort(
+                f"{target.name}: {len(again)} recording(s) are already in the dataset under "
+                f"another name: {'; '.join(lines[:3])}; aborted (rename them in the Editor, "
+                f"or use --on-existing replace to write them under the new name too)"
+            )
+        if on_existing == "replace":
+            log.warning("%s: written under a new name although the same series is already in "
+                        "the dataset: %s", target.name, "; ".join(lines))
+        else:
+            before = len(staged)
+            staged = [p for p in staged
+                      if _recording_stem(p.relative_to(staging_subject)) not in again]
+            held_back = before - len(staged)
+            log.warning(
+                "%s: %d recording(s) not written, because the same series is already in the "
+                "dataset under another name: %s. Rename them in the Editor, or convert with "
+                "--on-existing replace to write them under the new name too.",
+                target.name, len(again), "; ".join(lines))
+
     colliding = [p for p in staged if (target / p.relative_to(staging_subject)).exists()]
     if colliding and on_existing == "error":
         rels = ", ".join(str(p.relative_to(staging_subject)) for p in colliding[:5])
@@ -1254,7 +1432,58 @@ def _merge_commit(
             "merged into existing %s: %d added, %d replaced, %d kept%s",
             target, added, replaced, kept, tail,
         )
-    return (added, replaced, kept)
+    return (added, replaced, kept + held_back)
+
+
+def _recording_stem(rel: Path) -> str:
+    """A file's recording, as its path without the extension: every file of
+    one recording (``.nii.gz``, ``.json``, ``.bval``) shares it."""
+    name = rel.name
+    stem = name.split(".", 1)[0]
+    return (rel.parent / stem).as_posix()
+
+
+def _series_in(folder: Path) -> dict[str, set[str]]:
+    """``{SeriesInstanceUID: {recording stems}}`` from the sidecars under
+    ``folder`` (dcm2niix keeps the UID, ``-ba n``)."""
+    out: dict[str, set[str]] = defaultdict(set)
+    for js in folder.rglob("*.json"):
+        rel = js.relative_to(folder)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        try:
+            data = json.loads(js.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        uid = data.get("SeriesInstanceUID") if isinstance(data, dict) else None
+        if isinstance(uid, str) and uid.strip():
+            out[uid.strip()].add(_recording_stem(rel))
+    return out
+
+
+def _already_converted(staging_subject: Path, target: Path) -> dict[str, list[str]]:
+    """``{staged recording: [names it already has in the subject]}`` for every
+    staged recording whose series is in the subject under another name.
+
+    An anonymised dataset holds pseudonymised UIDs; its own state gives the
+    same pseudonym for the staged UID, so the series is still recognised.
+    """
+    existing = _series_in(target)
+    if not existing:
+        return {}
+    from ..anonymise import state as anon_state
+
+    root = target.parent
+    pseudonym = (anon_state.load(root).uid
+                 if (root / anon_state.STATE_FILE).is_file() else None)
+    out: dict[str, list[str]] = {}
+    for uid, stems in _series_in(staging_subject).items():
+        known = existing.get(uid) or (existing.get(pseudonym(uid)) if pseudonym else None)
+        if not known:
+            continue
+        for stem in stems - known:
+            out[stem] = sorted(known)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1283,6 +1512,71 @@ def _user_fieldmap_links(results: list[ConvertResult],
         for name in images.get(res.task.row_id, []):
             links[name] = targets
     return links
+
+
+def _left_out_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """The rows the scan left out (:func:`left_out_kind`) that have a name,
+    their kind in ``left_out_kind``."""
+    out = df.copy()
+    out["left_out_kind"] = [left_out_kind(row) for _, row in df.iterrows()]
+    out = out[out["left_out_kind"] != ""]
+    if "bids_name" in out.columns:
+        out = out[out["bids_name"].astype(str).str.len() > 0]
+    return out
+
+
+def _rows_of(df: pd.DataFrame, dataset: str, participant: str) -> pd.DataFrame:
+    """``df``'s rows of one participant of one dataset."""
+    if df.empty:
+        return df
+    return df[(df["dataset"] == dataset) & (df["participant_id"] == participant)]
+
+
+def _maxfilter_logs(tasks: Sequence[ConvertTask]) -> list[ConvertTask]:
+    """The MaxFilter logs beside this subject's processed MEG recordings, as
+    tasks of their own so ``sourcedata`` keeps them alone."""
+    from ..converter.sourcedata import MAXFILTER_LOG_EXTENSIONS
+
+    out = []
+    for task in tasks:
+        if task.datatype != "meg" or not (task.entities or {}).get("processing") \
+                or not task.source_files:
+            continue
+        source = Path(task.source_files[0])
+        stem = source.name[: -len(".fif.gz")] if source.name.lower().endswith(".fif.gz") \
+            else source.stem
+        try:
+            here = {n.lower(): n for n in os.listdir(source.parent)}
+        except OSError:
+            continue
+        for ext in MAXFILTER_LOG_EXTENSIONS:
+            real = here.get((stem + ext).lower())
+            if real is not None:
+                out.append(task.model_copy(update={"source_files": (source.parent / real,),
+                                                   "series_uid": ""}))
+                break
+    return out
+
+
+def _kept_in_sourcedata(bids_root: Path, subject: str, tasks: Sequence[ConvertTask]) -> int:
+    """How many of ``tasks`` have their source in the subject's
+    ``sourcedata/`` manifest: read back, since a copy can fail without
+    failing the subject."""
+    from ..converter import sourcedata as _sd
+
+    if not tasks:
+        return 0
+    manifest = (bids_root / _sd.SOURCEDATA / f"sub-{safe_path_component(subject)}"
+                / _sd.MANIFEST)
+    sources = {k.source for k in _sd.read_manifest(manifest).values()}
+    count = 0
+    for task in tasks:
+        if not task.source_files:
+            continue
+        first = str(Path(task.source_files[0]))
+        if first in sources or any(s.startswith(first + os.sep) for s in sources):
+            count += 1
+    return count
 
 
 def _filter_convertible_rows(df: pd.DataFrame) -> pd.DataFrame:
@@ -1516,6 +1810,10 @@ def _row_to_task_mri(
         drop_volumes=_drop_volumes_for(row, datatype, suffix, options.drop_volumes),
         physio_layout=options.physio_layout,
         physio_align=options.physio_align,
+        # Siemens rf_map: named by the scan's session rule, or a TB1RFM row
+        # (one series, the image and its flip-angle map; classifier.qmri).
+        split_frame_kinds=suffix == "TB1RFM"
+        or "+rf_map" in str(row.get("bids_guess_classifier", "") or ""),
     )
 
 
@@ -2014,15 +2312,23 @@ def _result_dump(r: ConvertResult) -> dict:
 
 
 def _dcm2niix_version_string(binary: Path) -> str:
-    """Capture ``dcm2niix --version`` output for provenance."""
+    """dcm2niix's version banner, for the provenance in ``GeneratedBy``.
+
+    ``dcm2niix -h`` prints the banner ("Chris Rorden's dcm2niiX version
+    v1.0.20261029 ...") and then its usage text. Two lines used to be kept,
+    and the second is "usage: dcm2niix [options] <in_folder>", which ended up
+    in every dataset_description.json. Only the banner is the version.
+    """
     try:
         proc = subprocess.run(
             [str(binary), "-h"], capture_output=True, text=True, timeout=10,
         )
-        first = (proc.stdout or proc.stderr).splitlines()[0:2]
-        return " ".join(line.strip() for line in first if line.strip()) or "unknown"
-    except Exception:
+    except Exception:  # noqa: BLE001 - provenance is best effort
         return "unknown"
+    lines = [line.strip() for line in (proc.stdout or proc.stderr or "").splitlines()
+             if line.strip()]
+    banner = next((line for line in lines if "version" in line.lower()), "")
+    return banner or (lines[0] if lines else "unknown")
 
 
 def _utc_stamp() -> str:
@@ -2177,13 +2483,19 @@ def _main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--sourcedata", choices=("none", "copy", "archive"), default="none",
         help="Keep each subject's source files in <dataset>/sourcedata/: as they are "
-             "(copy) or one .tar.gz per series (archive). Default: none. The copies are "
-             "not anonymised.")
+             "(copy) or one .tar.gz per series (archive), with those of the recordings "
+             "the scan left out (stopped runs, by-products, uncorrected reconstructions). "
+             "Default: none. The copies are not anonymised.")
     parser.add_argument(
         "--sourcedata-modalities", default=",".join(SOURCEDATA_MODALITIES),
         metavar="LIST",
         help="Which source data --sourcedata keeps, comma separated, from "
              f"{', '.join(SOURCEDATA_MODALITIES)} (default: all).")
+    parser.add_argument(
+        "--meg-config", type=Path, default=None, metavar="JSON",
+        help="MEG settings (JSON, as bidsmgr-scan --print-meg-config writes): how a "
+             "recorded gantry angle becomes the dewar position and when the head coils "
+             "count as running.")
     parser.add_argument(
         "--raw-root", default=None, type=Path,
         help=(
@@ -2297,6 +2609,12 @@ def _main(argv: Optional[list[str]] = None) -> int:
 
     add_log_arguments(parser)
     args = parser.parse_args(argv)
+    from .scan import load_meg_config
+
+    try:
+        meg_config = load_meg_config(args.meg_config)
+    except (OSError, ValueError) as exc:
+        parser.error(f"--meg-config could not be read: {exc}")
     # One version for the whole run, adopted before any schema question is
     # asked. Without this the flag would reach the validator alone and a
     # dataset could be filled in against one version and checked against
@@ -2348,6 +2666,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
         if args.raw_root is None and seen.state in ("missing", "partial"):
             print(f"warning: {sources.describe(seen, found.root)} Pass --raw-root "
                   "<where the folder is now>, or locate it in the GUI.", file=sys.stderr)
+        summary = ConvertSummary()
         rc = run_convert(
             version.inventory,
             bids_root.parent,
@@ -2374,13 +2693,17 @@ def _main(argv: Optional[list[str]] = None) -> int:
             physio_layout=args.physio_layout.replace("-", "_"),
             physio_align=args.physio_align,
             compress=not args.no_compress,
+            summary=summary,
+            meg_config=meg_config,
             **log_keywords(args),
         )
-        return _anonymise_after(rc, bids_root.parent, [bids_root.name], args)
+        rc = _anonymise_after(rc, bids_root.parent, [bids_root.name], args)
+        return _recordings_failed(rc, summary)
 
     if not args.tsv or not args.bids_parent:
         parser.error("provide tsv and bids_parent, or use --project <dataset>")
 
+    summary = ConvertSummary()
     rc = run_convert(
         Path(args.tsv),
         Path(args.bids_parent),
@@ -2407,10 +2730,25 @@ def _main(argv: Optional[list[str]] = None) -> int:
         physio_layout=args.physio_layout.replace("-", "_"),
         physio_align=args.physio_align,
         compress=not args.no_compress,
+        summary=summary,
+        meg_config=meg_config,
         **log_keywords(args),
     )
     names = [args.dataset] if args.dataset else _dataset_names(Path(args.tsv))
-    return _anonymise_after(rc, Path(args.bids_parent), names, args)
+    rc = _anonymise_after(rc, Path(args.bids_parent), names, args)
+    return _recordings_failed(rc, summary)
+
+
+def _recordings_failed(rc: int, summary: ConvertSummary) -> int:
+    """The command's exit code: 1 when a recording failed even though every
+    subject committed (a script must not read a partial conversion as a
+    success). Checked after ``--anonymise``, which still runs on what was
+    written."""
+    if rc == 0 and summary.failed_recordings:
+        print(f"error: {summary.failed_recordings} recording(s) failed to convert; "
+              "see the log above", file=sys.stderr)
+        return 1
+    return rc
 
 
 def _dataset_names(tsv: Path) -> list[str]:

@@ -40,6 +40,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_chrome import run_modal
 from . import updater
 
 log = logging.getLogger(__name__)
@@ -355,7 +356,7 @@ def _prompt_and_launch_update(
         btn_no = msg.addButton("No", QMessageBox.ButtonRole.RejectRole)
         msg.setDefaultButton(btn_no)
         msg.setEscapeButton(btn_no)
-        msg.exec()
+        run_modal(msg)
 
         clicked = msg.clickedButton()
         if clicked is btn_notes:

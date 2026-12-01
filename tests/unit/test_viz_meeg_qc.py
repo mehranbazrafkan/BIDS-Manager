@@ -249,3 +249,356 @@ class TestTracksAndTypes:
         assert channel_map["kind"] == "image"
         assert channel_map["image"].shape == (8, len(r["times"]))
         assert channel_map["rows"][0] == "E18"
+
+
+def _power_law(n_ch: int, exponent: float, seed: int) -> np.ndarray:
+    """Noise whose power falls as 1/f^exponent (shaped in the frequency domain)."""
+    n = int(SECONDS * SFREQ)
+    rng = np.random.default_rng(seed)
+    spectrum = np.fft.rfft(rng.normal(0, 1, (n_ch, n)), axis=1)
+    freqs = np.fft.rfftfreq(n, 1.0 / SFREQ)
+    freqs[0] = freqs[1]
+    out = np.fft.irfft(spectrum * freqs ** (-exponent / 2.0), n=n, axis=1)
+    return 10e-6 * out / out.std()
+
+
+class TestGaussianWindow:
+    """D11: rectangular segments by default; Gaussian-weighted windows every
+    half segment on request, so an event on an edge is not split in two."""
+
+    def _edge_burst(self) -> np.ndarray:
+        data = _noise()
+        # Six times louder for 1 s centred on the edge between two segments.
+        burst = slice(int(59.5 * SFREQ), int(60.5 * SFREQ))
+        data[:, burst] *= 6.0
+        return data
+
+    def test_rectangular_by_default_on_a_grid_of_segments(self):
+        r = quality(_src(_noise()))
+        assert MeegQcSettings().window == "rectangular" and r["window"] == "rectangular"
+        assert r["step_s"] == r["segment_s"] == pytest.approx(2.0)
+        assert len(r["times"]) == 60
+
+    def test_an_event_on_an_edge_is_split_by_segments_and_found_by_windows(self):
+        level = MeegQcSettings(use_ptp=False)
+        split = quality(_src(self._edge_burst()), settings=level)
+        assert not split["flagged"].any(), "half in each segment, neither off"
+        found = quality(_src(self._edge_burst()),
+                        settings=MeegQcSettings(use_ptp=False, window="gaussian"))
+        assert found["step_s"] == pytest.approx(1.0) and len(found["times"]) == 119
+        centre = int(np.argmin(np.abs(np.asarray(found["times"]) + 1.0 - 60.0)))
+        assert found["flagged"][centre], "the window centred on the edge"
+        from bidsmgr.viz.compute.meeg_qc import flagged_segments
+
+        spans = flagged_segments(found)
+        assert len(spans) == 1 and spans[0][0] <= 59.5 and sum(spans[0]) >= 60.5, \
+            "overlapping windows merged into one stretch"
+        assert "windows flagged" in found["summary"]
+
+    def test_the_plots_and_clicks_follow_the_windows(self):
+        from bidsmgr.viz.compute.meeg_qc import tracks, window_at
+
+        r = quality(_src(_noise()), settings=MeegQcSettings(window="gaussian"))
+        made = {t["id"]: t for t in tracks(r, ["off", "map"])}
+        x = made["off:eeg"]["x"]
+        assert x[0] == pytest.approx(1.0) and np.allclose(np.diff(x), 1.0), \
+            "a value at every window's centre"
+        assert made["off:eeg"]["near"] == pytest.approx(0.5)
+        assert made["map:eeg"]["image_x"] == pytest.approx((0.5, x[-1] + 0.5))
+        assert window_at(r, 10.2) == pytest.approx((9.0, 11.0))
+        assert window_at(r, 10.6) == pytest.approx((10.0, 12.0))
+        assert window_at(quality(_src(_noise())), 10.6) == pytest.approx((10.0, 12.0)), \
+            "rectangular: the segment it falls in"
+
+    def test_weighted_level_with_a_gap(self):
+        from bidsmgr.viz.compute.meeg_qc import _gaussian_weights, _weighted_std
+
+        w = _gaussian_weights(200)
+        assert w.sum() == pytest.approx(1.0) and w.argmax() in (99, 100)
+        x = np.random.default_rng(0).normal(0, 2.0, (3, 4, 200))
+        assert np.allclose(_weighted_std(x, w), 2.0, atol=0.4)
+        x[0, 0, :50] = np.nan
+        out = _weighted_std(x, w)
+        assert np.isfinite(out).all() and out[0, 0] == pytest.approx(2.0, abs=0.6)
+        x[1, 1] = np.nan
+        assert np.isnan(_weighted_std(x, w)[1, 1]), "a window all in a gap has no level"
+
+    def test_heart_and_blinks_at_the_windows(self):
+        from tests.unit.test_heartbeats import _recording
+
+        raw, _beats = _recording(72.0, eog=np.arange(3.0, SECONDS - 1, 4.0))
+        src = SignalSource(path=Path("sub-01_task-x_meg.fif"), raw=raw, kind="meeg")
+        r = quality(src, settings=MeegQcSettings(window="gaussian"))
+        assert len(r["heart"]["rate"]) == len(r["times"]) == len(r["blinks"]["rate"])
+        assert np.nanmedian(r["heart"]["rate"]) == pytest.approx(72.0, rel=0.08)
+
+
+class TestSpectralSlope:
+    def test_the_exponent_of_each_channel(self):
+        data = np.vstack([_power_law(6, 1.0, 1), _power_law(2, 2.0, 2)])
+        r = quality(_src(data))
+        slope = {c["name"]: c["slope"] for c in r["channels"]}
+        for name in ("E00", "E03", "E05"):
+            assert slope[name] == pytest.approx(1.0, abs=0.15)
+        for name in ("E06", "E07"):
+            assert slope[name] == pytest.approx(2.0, abs=0.15)
+        assert all(c["slope_r2"] > 0.8 for c in r["channels"])
+
+    def test_measured_before_the_high_pass(self):
+        """The high-pass that keeps drifts out of the levels would bend the
+        spectrum's low end; the slope is read from the signal as recorded."""
+        data = _power_law(4, 2.0, 3)
+        r = quality(_src(data), settings=MeegQcSettings(highpass_hz=5.0))
+        assert all(c["slope"] == pytest.approx(2.0, abs=0.15) for c in r["channels"])
+
+    def test_line_noise_is_left_out_of_the_fit(self):
+        clean = _power_law(4, 1.0, 4)
+        t = np.arange(clean.shape[1]) / SFREQ
+        hum = clean + 100e-6 * np.sin(2 * np.pi * 50.0 * t)
+        wide = MeegQcSettings(slope_high_hz=100.0)
+
+        def slopes(data, line_freq):
+            r = quality(_src(data), line_freq=line_freq, settings=wide)
+            return np.array([c["slope"] for c in r["channels"]])
+
+        assert np.allclose(slopes(hum, 50.0), slopes(clean, 50.0), atol=1e-9), \
+            "the line's bins are not in the fit"
+        assert not np.allclose(slopes(hum, None), slopes(clean, None), atol=1e-3), \
+            "they are when the line frequency is not known"
+
+    def test_off(self):
+        r = quality(_src(_noise()), settings=MeegQcSettings(slope=False))
+        assert all(c["slope"] is None for c in r["channels"])
+
+    def test_specparam_falls_back_to_the_line_and_says_so(self, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "specparam", None)
+        monkeypatch.setitem(sys.modules, "fooof", None)
+        r = quality(_src(_power_law(4, 1.0, 7)),
+                    settings=MeegQcSettings(slope_method="specparam"))
+        assert r["slope_method"] == "linear"
+        assert "pip install specparam" in r["slope_note"]
+        assert all(c["slope"] == pytest.approx(1.0, abs=0.15) for c in r["channels"])
+
+    def test_specparam_is_not_pulled_by_a_rhythm(self):
+        """An alpha rhythm pulls a straight line; specparam fits it as a peak."""
+        from bidsmgr.viz.compute.meeg_qc import _spectral_model
+
+        if _spectral_model() is None:
+            pytest.skip("neither specparam nor fooof is installed")
+        data = _power_law(4, 1.5, 8)
+        t = np.arange(data.shape[1]) / SFREQ
+        rng = np.random.default_rng(9)
+        for row in data:
+            row += 6e-6 * np.sin(2 * np.pi * (10.0 + 0.3 * rng.normal()) * t)
+        line = quality(_src(data))
+        fitted = quality(_src(data), settings=MeegQcSettings(slope_method="specparam"))
+        assert fitted["slope_method"] == "specparam" and fitted["slope_note"] == ""
+        assert all(c["slope"] == pytest.approx(1.5, abs=0.15) for c in fitted["channels"])
+        assert all(c["slope_r2"] > 0.9 for c in fitted["channels"])
+        assert all(abs(a["slope"] - 1.5) > abs(b["slope"] - 1.5)
+                   for a, b in zip(line["channels"], fitted["channels"]))
+
+    def test_the_same_with_overlapping_windows(self):
+        """Each sample is read once for the slope, whatever the windows."""
+        data = _power_law(3, 1.5, 6)
+        a = [c["slope"] for c in quality(_src(data))["channels"]]
+        b = [c["slope"] for c in quality(_src(data), settings=MeegQcSettings(
+            window="gaussian"))["channels"]]
+        assert np.allclose(a, b, atol=0.02)
+
+
+class TestMegCorrelation:
+    def _independent_grads(self) -> np.ndarray:
+        """Planar gradiometers measure local gradients: at one level, but
+        not following each other (MNE's Vectorview sample: 203 of 204 under
+        0.6 after the projectors)."""
+        n = int(SECONDS * SFREQ)
+        return 4e-12 * np.random.default_rng(8).normal(0, 1, (12, n))
+
+    def test_meg_channels_are_judged_by_level_alone(self):
+        r = quality(_src(self._independent_grads(), ["grad"] * 12))
+        assert r["suggested_bads"] == []
+        assert all("uncorrelated" not in c["reasons"] for c in r["channels"])
+
+    def test_unless_asked(self):
+        r = quality(_src(self._independent_grads(), ["grad"] * 12),
+                    settings=MeegQcSettings(correlation_meg=True))
+        assert sum("uncorrelated" in c["reasons"] for c in r["channels"]) >= 10
+
+    def test_a_loud_meg_channel_is_noisy_whatever_it_follows(self):
+        data = self._independent_grads()
+        data[4] += np.random.default_rng(9).normal(0, 30e-12, data.shape[1])
+        r = quality(_src(data, ["grad"] * 12))
+        assert r["suggested_bads"] == ["E04"]
+
+
+class TestTheRecording:
+    def _with_heart(self, ecg_regular: bool = True):
+        from tests.unit.test_heartbeats import _recording
+
+        raw, _beats = _recording(72.0, ecg="regular" if ecg_regular else "random",
+                                 eog=np.arange(3.0, SECONDS - 1, 4.0))
+        return SignalSource(path=Path("sub-01_task-x_meg.fif"), raw=raw, kind="meeg")
+
+    def test_heart_and_blinks(self):
+        r = quality(self._with_heart())
+        assert r["heart"]["believed"] and r["heart"]["source"] == "ECG003"
+        assert r["heart"]["rate_bpm"] == pytest.approx(72.0, rel=0.05)
+        assert np.nanmedian(r["heart"]["rate"]) == pytest.approx(72.0, rel=0.08)
+        assert r["blinks"]["per_minute"] == pytest.approx(14.5, abs=1.0)
+        assert "Heart 72 bpm, from ECG003" in r["summary"]
+        assert "blinks per minute" in r["summary"]
+        assert all(c.get("cardiac") is not None for c in r["channels"])
+
+    def test_no_heartbeat_is_said(self):
+        r = quality(self._with_heart(ecg_regular=False),
+                    settings=MeegQcSettings(heart=True))
+        assert r["heart"]["source"] == "magnetometers"
+        assert "ECG003 gives no steady rhythm" in r["summary"]
+
+    def test_off(self):
+        r = quality(self._with_heart(), settings=MeegQcSettings(heart=False))
+        assert r["heart"] is None and r["blinks"] is None
+        assert "Heart" not in r["summary"]
+
+    def test_heart_and_blink_tracks(self):
+        from bidsmgr.viz.compute.meeg_qc import tracks
+
+        r = quality(self._with_heart())
+        made = tracks(r, ["heart", "blinks", "off"])
+        assert [t["id"] for t in made] == ["heart", "blinks", "off:mag"], \
+            "one track each for the whole recording, before the per-type ones"
+        heart, blink = made[0], made[1]
+        assert heart["colour"] == "ecg" and heart["unit"] == "bpm"
+        assert [t["explain"] for t in made] == ["plot.meeg.heart", "plot.meeg.blinks",
+                                                "plot.meeg.off"]
+        assert blink["colour"] == "eog" and blink["unit"] == "per minute"
+        assert heart["ys"][0].shape == heart["x"].shape
+        assert "72 bpm" in heart["summary"]
+        eeg_only = quality(_src(_noise()))
+        assert eeg_only["heart"] is None, "no ECG, no magnetometers: nowhere to look"
+        assert "eart" not in eeg_only["summary"]
+        assert tracks(eeg_only, ["heart", "blinks"]) == [], "nothing to draw without them"
+
+    def test_beats_and_blinks_become_an_event_source(self):
+        from bidsmgr.viz.compute.meeg_qc import qc_events
+        from bidsmgr.viz.data.signal import QC_EVENTS, resampled
+
+        src = self._with_heart()
+        src.start_time = 100.0
+        r = quality(src)
+        events = qc_events(r)
+        beats = [e for e in events if e.label == "heartbeat"]
+        blinks = [e for e in events if e.label == "blink"]
+        assert len(beats) == len(r["heart"]["beats"]) and len(blinks) == len(r["blinks"]["times"])
+        assert [e.onset for e in events] == sorted(e.onset for e in events)
+        from typing import get_args
+
+        from bidsmgr.viz.scene import EventSource
+
+        assert QC_EVENTS in get_args(EventSource), "a source the scene can hold"
+        assert QC_EVENTS not in src.event_sources(), "nothing before QC has run"
+        src.events_qc = events
+        assert src.event_sources()[-1] == QC_EVENTS
+        assert all(e not in src.events("auto") for e in src.events(QC_EVENTS)), \
+            "never among the automatic events"
+        shown = src.events(QC_EVENTS)
+        assert shown[0].onset == pytest.approx(events[0].onset + 100.0), "in run time"
+        assert resampled(src, 250.0).events_qc == events
+        unbelieved = quality(self._with_heart(ecg_regular=False),
+                             settings=MeegQcSettings(heart=True))
+        unbelieved["heart"]["believed"] = False
+        assert all(e.label == "blink" for e in qc_events(unbelieved)), \
+            "beats nobody believes are not drawn"
+
+    def test_maxfilter_log_beside_the_recording(self, tmp_path):
+        from tests.unit.test_heartbeats import _recording
+
+        raw, _beats = _recording(72.0, mags=8)
+        raw.rename_channels({f"MEG{k:04d}": f"MEG{(k + 1) * 10 + 1:04d}" for k in range(8)})
+        recording = tmp_path / "task_click.fif"
+        recording.write_bytes(b"")
+        (tmp_path / "notes.txt").write_text("not a log")
+        (tmp_path / "task_click_tsss.txt").write_text(
+            "Opened FIFF file /data/meg/task_click.fif\n"
+            "Static bad channels (2): 11 31\n")
+        src = SignalSource(path=recording, raw=raw, kind="meeg")
+        r = quality(src)
+        assert r["maxfilter_bads"] == ["MEG0011", "MEG0031"]
+        marked = sorted(c["name"] for c in r["channels"] if c.get("maxfilter_bad"))
+        assert marked == ["MEG0011", "MEG0031"]
+        other = tmp_path / "task_rest_meg.fif"
+        other.write_bytes(b"")
+        assert quality(SignalSource(path=other, raw=raw, kind="meeg"))["maxfilter_bads"] is None, \
+            "a log of another recording is not this one's"
+
+
+class TestEmptyRoom:
+    """The SNR of each MEG channel over the same channel in the empty room."""
+
+    def _write(self, path, scale_signal: float, sfreq: float = SFREQ, noise: float = 1.0,
+               seed: int = 0) -> Path:
+        rng = np.random.default_rng(seed)
+        n = int(60 * sfreq)
+        data = noise * rng.normal(0, 1, (8, n))
+        if scale_signal:
+            shared = rng.normal(0, 1, (2, n))
+            data += scale_signal * (rng.uniform(0.7, 1.0, (8, 2)) @ shared) / np.sqrt(1.4)
+        info = mne.create_info([f"MEG{k:04d}" for k in range(8)], sfreq, "mag", verbose=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mne.io.RawArray(1e-13 * data, info, verbose=False).save(str(path), verbose=False)
+        return path
+
+    def _qc(self, path, **settings):
+        from bidsmgr.viz.data.signal import open_meeg
+
+        return quality(open_meeg(path), settings=MeegQcSettings(**settings))
+
+    def test_against_the_room_in_the_same_folder(self, tmp_path):
+        rec = self._write(tmp_path / "task_rest_meg.fif", 3.0)
+        self._write(tmp_path / "task_empty_meg.fif", 0.0, seed=1)
+        r = self._qc(rec)
+        room = r["empty_room"]
+        assert room["name"] == "task_empty_meg.fif"
+        assert room["how"] == "the empty-room recording in the same folder"
+        assert room["median_db"]["mag"] == pytest.approx(10.0, abs=1.5), \
+            "signal nine times the noise's power: 10 dB"
+        assert all(c["snr_db"] == pytest.approx(10.0, abs=2.5) for c in r["channels"])
+        assert "SNR against the empty room MEG mag 10\u00a0dB" in r["summary"]
+
+    def test_a_room_at_another_sampling_rate(self, tmp_path):
+        """Power DENSITY: white noise of the same density at half the rate
+        reads the same."""
+        rec = self._write(tmp_path / "task_rest_meg.fif", 3.0)
+        self._write(tmp_path / "task_noise_meg.fif", 0.0, sfreq=SFREQ / 2, noise=np.sqrt(0.5),
+                    seed=1)
+        assert self._qc(rec)["empty_room"]["median_db"]["mag"] == pytest.approx(10.0, abs=1.5)
+
+    def test_in_a_dataset_only_the_stated_link(self, tmp_path):
+        import json
+
+        (tmp_path / "dataset_description.json").write_text('{"Name": "x", "BIDSVersion": "1.11.2"}')
+        rec = self._write(tmp_path / "sub-01/meg/sub-01_task-rest_meg.fif", 3.0)
+        self._write(tmp_path / "sub-01/meg/sub-01_task-noise_meg.fif", 0.0, seed=1)
+        assert self._qc(rec)["empty_room"] is None, "no AssociatedEmptyRoom: none guessed"
+        shared = "sub-emptyroom/ses-20261125/meg/sub-emptyroom_ses-20261125_task-noise_meg.fif"
+        self._write(tmp_path / shared, 0.0, seed=2)
+        sidecar = rec.with_name("sub-01_task-rest_meg.json")
+        sidecar.write_text(json.dumps({"AssociatedEmptyRoom": "bids::" + shared}))
+        room = self._qc(rec)["empty_room"]
+        assert room["how"] == "AssociatedEmptyRoom"
+        assert room["name"] == "sub-emptyroom_ses-20261125_task-noise_meg.fif"
+
+    def test_an_empty_room_is_not_compared_with_itself(self, tmp_path):
+        self._write(tmp_path / "task_rest_meg.fif", 3.0)
+        room = self._write(tmp_path / "task_empty_meg.fif", 0.0, seed=1)
+        assert self._qc(room)["empty_room"] is None
+
+    def test_off(self, tmp_path):
+        rec = self._write(tmp_path / "task_rest_meg.fif", 3.0)
+        self._write(tmp_path / "task_empty_meg.fif", 0.0, seed=1)
+        r = self._qc(rec, snr=False)
+        assert r["empty_room"] is None and all("snr_db" not in c for c in r["channels"])
+

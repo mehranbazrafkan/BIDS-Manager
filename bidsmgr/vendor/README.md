@@ -31,7 +31,7 @@ clean. The current motivation list:
 ### `bidsmgr.vendor.bidsval`
 
 **Upstream:** `bidsval` (`karellopez/bidsval`, MIT), vendored at **0.1.1 plus
-local additions**, so the copy reports `0.1.1+bidsmgr.3`.
+local additions**, so the copy reports `0.1.1+bidsmgr.4`.
 
 "Ahead of upstream" applies to exactly one of the three differences below.
 The other two are ADAPTATIONS that vendoring requires and that would be wrong
@@ -87,7 +87,7 @@ IntendedFor. 1,000 files in one folder: 64.6 s before, 17.7 s after, the same
    without it, before the GUI could start.
 2. **The version lookup.** There is no `bidsval` distribution here, so
    `version("bidsval")` described the installed copy or fell back to
-   `"0.0.0"`. Stated literally now, as `0.1.1+bidsmgr.3`. The local segment
+   `"0.0.0"`. Stated literally now, as `0.1.1+bidsmgr.4`. The local segment
    is PEP 440's local version identifier and is load-bearing: plain `0.1.1`
    would name a PyPI artefact that does not contain change 3 below. Bump the
    local segment when the local delta changes, and drop it once upstream
@@ -114,11 +114,22 @@ That file now also blocks the installed package outright and does real work
 through the copy, which is the only check that covers every way a module can
 be named.
 
-**The bundled schemas travel too.** `schema/bundled/*.json` (2.9 MB, six BIDS
-versions) is the data the resolver resolves against. Copying the code without
+**The bundled schemas travel too.** `schema/bundled/*.json` (3.5 MB, seven BIDS
+versions, 1.8.0 to 1.11.2) is the data the resolver resolves against. Copying the code without
 it ships a validator with nothing to validate against; it is listed in
 `pyproject.toml` under `[tool.setuptools.package-data]`, because package data
 is opt-in and a correct tree otherwise still builds a broken wheel.
+
+**BIDS 1.11.2, schema 2.0 (2026-11-30, `+bidsmgr.4`).** `1.11.2.json` is the
+`schema.json` of `bidsschematools` 2.0.1 and is the default
+(`schema/resolve.DEFAULT_VERSION`). Schema 2.0 moved `rules.dataset_metadata`
+into `rules.json.dataset`, `rules.json.atlas` and `rules.json.genetics` (same
+rules), added `rules.sidecars.phenotype`, `BigDelta`/`SmallDelta` and the
+`funcgii` extension, and dropped the error rule `BrainvisionLinksBroken`.
+VENDORED CHANGE in `schema/fields.py` (`_dataset_metadata_rules`): the
+dataset_description form reads both places (it read only the old one and was
+empty on 1.11.2). The rule engine needed no change: it walks every group it
+finds and skips missing ones.
 
 Dependencies are unchanged: `bidsschematools`, `pydantic`, `nibabel`,
 `pandas`, `mne` and `pyyaml`, all already shipped.
@@ -262,43 +273,6 @@ upstream patch is genuinely worth chasing. If the upstream resumes
 work, we can re-sync. If we extend the code, we keep it in-tree and
 upstream is welcome to take the diff back. Either way the file
 headers stay attributed to the original authors.
-
-
-### `bidsmgr.vendor.dcm2niix_win`
-
-**Upstream:** `dcm2niix` (Chris Rorden and contributors). BSD 2-Clause,
-shipped unchanged as `LICENSE` beside the binary, as clause 2 requires of
-any redistribution in binary form. Source:
-<https://github.com/rordenlab/dcm2niix>, branch `development`, commit
-`fda9c11`.
-
-**What it is:** not source, unlike the other two. One compiled
-`dcm2niix.exe` for Windows x86-64, built with MinGW-w64 GCC and a linker
-stack reserve of exactly 16,777,216 bytes. The MinGW runtime is linked
-statically: the executable imports only `KERNEL32`, `ADVAPI32` and the
-Universal CRT, all present on any Windows that can run Python 3.10, so it
-does not depend on a toolchain being installed.
-
-**Why vendored:** the released Windows dcm2niix cannot convert MR
-spectroscopy. It reserves 16,388,608 bytes of stack, the frames an MSVC
-build emits for a Siemens `svs_se` series need more, and Windows kills the
-process with `0xC00000FD` (`STATUS_STACK_OVERFLOW`) and an empty stderr.
-Measured, how it was built and why a GCC build at the SAME reserve works:
-`dcm2niix_win/PROVENANCE.md`.
-
-**How it is used:** as a fallback only, never in preference to the wheel.
-`classifier.dcm2niix_bidsguess.run_dcm2niix` runs the pinned wheel binary
-first and retries with this one only on that exact exit code, so a genuine
-conversion failure is reported as itself. It is a narrower build (JPEG 2000,
-JPEG-LS, TurboJPEG, Jasper and Zstandard are off), which is why it is never
-the first choice. `vendored_dcm2niix()` returns `None` off Windows and on
-Windows for any architecture but x86-64.
-
-**When to delete it:** when a released `dcm2niix` wheel reserves
-16,777,216. The fix is submitted upstream from `karellopez/dcm2niix`, branch
-`fix/windows-msvc-stack-spectroscopy`. Delete the directory, its
-`package-data` entry in `pyproject.toml` and the fallback branch of
-`run_dcm2niix` together.
 
 
 ### `bidsmgr.vendor.niivue_colormaps`

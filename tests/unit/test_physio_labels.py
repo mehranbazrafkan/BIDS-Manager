@@ -42,8 +42,11 @@ from bidsmgr.vendor.bidsphysio.base.bidsphysio import (
 
 
 def _patterns() -> dict[str, str]:
-    """``recording`` entity pattern per BIDS version, from bidsval."""
-    import bidsval.schema as bs
+    """``recording`` entity pattern per BIDS version, from the bidsval copy
+    BIDS Manager ships (``bidsmgr.vendor.bidsval``; the standalone package is
+    not a dependency, so importing it passed only where it happened to be
+    installed)."""
+    from bidsmgr.vendor.bidsval import schema as bs
 
     out: dict[str, str] = {}
     for version in sorted(bs.available_versions()):

@@ -252,6 +252,14 @@ class EditEntitiesDialog(QDialog):
             "the recording they belong to.",
         )
 
+    def _texts_changing(self) -> None:
+        """The help texts above the preview are about to change: let the
+        splitter hold the controls at the height the new text needs (they
+        wrap to more lines at a large font)."""
+        split = getattr(self, "_split", None)
+        if split is not None:
+            split.fit_controls_soon()
+
     def _on_scope_changed(self) -> None:
         """A wider or narrower scope means different entities are offerable.
 
@@ -260,6 +268,7 @@ class EditEntitiesDialog(QDialog):
         filtered: widening from one func run to the whole subject brings in
         entities other datatypes allow, and narrowing takes them away again.
         """
+        self._texts_changing()
         self._targets = self._scope_bar.targets()
         self._describe_scope()
         self._reload_entities()
@@ -281,6 +290,7 @@ class EditEntitiesDialog(QDialog):
         return self._mode.currentData() == REMOVE
 
     def _reload_entities(self) -> None:
+        self._texts_changing()
         removing = self._is_removing()
         # ``setRowVisible`` rather than hiding the two widgets: a hidden widget
         # still occupies its row in a QFormLayout, so the dialog kept a blank
@@ -354,6 +364,7 @@ class EditEntitiesDialog(QDialog):
         return self._slots[0] if self._slots else None
 
     def _on_entity_changed(self) -> None:
+        self._texts_changing()
         slot = self._slot()
         if slot is None:
             return
@@ -404,6 +415,7 @@ class EditEntitiesDialog(QDialog):
         self._refresh_plan()
 
     def _refresh_plan(self) -> None:
+        self._texts_changing()
         self._plan = None
         self._ok.setEnabled(False)
         slot = self._slot()

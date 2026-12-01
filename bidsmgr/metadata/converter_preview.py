@@ -238,6 +238,8 @@ def preview_by_row(df) -> dict[str, dict[str, Any]]:
 
         datatype = str(row.get("datatype", "") or "").strip()
         suffix = str(row.get("bids_guess_suffix", "") or "").strip()
+        from ..recording_meta.meg_header import RECORDED_VALUES
+
         kept = {
             name: value
             for name, value in derived.items()
@@ -245,6 +247,7 @@ def preview_by_row(df) -> dict[str, dict[str, Any]]:
             and name not in CONVERTER_PRIVATE
             and (
                 not datatype
+                or name == RECORDED_VALUES       # ours: kept beside the standard's
                 or schema_mod.field_applies(name, datatype, suffix or datatype)
             )
         }

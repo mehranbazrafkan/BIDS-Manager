@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QLabel, QMenu, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from ...dialog_chrome import run_modal
 from ....viz import layouts, views
 from ....viz.bids import BidsContext, bids_context
 from ....viz.compute import colormaps
@@ -557,7 +558,7 @@ class VolumePresenter:
             from ..panels.figure_dialog import FigureDialog
 
             dlg = FigureDialog("Save the mosaic figure", parent=self.viewer)
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            if run_modal(dlg) != QDialog.DialogCode.Accepted:
                 return None
             scale, transparent = dlg.values()
         return self.viewer.save_screenshot(path, scale=scale, transparent=transparent)

@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_chrome import run_modal
 from ..deface import run as deface_run
 from ..editor.types import FileVerdict, Severity, ValidationReport
 from ..workers import FileReportWorker, FolderReportWorker, ReportWorker
@@ -900,7 +901,7 @@ class EditorPanel(QWidget):
         view = box.addButton("View only", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(as_project)
-        box.exec()
+        run_modal(box)
         clicked = box.clickedButton()
         return "project" if clicked is as_project else "view" if clicked is view else ""
 
@@ -1482,7 +1483,7 @@ class EditorPanel(QWidget):
             root, parent=self, entity=entity, value=value,
             focus=Path(focus) if focus else None,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         # Paths the panes are holding may no longer exist.
         self._sidecar_form.set_file(None, None, None)
@@ -1523,7 +1524,7 @@ class EditorPanel(QWidget):
         dlg = EditEntitiesDialog(
             root, chosen, parent=self, mode=mode, session_mode=session_mode,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         self._sidecar_form.set_file(None, None, None)
         self._reload_open_image()
@@ -1549,7 +1550,7 @@ class EditorPanel(QWidget):
             return
         chosen = [Path(t) for t in (targets or self._tree_pane.selected_paths())]
         dlg = DeleteDialog(root, chosen, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         # Deliberately clears the centre pane before refreshing: the file it
         # was showing is one of the things that may have just been deleted.
@@ -1569,7 +1570,7 @@ class EditorPanel(QWidget):
             return
         chosen = [Path(t) for t in (targets or self._tree_pane.selected_paths())]
         dlg = CompressionDialog(root, chosen, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         renamed = dlg.renamed()
         opened = self._open_path
@@ -1652,7 +1653,7 @@ class EditorPanel(QWidget):
             if Path(t).is_file()
         ]
         dlg = LinkageDialog(root, chosen[0] if chosen else None, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         self._sidecar_form.set_file(None, None, None)
         self._tree_pane.set_root(root)
@@ -1667,7 +1668,7 @@ class EditorPanel(QWidget):
         if root is None:
             return
         dlg = ReplaceValueDialog(root, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         self._sidecar_form.set_file(None, None, None)
         self._reload_open_image()
@@ -1683,7 +1684,7 @@ class EditorPanel(QWidget):
         if root is None:
             return
         dlg = PadValuesDialog(root, parent=self)
-        dlg.exec()
+        run_modal(dlg)
         if dlg.applied_count():
             # Files moved, so whatever the panes are holding may be gone.
             self._sidecar_form.set_file(None, None, None)
@@ -1728,7 +1729,7 @@ class EditorPanel(QWidget):
         if root is None:
             return
         dlg = CoherenceDialog(root, parent=self)
-        dlg.exec()
+        run_modal(dlg)
         if dlg.applied_count():
             self._sidecar_form.set_file(None, None, None)
             self._tree_pane.set_root(root)
@@ -1746,7 +1747,7 @@ class EditorPanel(QWidget):
             return
         scope = scope_of(root, [Path(t) for t in targets]) if targets else None
         dlg = AnonymiseDialog(root, parent=self, scope=scope)
-        if dlg.exec() and dlg.written():
+        if run_modal(dlg) and dlg.written():
             self._sidecar_form.set_file(None, None, None)
             self._tree_pane.set_root(root)
             if self._open_path is not None:
@@ -1767,7 +1768,7 @@ class EditorPanel(QWidget):
         if root is None:
             return
         dlg = TablesDialog(root, parent=self)
-        if dlg.exec() and dlg.written():
+        if run_modal(dlg) and dlg.written():
             self._tree_pane.set_root(root)
             if self._open_path is not None and self._open_path in dlg.written():
                 self._on_file_selected(self._open_path)
@@ -1794,7 +1795,7 @@ class EditorPanel(QWidget):
             return
         chosen = [Path(t) for t in (targets or self._tree_pane.selected_paths())]
         dlg = SidecarsDialog(root, chosen or None, parent=self, complete=complete)
-        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.written():
+        if run_modal(dlg) != QDialog.DialogCode.Accepted or not dlg.written():
             return
         written = dlg.written()
         self._tree_pane.set_root(root)
@@ -1850,7 +1851,7 @@ class EditorPanel(QWidget):
 
         chosen = [Path(t) for t in (targets or self._tree_pane.selected_paths())]
         dlg = DefaceDialog(root, chosen or None, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         self._sidecar_form.set_file(None, None, None)
         self._reload_open_image()
@@ -1891,7 +1892,7 @@ class EditorPanel(QWidget):
 
         picked = targets or self._tree_pane.selected_paths()
         dlg = open_compare(self, picked, root=self.current_root())
-        dlg.exec()
+        run_modal(dlg)
 
     def _on_strip(self, targets: Optional[list] = None) -> None:
         """Keep only the brain, writing a derivative rather than editing raw.
@@ -1912,7 +1913,7 @@ class EditorPanel(QWidget):
             root, chosen or None, parent=self,
             kind=deface_engines.KIND_STRIP,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         # A strip writes new files under derivatives/; an in-place one changes
         # what the viewer is holding. Refresh either way.
@@ -1958,7 +1959,7 @@ class EditorPanel(QWidget):
                 f"{images[0]} is outside {root}.",
             )
             return
-        DefaceCompareDialog(root, rel, parent=self).exec()
+        run_modal(DefaceCompareDialog(root, rel, parent=self))
 
     def _on_deface_revert(self, targets: Optional[list] = None) -> None:
         """Restore defaced images from the copies that still have a face.
@@ -1976,7 +1977,7 @@ class EditorPanel(QWidget):
             return
         chosen = [Path(t) for t in (targets or self._tree_pane.selected_paths())]
         dlg = DefaceRevertDialog(root, chosen or None, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         # The images changed under whatever the viewer is holding.
         self._sidecar_form.set_file(None, None, None)
@@ -2008,7 +2009,7 @@ class EditorPanel(QWidget):
         if root is None:
             return
         dlg = FixupsDialog(root, parent=self, report=self._report)
-        dlg.exec()
+        run_modal(dlg)
         # Generating a file or moving citation fields changes what the
         # validator would say, so the board must not keep showing the old
         # answer.
@@ -2096,7 +2097,7 @@ class EditorPanel(QWidget):
             title=f"Apply {field} to other files",
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         chosen = dlg.selected()
         if not chosen:
@@ -2254,7 +2255,7 @@ class EditorPanel(QWidget):
             title=f"Fix {group.field} in {len(cands)} file(s)",
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if run_modal(dlg) != QDialog.DialogCode.Accepted:
             return
         chosen = dlg.selected()
         if not chosen:
@@ -2534,7 +2535,7 @@ class EditorPanel(QWidget):
     def _show_history_menu(self, which: str, where) -> None:
         from .viz.menus import popup_menu
 
-        menu = popup_menu(self)
+        menu = popup_menu(self, transient=True)
         menu.setToolTipsVisible(True)
         self.history_menu_actions(which, menu)
         menu.popup(where)
@@ -2594,7 +2595,7 @@ class EditorPanel(QWidget):
         go = box.addButton(f"{verb} {len(steps)} steps", QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(cancel if changed_since else go)
-        box.exec()
+        run_modal(box)
         return box.clickedButton() is go
 
     def _on_editor_undo(self) -> None:
@@ -2664,7 +2665,7 @@ class EditorPanel(QWidget):
         go = box.addButton(verb, QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(cancel if step.changed_since else go)
-        box.exec()
+        run_modal(box)
         return box.clickedButton() is go
 
     def _after_history_step(self, root: Path) -> None:

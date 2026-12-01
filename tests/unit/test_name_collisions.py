@@ -129,6 +129,24 @@ def test_the_earliest_acquisition_is_run_one() -> None:
     assert got == {"early.v": "1", "late.v": "2"}
 
 
+def test_an_eeg_meg_recording_is_numbered_by_its_recording_time() -> None:
+    """Two empty rooms of one session (task-noise): run-1 is the earlier,
+    not the one whose file name sorts first (``emptypost`` < ``emptypre``)."""
+    meg = dict(datatype="meg", bids_guess_suffix="meg", bids_name="sub-001_task-noise_meg",
+               entities=json.dumps({"subject": "001", "task": "noise"}, sort_keys=True))
+    df = _frame(
+        _row(**meg, source_file="s/task_emptypost.fif",
+             recording_time="2022-02-21T10:51:05.787344+00:00"),
+        _row(**meg, source_file="s/task_emptypre.fif",
+             recording_time="2022-02-21T08:03:09.865765+00:00"),
+    )
+    assign_runs(df)
+    assert df.loc[df.source_file == "s/task_emptypre.fif", "bids_name"].iloc[0] == \
+        "sub-001_task-noise_run-1_meg"
+    assert df.loc[df.source_file == "s/task_emptypost.fif", "bids_name"].iloc[0] == \
+        "sub-001_task-noise_run-2_meg"
+
+
 def test_nothing_is_numbered_when_nothing_clashes() -> None:
     df = _frame(_row(), _row(bids_name="sub-002_pet", source_file="b.v"))
     before = df.copy()

@@ -124,6 +124,13 @@ _BIDS_NATIVE_EXTS: frozenset[str] = frozenset({
 # not a hard error.
 UNSUPPORTED_FORMAT_TOKEN = "unsupported format"
 NONNATIVE_FORMAT_TOKEN = "non-native format"
+#: MaxFilter's cross-talk matrix is a FIF beside the recordings, not a
+#: recording: the conversion writes it as ``acq-crosstalk_meg.fif``
+#: (``converter/backends/mne_bids``), and listing it made an unreadable row.
+_MAXFILTER_AUX = re.compile(r"ct_sparse.*\.fif$")
+#: How a MEG row whose dewar position the recording cannot decide begins its
+#: note (``recording_meta.meg_header.dewar_position``).
+DEWAR_ASKED_TOKEN = "dewar position"
 
 
 def _full_ext(path: Path) -> str:
@@ -280,10 +287,10 @@ def _probe(path: Path) -> Optional[ProbeResult]:
     if not _HAS_MNE:
         return None
 
-    import mne as _mne
-
     try:
-        raw = _mne.io.read_raw(str(path), preload=False, verbose="ERROR")
+        from ..util.recordings import open_recording
+
+        raw = open_recording(path)
     except Exception:
         return None
 
@@ -488,7 +495,9 @@ def _mne_bids_derives(raw, datatype: str, sfreq: float, duration_sec: float) -> 
         montage = raw.get_montage()
     except Exception:
         montage = None
-    if montage is not None and datatype in ("eeg", "ieeg"):
+    # Where the standard declares the field (eeg and meg; iEEG has its own
+    # iEEGPlacementScheme, which mne-bids does not derive).
+    if montage is not None and _applies_to("EEGPlacementScheme", datatype):
         out["EEGPlacementScheme"] = "based on the digitized electrode positions"
 
     return out
@@ -573,6 +582,8 @@ def candidate_paths(root: Path) -> List[Path]:
         dirs[:] = [d for d in dirs if not d.lower().endswith(_DIR_FORMATS)]
         for fname in files:
             lname = fname.lower()
+            if _MAXFILTER_AUX.match(lname):
+                continue                # written with the recordings, not one of them
             for ext in _RECOGNISED_EXTS:
                 if lname.endswith(ext):
                     if lname.endswith(".edf") and is_eyelink_edf(cur_path / fname):
@@ -726,6 +737,25 @@ def guess_subject_session_task(
 # ---------------------------------------------------------------------------
 
 
+def _meg_default():
+    from ..recording_meta.meg_config import DEFAULT
+
+    return DEFAULT
+
+
+def _meg_header(path: Path, meg_config=None):
+    """The MEG header of ``path`` (``recording_meta.meg_header``), or ``None``
+    when it cannot be read: the row is still scanned, as before."""
+    from ..recording_meta.meg_header import read_meg_header
+
+    try:
+        return read_meg_header(path, config=meg_config if meg_config is not None
+                               else _meg_default())
+    except Exception as exc:  # noqa: BLE001 - a header fact is never worth the row
+        log.debug("MEG header of %s not read: %s", path, exc)
+        return None
+
+
 def scan_eeg_meg(
     root: Path,
     *,
@@ -733,6 +763,7 @@ def scan_eeg_meg(
     candidates: Optional[List[Path]] = None,
     line_freq: Optional[float] = None,
     montage: Optional[str] = None,
+    meg_config=None,
 ) -> pd.DataFrame:
     """Walk ``root`` and return a DataFrame of probed EEG/MEG recordings.
 
@@ -748,6 +779,10 @@ def scan_eeg_meg(
         Optional pre-computed list of candidate paths. When provided
         we skip the directory walk; used by ``cli/scan.py`` so it can
         do one combined walk for both modalities.
+    meg_config
+        :class:`~bidsmgr.recording_meta.meg_config.MegConfig`: how a MEG
+        recording's header is read (dewar position, head coils) and where an
+        empty-room recording goes. ``None`` is the default configuration.
 
     Returns
     -------
@@ -775,6 +810,7 @@ def scan_eeg_meg(
     rows: List[dict] = []
     bids_counter = 0
     bids_id_for_subject: dict[str, str] = {}
+    named: list[str] = []                # MEG recordings whose header names the person
 
     for path in candidates:
         sub_hint, ses_hint, task_hint, run_hint = guess_subject_session_task(path, root)
@@ -805,6 +841,28 @@ def scan_eeg_meg(
             continue
 
         datatype = probe.datatype or "eeg"
+        # What a MEG recording says about itself: its facts join what the
+        # conversion derives, a MaxFilter output is named by what MaxFilter
+        # did (proc-tsss, not a second run of the task), an empty room is
+        # task-noise, and a dewar position the file cannot decide is asked.
+        meg_notes: list[str] = []
+        header = _meg_header(path, meg_config) if datatype == "meg" else None
+        if header is not None:
+            from ..recording_meta.meg_header import dewar_position, is_empty_room, sidecar_fields
+
+            cfg = meg_config if meg_config is not None else _meg_default()
+            probe.derived_fields.update(sidecar_fields(header, cfg))
+            if header.identifiers:
+                named.append(path.name)
+            if is_empty_room(header, path.name):
+                task_hint, run_hint = "noise", ""
+                day = (probe.recording_time or "")[:10].replace("-", "")
+                if cfg.empty_room.place == "shared" and day.isdigit():
+                    participant, sub_token, ses_hint = "sub-emptyroom", "emptyroom", day
+            decision = dewar_position(header, cfg)
+            if decision.value is None:
+                meg_notes.append(f"{DEWAR_ASKED_TOKEN} {decision.why} (Dataset metadata, "
+                                 "MEG acquisition, or this row in Properties)")
         # Build the BIDS basename via the schema engine so the row's
         # ``bids_name`` is canonical and consumable by both the
         # converter and the metadata audit.
@@ -821,6 +879,8 @@ def scan_eeg_meg(
         if run_hint:
             # BIDS run is an integer; strip leading zeros.
             entities["run"] = str(int(run_hint)) if run_hint.isdigit() else run_hint
+        if header is not None and header.processing_label:
+            entities["processing"] = header.processing_label
         # For EEG/MEG/iEEG the file's own datatype-specific suffix matches
         # the datatype key (eeg, meg, ieeg, nirs).
         suffix = datatype
@@ -884,7 +944,7 @@ def scan_eeg_meg(
             "datatype": datatype,
             "bids_name": basename,
             "bids_path": f"{basename}",
-            "issues": nonnative_note,
+            "issues": " | ".join(x for x in (nonnative_note, *meg_notes) if x),
             "entities": json.dumps(entities_for_tsv, sort_keys=True),
             "task": task_hint,
             "run": run_hint,
@@ -934,6 +994,10 @@ def scan_eeg_meg(
             "bids_guess_skip": False,
         })
 
+    if named:
+        log.info("%d MEG recording(s) name the participant in their header (%s%s): the "
+                 "converted files keep it until Anonymise metadata (Editor, Tools) removes it",
+                 len(named), ", ".join(named[:3]), ", ..." if len(named) > 3 else "")
     if not rows:
         return _empty_dataframe()
 

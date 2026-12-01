@@ -500,9 +500,9 @@ class TestTheToolbarFitsInThePane:
     def test_nothing_is_clipped_at_a_realistic_width(self, qtbot, bids_root):
         """The report was a screenshot with the last button cut in half."""
         pane = self._pane(qtbot, bids_root)
-        pane.show()
+        with qtbot.waitExposed(pane):
+            pane.show()
         pane._apply_view_mode("tree", persist=False)
-        qtbot.waitExposed(pane)
         bar = pane._edit_toolbar
         assert bar.sizeHint().width() <= pane.width(), (
             "the toolbar still wants more room than the pane has"
@@ -542,8 +542,8 @@ class TestThePaneCanBeDraggedNarrow:
     @pytest.mark.parametrize("mode", ["bids", "tree"])
     def test_asking_for_a_narrow_width_gets_one(self, qtbot, bids_root, mode):
         pane = self._pane(qtbot, bids_root, mode)
-        pane.show()
-        qtbot.waitExposed(pane)
+        with qtbot.waitExposed(pane):
+            pane.show()
         pane.resize(260, 600)
         qtbot.wait(10)
         assert pane.width() <= 260
@@ -552,8 +552,8 @@ class TestThePaneCanBeDraggedNarrow:
         """Its rows reflow, so a narrow pane grows the bar taller rather
         than cutting a button off the right-hand edge."""
         pane = self._pane(qtbot, bids_root, "tree")
-        pane.show()
-        qtbot.waitExposed(pane)
+        with qtbot.waitExposed(pane):
+            pane.show()
         pane.resize(700, 600)
         qtbot.wait(10)
         wide = pane._edit_toolbar.height()
@@ -566,8 +566,8 @@ class TestThePaneCanBeDraggedNarrow:
         from PyQt6.QtWidgets import QPushButton
 
         pane = self._pane(qtbot, bids_root, "tree")
-        pane.show()
-        qtbot.waitExposed(pane)
+        with qtbot.waitExposed(pane):
+            pane.show()
         pane.resize(300, 600)
         qtbot.wait(10)
         bar = pane._edit_toolbar

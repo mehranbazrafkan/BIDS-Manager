@@ -698,8 +698,8 @@ def test_checkbox_delegate_toggle_on_click(qtbot) -> None:
     inc_col = next(i for i, c in enumerate(COLUMNS) if c.key == "include")
     view.setItemDelegateForColumn(inc_col, CheckboxDelegate(view))
     view.resize(800, 100)
-    view.show()
-    qtbot.waitExposed(view)
+    with qtbot.waitExposed(view):
+        view.show()
 
     cell_rect = view.visualRect(model.index(0, inc_col))
     center = cell_rect.center()
@@ -730,8 +730,8 @@ def test_model_renders_in_real_qtableview(qtbot) -> None:
             view.setItemDelegateForColumn(col, CellTextDelegate(spec.role, view))
 
     view.resize(900, 200)
-    view.show()
-    qtbot.waitExposed(view)
+    with qtbot.waitExposed(view):
+        view.show()
     # If we got here, the model + delegates rendered with no Qt errors.
     assert view.model() is model
     assert view.model().rowCount() == 5

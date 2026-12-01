@@ -70,6 +70,7 @@ from PyQt6.QtWidgets import (
     QWidgetAction,
 )
 
+from .dialog_chrome import run_modal
 from ..project import Project
 from .converter_panel import ConverterPanel
 from .editor_panel import EditorPanel
@@ -685,7 +686,7 @@ class MainWindow(QMainWindow):
         from .settings_dialog import SettingsDialog
         s = AppSettings.load()
         dlg = SettingsDialog(s, self)
-        if dlg.exec() == dlg.DialogCode.Accepted:
+        if run_modal(dlg) == dlg.DialogCode.Accepted:
             # Font scale first, then theme — a single Save can change both
             # and the theme re-apply re-substitutes the scaled QSS template.
             self.apply_font_scale(s.font_scale)
@@ -720,7 +721,7 @@ class MainWindow(QMainWindow):
     def _show_about_dialog(self) -> None:
         """Pop the About / Authorship dialog from the brand click."""
         from .about_dialog import AboutDialog
-        AboutDialog(self).exec()
+        run_modal(AboutDialog(self))
 
     def _apply_active_view(self, view: str, *, persist: bool) -> None:
         """Switch the stacked widget and (optionally) persist the choice."""

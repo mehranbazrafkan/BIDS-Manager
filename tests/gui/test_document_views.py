@@ -82,8 +82,8 @@ def view(qtbot, tmp_path) -> MarkdownView:
     qtbot.addWidget(v)
     v.resize(900, 700)
     v.set_markdown(README, tmp_path)
-    v.show()
-    qtbot.waitExposed(v)
+    with qtbot.waitExposed(v):
+        v.show()
     return v
 
 
@@ -201,8 +201,8 @@ def pane(qtbot, tmp_path) -> GradientPane:
     qtbot.addWidget(p)
     p.resize(1100, 640)
     p.set_file(_dwi(tmp_path, [0] + [1000] * 8 + [0] + [2000] * 10), None)
-    p.show()
-    qtbot.waitExposed(p)
+    with qtbot.waitExposed(p):
+        p.show()
     return p
 
 

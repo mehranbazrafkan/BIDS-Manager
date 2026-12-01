@@ -61,8 +61,8 @@ def _viewer(qtbot) -> Viewer:
     viewer = Viewer(kind="volume")
     qtbot.addWidget(viewer)
     viewer.resize(1000, 640)
-    viewer.show()
-    qtbot.waitExposed(viewer)
+    with qtbot.waitExposed(viewer):
+        viewer.show()
     return viewer
 
 

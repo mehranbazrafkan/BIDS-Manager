@@ -16,6 +16,7 @@ from typing import Optional
 
 from PyQt6.QtWidgets import QCheckBox, QDialog
 
+from ...dialog_chrome import run_modal
 from ...widgets.nifti_picker import NiftiPickerDialog
 
 #: What Browse... offers: NIfTI and FreeSurfer volumes.
@@ -84,7 +85,7 @@ def ask_for_overlay(parent, root: Optional[Path], base: Path, *, base_affine=Non
     """The overlay to add, or None when cancelled."""
     dlg = OverlayPickerDialog(root, base, base_affine=base_affine, base_shape=base_shape,
                               parent=parent)
-    if dlg.exec() != QDialog.DialogCode.Accepted:
+    if run_modal(dlg) != QDialog.DialogCode.Accepted:
         return None
     return dlg.chosen()
 

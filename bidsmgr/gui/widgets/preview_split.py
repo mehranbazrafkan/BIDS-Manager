@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import QSettings, Qt, pyqtSignal
+from PyQt6.QtCore import QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
@@ -77,7 +77,53 @@ class PreviewSplit(Splitter):
         self.setStretchFactor(0, 0)
         self.setStretchFactor(1, 1)
         self.setChildrenCollapsible(False)
+        # The controls' minimum height is set explicitly, from what their
+        # layout needs at their width (word-wrapped text included), because
+        # the minimum a splitter reads ignores height-for-width: at font scale
+        # 2.0 on Linux the Add or remove an entity dialog's controls got 211 px
+        # of the 428 they needed and its drop-down lists were drawn on top of
+        # each other (``active/CROSS_PLATFORM_TESTBENCH.md``). Done from here,
+        # on a timer this splitter owns, never from an event handler on the
+        # pane: a Python ``event``/``minimumSizeHint`` override on the pane
+        # crashed the Linux GUI suite while Qt tore the dialog down.
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.setInterval(0)
+        self._fit_timer.timeout.connect(self.fit_controls)
         self._apply(_read(name))
+
+    # -- the controls' height ---------------------------------------------
+
+    def fit_controls(self) -> None:
+        """Hold the controls pane at the height its contents need at its
+        current width. Call :meth:`fit_controls_soon` after changing text in
+        it; showing and resizing the splitter do it themselves."""
+        pane = self.widget(0)
+        layout = pane.layout() if pane is not None else None
+        if layout is None or pane.width() <= 0:
+            return
+        if layout.hasHeightForWidth():
+            need = layout.totalHeightForWidth(pane.width())
+        else:
+            need = layout.totalMinimumSize().height()
+        if need > 0 and need != pane.minimumHeight():
+            pane.setMinimumHeight(need)
+
+    def fit_controls_soon(self) -> None:
+        """:meth:`fit_controls` once the current event has been handled."""
+        self._fit_timer.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        # Now, so not even the first frame is drawn squeezed (the layout is
+        # active and the pane has its width by the time a widget is shown),
+        # and once more after the events the show set off.
+        self.fit_controls()
+        self._fit_timer.start()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._fit_timer.start()
 
     # -- the flip ----------------------------------------------------------
 
@@ -139,6 +185,8 @@ def controls_panel(*items) -> QWidget:
     Takes widgets and layouts in the order they should appear. The pane
     does not stretch vertically: in the stacked orientation the preview
     should get the slack, and beside the controls it should get the height.
+    :meth:`PreviewSplit.fit_controls` keeps it from being squeezed below
+    what its contents need.
     """
     panel = QWidget()
     layout = QVBoxLayout(panel)

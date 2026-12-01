@@ -35,6 +35,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+from ..metadata.tables import is_scans_entry
+
 log = logging.getLogger(__name__)
 
 # Files at the top of a dataset that describe it rather than belong to a
@@ -269,9 +271,13 @@ def _walk_tree(root: Path, board: Dashboard, counts: dict) -> None:
             entry.files += 1
             entry.errors += errors
             entry.warnings += warnings
+            # A recording is what the scans table lists (the standard's rule:
+            # a physio log, BrainVision's .eeg and EEGLAB's .fdt are parts or
+            # companions of one; a motion .tsv is a recording).
+            recording = is_scans_entry(f"{datatype}/{path.name}")
             if path.suffix == ".json":
                 _count_metadata(path, entry)
-            elif path.suffix not in (".tsv", ".bval", ".bvec"):
+            elif recording:
                 entry.recordings += 1
             seen_subjects.setdefault(datatype, set()).add(subject_dir.name)
 
@@ -286,7 +292,7 @@ def _walk_tree(root: Path, board: Dashboard, counts: dict) -> None:
                 )
                 srow.errors += errors
                 srow.warnings += warnings
-                if path.suffix not in (".json", ".tsv", ".bval", ".bvec"):
+                if recording:
                     srow.recordings += 1
                 seen_suffix_subjects.setdefault(key, set()).add(
                     subject_dir.name

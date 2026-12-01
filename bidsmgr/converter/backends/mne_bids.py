@@ -94,7 +94,7 @@ class MneBidsBackend:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*pkg_resources.*")
             try:
-                import mne
+                import mne  # noqa: F401 - checked here so its absence is said per row
                 from mne_bids import BIDSPath, write_raw_bids
             except ImportError as exc:
                 return ConvertResult(
@@ -117,7 +117,9 @@ class MneBidsBackend:
                 )
 
             try:
-                raw = mne.io.read_raw(str(source), preload=False, verbose="ERROR")
+                from ...util.recordings import open_recording
+
+                raw = open_recording(source)
             except Exception as exc:
                 return ConvertResult(
                     task=task, success=False,
@@ -152,11 +154,18 @@ class MneBidsBackend:
             bids_root_for_mne = _find_bids_root(staging_dir)
             bids_root_for_mne.mkdir(parents=True, exist_ok=True)
 
+            # Every entity mne-bids names a file with, not only the task and
+            # run: a MaxFilter output is proc-tsss, and dropping it here wrote
+            # it over the raw recording's name (or as a second run).
+            entities = task.entities or {}
             bids_path = BIDSPath(
                 subject=task.subject,
                 session=task.session,
-                task=task.entities.get("task") or None,
-                run=_coerce_run(task.entities.get("run")),
+                task=entities.get("task") or None,
+                acquisition=entities.get("acquisition") or None,
+                run=_coerce_run(entities.get("run")),
+                processing=entities.get("processing") or None,
+                recording=entities.get("recording") or None,
                 datatype=task.datatype,
                 root=str(bids_root_for_mne),
             )
@@ -199,6 +208,9 @@ class MneBidsBackend:
                     ),
                     duration_s=time.monotonic() - t0,
                 )
+
+            if task.datatype == "meg":
+                _write_maxfilter_files(source, bids_path)
 
         # Collect outputs. mne-bids may emit:
         #   <bids_root>/sub-X/[ses-Y/]<datatype>/sub-X..._<datatype>.<ext>
@@ -335,6 +347,33 @@ def _apply_standard_montage(raw, montage_name: str, source: Path) -> None:
             "could not apply montage %r to %s: %s",
             montage_name, source.name, exc,
         )
+
+
+#: MaxFilter's fine-calibration and cross-talk files, as MEGIN names them.
+_CALIBRATION_GLOBS = ("sss_cal*.dat",)
+_CROSSTALK_GLOBS = ("ct_sparse*.fif",)
+
+
+def _write_maxfilter_files(source: Path, bids_path) -> None:
+    """MaxFilter's calibration and cross-talk files, when they sit beside the
+    recording, written as ``acq-calibration_meg.dat`` and
+    ``acq-crosstalk_meg.fif`` (``mne_bids.write_meg_calibration`` /
+    ``write_meg_crosstalk``): a MaxFilter output cannot be reproduced without
+    them. A failure is said and never fails the recording."""
+    folder = Path(source).parent
+    for globs, writer, what in ((_CALIBRATION_GLOBS, "write_meg_calibration", "calibration"),
+                                (_CROSSTALK_GLOBS, "write_meg_crosstalk", "cross-talk")):
+        found = sorted(p for g in globs for p in folder.glob(g) if p.is_file())
+        if not found:
+            continue
+        try:
+            import mne_bids
+
+            getattr(mne_bids, writer)(found[0], bids_path.copy().update(
+                task=None, run=None, processing=None, recording=None, acquisition=None),
+                verbose="ERROR")
+        except Exception as exc:  # noqa: BLE001 - the recording itself is written
+            log.warning("MaxFilter %s file %s not written: %s", what, found[0].name, exc)
 
 
 def _find_bids_root(staging_dir: Path) -> Path:

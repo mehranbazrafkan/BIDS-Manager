@@ -46,6 +46,12 @@ def create_application(theme: Optional[str] = None):
     app.setApplicationName("bidsmgr")
     app.setStyle("Fusion")
 
+    # Cycles are collected on this thread only, before any worker starts: a
+    # collection run on a worker can destroy a Qt object of this thread.
+    from .collector import collect_on_gui_thread
+
+    collect_on_gui_thread(app)
+
     # Title bar / taskbar / alt-tab icon on Linux and Windows. macOS reads
     # its icon from the .app bundle; the call is a no-op there.
     from .app_icon import set_app_icon

@@ -46,8 +46,8 @@ def _viewer(qtbot, size=(1000, 600)) -> Viewer:
     viewer = Viewer(kind="spectrum")
     qtbot.addWidget(viewer)
     viewer.resize(*size)
-    viewer.show()
-    qtbot.waitExposed(viewer)
+    with qtbot.waitExposed(viewer):
+        viewer.show()
     return viewer
 
 

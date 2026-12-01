@@ -259,6 +259,10 @@ def _siemens_csa_image_type(ds) -> str:
     return ""
 
 
+#: The SOP class of a Raw Data Storage object: raw scanner data, no image.
+RAW_DATA_STORAGE = "1.2.840.10008.5.1.4.1.1.66"
+
+
 def read_mrs_tags(ds) -> dict:
     """Facts that decide whether a series is MR spectroscopy, and which kind.
 
@@ -266,13 +270,14 @@ def read_mrs_tags(ds) -> dict:
     header and nothing downstream reopens the file.
 
     This exists because the classifier that would otherwise answer the
-    question cannot. dcm2niix's BidsGuess is the only thing that ever returned
-    ``mrs``, and on Windows it dies on spectroscopy with a stack overflow
-    (``0xC00000FD``) and an empty stderr — measured on two unrelated samples,
-    one Siemens CSA and one stored under the standard SOP class. The series
-    then reached the inventory with no datatype at all, which is what "MRS is
-    not detected" looked like. A DICOM header does not crash, so the datatype
-    no longer depends on a converter surviving the file.
+    question could not. dcm2niix's BidsGuess is the only thing that ever
+    returned ``mrs``, and releases before v1.0.20261029 died on spectroscopy on
+    Windows with a stack overflow (``0xC00000FD``) and an empty stderr,
+    measured on two unrelated samples, one Siemens CSA and one stored under
+    the standard SOP class. The series then reached the inventory with no
+    datatype at all, which is what "MRS is not detected" looked like. A DICOM
+    header does not crash, so the datatype does not depend on a converter
+    surviving the file.
 
     Returns an empty dict for anything that is not spectroscopy, so callers
     can merge blindly.
@@ -432,7 +437,10 @@ def _read_one(fpath: str, root_dir: Path) -> Optional[dict]:
     # spectroscopy frame, ...) omit them and dcm2niix cannot turn them
     # into a NIfTI. We OR this across a series' files downstream so a
     # series counts as an image if ANY of its files carries pixels.
-    has_pixels = ("Rows" in ds) and ("Columns" in ds)
+    # Raw Data Storage carries the scanner's raw k-space, never an image,
+    # even with Rows and Columns set (Siemens rf_map's 36-file companion).
+    has_pixels = ("Rows" in ds) and ("Columns" in ds) and \
+        str(getattr(ds, "SOPClassUID", "") or "") != RAW_DATA_STORAGE
     img_list = normalize_image_type(getattr(ds, "ImageType", None))
     img3 = classify_fieldmap_type(img_list)
     if not img3:

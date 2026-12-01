@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -194,9 +193,6 @@ def _datatype_names() -> frozenset[str]:
     answer, no level in the form.
     """
     return frozenset(schema_mod.list_datatypes())
-
-_TASKNAME_RE = re.compile(r"_task-([A-Za-z0-9]+)")
-
 
 # Some bidsschematools field names carry a ``__<rule>`` suffix used
 # internally to disambiguate context-dependent rules (e.g. fmap/phase1
@@ -1018,11 +1014,33 @@ def mark_sidecar(
     """
     marks = SidecarMarks()
 
-    # Filename-derivable fills (TaskName).
-    if datatype == "func" and suffix in {"bold", "sbref", "cbv", "phase"}:
-        m = _TASKNAME_RE.search(name)
-        if m and "TaskName" not in data:
-            marks.derived["TaskName"] = m.group(1)
+    # Filename-derivable fills (TaskName): wherever the standard declares the
+    # field and the name carries a task. The label is read from the name's
+    # entities, so a ``+`` (allowed in a label) is kept; a regex stopped at it,
+    # and only four functional suffixes were filled although TaskName is
+    # declared in eleven datatypes.
+    entities = schema_mod.name_entities(name)
+    task = entities.get("task")
+    if task and "TaskName" not in data and schema_mod.field_applies("TaskName", datatype, suffix):
+        marks.derived["TaskName"] = task
+    # The MT pulse, which the name states (``mt-on``/``mt-off``; REQUIRED for
+    # MPM, read by the hMRI toolbox).
+    if entities.get("mt") in ("on", "off") and "MTState" not in data \
+            and schema_mod.field_applies("MTState", datatype, suffix):
+        marks.derived["MTState"] = entities["mt"] == "on"
+    # Where the standard REQUIRES the time between excitations (MPM), and the
+    # sidecar has the scanner's TR: for a spoiled gradient echo with no
+    # preparation they are the same time. Not with a preparation pulse: an
+    # MP2RAGE's TR (5 s) is the time between inversions, its excitations are
+    # milliseconds apart, and copying one into the other wrote a false value
+    # (vendor set dcm_qa_xa30, 2026-11-30). Optional elsewhere, not derived.
+    prepared = "InversionTime" in data or "RepetitionTimePreparation" in data \
+        or "inv" in entities
+    if "RepetitionTimeExcitation" not in data and not prepared \
+            and isinstance(data.get("RepetitionTime"), (int, float)) \
+            and "RepetitionTimeExcitation" in {
+                getattr(f, "name", f) for f in schema_mod.required_sidecar_fields(datatype, suffix)}:
+        marks.derived["RepetitionTimeExcitation"] = data["RepetitionTime"]
 
     try:
         declared_specs = schema_mod.sidecar_fields(

@@ -805,6 +805,8 @@ class ChangeList(QWidget):
         if not files:
             return
         menu = QMenu(self)
+        from ..combo_popup import delete_when_hidden
+        delete_when_hidden(menu)  # built for this right-click only
         round_menu(menu)
         back = all(f in self.model.left_out for f in files)
         n = len(files)

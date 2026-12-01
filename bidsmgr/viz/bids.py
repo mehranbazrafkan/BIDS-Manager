@@ -178,10 +178,10 @@ def bids_context(path: Path, root: Optional[Path] = None) -> BidsContext:
     ctx = BidsContext(path=path, root=Path(root) if root else None)
     ctx.entities = parse_entities(path.name)
     ctx.suffix = suffix_of(path.name)
-    ctx.datatype = path.parent.name if path.parent.name in {
-        "anat", "func", "dwi", "fmap", "perf", "pet", "meg", "eeg", "ieeg",
-        "beh", "mrs", "nirs", "motion", "micr",
-    } else ""
+    from .. import schema as schema_mod
+
+    # The standard's datatype folders (a list of 14 here missed emg).
+    ctx.datatype = path.parent.name if path.parent.name in schema_mod.list_datatypes() else ""
     try:
         ctx.sidecar = inherited_sidecar(path, ctx.root)
     except Exception:  # noqa: BLE001 - context is a bonus, never a blocker

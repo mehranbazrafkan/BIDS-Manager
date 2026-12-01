@@ -34,7 +34,8 @@ VOLUME_LOOK_KEYS = ("display", "render", "clips")
 #: The trace options a signal viewer keeps for the next recording.
 TRACE_KEYS = ("ch_type", "count", "scale", "width", "normalize", "page_scale", "remove_dc",
               "clip", "butterfly", "events", "event_source", "hp", "lp", "notch", "quality",
-              "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "qc_beside")
+              "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "qc_beside",
+              "sensors", "sensors_type", "sensors_value", "sensor_view")
 #: The spectrum options kept for the next file (never its phase: that is
 #: the file's).
 SPECTRUM_KEYS = ("domain", "part", "lb_hz", "exclude_water", "metabolites",
@@ -89,6 +90,8 @@ def restore_traces(opening: Mapping[str, Any], remembered: Optional[Mapping[str,
     for key in TRACE_KEYS:
         if key in remembered:
             state[key] = remembered[key]
+    if "sensor_view" in remembered:
+        state["sensor_view"] = _sensor_view(remembered["sensor_view"])
     if not qc_on_open:
         state["quality"] = opening.get("quality", False)
     duration = float(getattr(src, "duration", 0.0) or 0.0)
@@ -116,6 +119,22 @@ def restore_traces(opening: Mapping[str, Any], remembered: Optional[Mapping[str,
         return TracesState.model_validate(state).model_dump()
     except ValueError:
         return dict(opening)
+
+
+def _sensor_view(remembered) -> dict:
+    """The remembered sensor display, field by field: a value this version
+    does not take (or a field it no longer has) is dropped, not the rest."""
+    from .scene import SensorView
+
+    view = SensorView()
+    if isinstance(remembered, Mapping):
+        for key, value in remembered.items():
+            if key in SensorView.model_fields:
+                try:
+                    view = SensorView.model_validate({**view.model_dump(), key: value})
+                except ValueError:
+                    pass
+    return view.model_dump()
 
 
 # -- spectra -------------------------------------------------------------------

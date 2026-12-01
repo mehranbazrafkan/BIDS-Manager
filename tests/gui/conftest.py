@@ -7,6 +7,7 @@ preferences into tests (or vice versa).
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Iterator
 
@@ -164,6 +165,25 @@ def open_every_folder(tree) -> None:
         item.setExpanded(False)
 
 
+def every_item(tree):
+    """Every row of a ``QTreeWidget``, depth first, folded or not.
+
+    Not ``QTreeWidgetItemIterator``: its destructor unregisters it from the
+    tree's model, so one that outlives its tree writes into freed memory. A
+    local outlives its function whenever a reference cycle holds the frame
+    (the schema library's lookups leave a caught exception's traceback in one,
+    and a traceback holds every frame below it), and the iterator of a test
+    helper was then freed by the session's last collection, after its tree:
+    the Linux crash at the end of ``test_sidecars_dialog`` (2026-11-30)."""
+    def visit(item):
+        yield item
+        for i in range(item.childCount()):
+            yield from visit(item.child(i))
+
+    for i in range(tree.topLevelItemCount()):
+        yield from visit(tree.topLevelItem(i))
+
+
 @pytest.fixture(autouse=True)
 def fresh_viewer_settings(isolated_settings) -> Iterator[None]:
     """The viewer library caches its settings per process (one hub, so every
@@ -177,3 +197,37 @@ def fresh_viewer_settings(isolated_settings) -> Iterator[None]:
         yield
     finally:
         SettingsHub.reset_instance()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def collect_on_the_gui_thread(qapp) -> Iterator[None]:
+    """Garbage collected on the GUI thread only, as the app does
+    (``gui/collector``, installed by ``create_application``, which the tests
+    do not call). A collection run by a worker thread can destroy a Qt object
+    of the GUI thread, which crashed at random points of the suite."""
+    from bidsmgr.gui.collector import GuiThreadCollector
+
+    collector = GuiThreadCollector(qapp)
+    # Everything imported so far lives for the session: out of every later
+    # collection, so the one after each test reads only what tests made.
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+        gc.collect()
+        collector.stop()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    """What a test left in cycles is collected when its body ends: on the main
+    thread, with the application and every widget the test made still alive,
+    before pytest-qt closes them. Not in one heap at the end of the session,
+    in an order Qt does not survive (phase 1b: 10 of 20 runs of
+    ``test_sidecars_dialog`` crashed at the end on Linux), and not after the
+    teardown either, where a wrapper kept by a cycle outlives the window it
+    wraps and pytest-qt's teardown closes a deleted widget."""
+    yield
+    gc.collect()

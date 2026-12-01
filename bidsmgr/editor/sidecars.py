@@ -103,12 +103,6 @@ ORIGIN_HELP: dict[str, str] = {
 #: Fields a fieldmap shares with the other images of the same fieldmap.
 _FIELDMAP_SHARED = ("B0FieldIdentifier", "IntendedFor")
 
-#: The images a fieldmap is made of.
-_FIELDMAP_SUFFIXES = frozenset({
-    "magnitude", "magnitude1", "magnitude2", "phase1", "phase2", "phasediff",
-    "fieldmap", "epi", "m0scan", "TB1DAM", "TB1EPI", "TB1AFI", "TB1TFL", "TB1RFM",
-    "TB1SRGE", "TB1map", "RB1COR", "RB1map",
-})
 
 #: Entities that tell the images of one fieldmap apart.
 _WITHIN_FIELDMAP = ("dir", "part", "echo", "flip", "inv", "mt")
@@ -402,18 +396,32 @@ class Kind:
 
 def kind_choices(path: Path) -> list[tuple[str, list[str]]]:
     """The datatypes a file of this format may be recorded as, each with the
-    suffixes the selected BIDS version gives it (less the tables and masks,
-    which are not recordings)."""
+    suffixes the selected BIDS version gives a file with this extension (less
+    the tables and masks, which are not recordings).
+
+    Asked of the schema by extension: a NIfTI is never offered as an ASL
+    context or a blood table, a ``.fif`` only as MEG, an EDF also as iEEG and
+    EMG. A format BIDS does not store (``.cnt``, ``.gdf``) has no answer in
+    the schema and keeps the formats' own map (``headers.datatypes_for``).
+    """
     from .. import schema as schema_mod
 
-    known = set(schema_mod.list_datatypes())
+    ext = extension(Path(path).name)
+    by_schema = schema_mod.datatypes_with_extension(ext)
+    if by_schema:
+        # The lookup order of a suffix found in a name: the product's, then
+        # any datatype a newer schema adds.
+        order = [d for d in datatypes_for(path) if d in by_schema]
+        order += [d for d in by_schema if d not in order]
+        pairs = ((d, schema_mod.suffixes_with_extension(d, ext)) for d in order)
+    else:
+        known = set(schema_mod.list_datatypes())
+        pairs = ((d, schema_mod.list_suffixes(d)) for d in datatypes_for(path) if d in known)
     out = []
-    for datatype in datatypes_for(path):
-        if datatype not in known:
-            continue
-        suffixes = [s for s in schema_mod.list_suffixes(datatype) if s not in _NOT_RECORDINGS]
-        if suffixes:
-            out.append((datatype, suffixes))
+    for datatype, suffixes in pairs:
+        keep = [s for s in suffixes if s not in _NOT_RECORDINGS]
+        if keep:
+            out.append((datatype, keep))
     return out
 
 
@@ -438,8 +446,9 @@ def kind_of(root: Path, path: Path, chosen: Optional[tuple[str, str]] = None) ->
     if path.name.endswith(("_physio.tsv.gz", "_physioevents.tsv.gz")):
         suffix = "physioevents" if path.name.endswith("_physioevents.tsv.gz") else "physio"
         folder = path.parent.name
-        return Kind(folder if folder in ("func", "beh", "anat", "dwi", "perf", "pet", "eeg",
-                                         "meg", "nirs", "motion") else "beh",
+        from .. import schema as schema_mod
+
+        return Kind(folder if folder in schema_mod.datatypes_with_suffix(suffix) else "beh",
                     suffix, KIND_NAME, f"the _{suffix} in its name")
     stem = path.name[: -len(extension(path.name))] if extension(path.name) else path.name
     token = stem.rsplit("_", 1)[-1]
@@ -695,8 +704,12 @@ def _fieldmap_links(recording: Path, own_sidecar: Path, listing: _Listing) -> di
     """What the other images of the same fieldmap say it is and is for."""
     mine = _without(entities_of(recording.name), _WITHIN_FIELDMAP)
     out: dict = {}
+    from .. import schema as schema_mod
+
+    # The images a fieldmap is made of: the standard's fmap suffixes.
+    fmap_suffixes = set(schema_mod.list_suffixes("fmap"))
     for other in listing.jsons(recording.parent):
-        if other == own_sidecar or suffix_of(other.name) not in _FIELDMAP_SUFFIXES:
+        if other == own_sidecar or suffix_of(other.name) not in fmap_suffixes:
             continue
         if _without(entities_of(other.name), _WITHIN_FIELDMAP) != mine:
             continue

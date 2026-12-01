@@ -71,7 +71,7 @@ from ..inventory.pet import PET_COLUMNS, derive_suggestions as derive_pet_sugges
 from ..inventory.eyetrack import scan_eyetrack
 from ..inventory.pet_ecat import scan_ecat
 from ..inventory.probe_convert import ProbeFileStats
-from ..inventory.types import NONIMAGE_ISSUE, InventoryRow
+from ..inventory.types import EXCLUDING_REPEATS, FLAGGED_REPEATS, NONIMAGE_ISSUE, InventoryRow
 from ..recording_meta import (
     RecordingMetaSpec,
     dump_spec,
@@ -153,30 +153,19 @@ EXPECTED_NIFTI_PER_UID: dict[tuple[str, Optional[str]], Optional[int]] = {
 }
 
 
-# Heuristic thresholds for distinguishing planned repeats from operator
-# redos. Tuned against real Siemens Prisma fMRI data.
+# Repeats, stopped attempts and copies (``_detect_aborts``). The numbers are
+# settings: ``ClassifierConfig.runs`` (Settings > Classification, "Repeated
+# and aborted runs"; ``bidsmgr-scan --classifier-config``).
 #
-# ``REDO_WINDOW_S`` — two acquisitions with the SAME ``SeriesDescription``
-# AND same ``image_type``, with no design marker in the name, falling
-# within this many seconds of each other are treated as
-# operator-restart-after-quick-check (the technician saw blur/motion and
-# recorded again). The earlier one is flagged ``suspected_abort``.
-#
-# ``ABORT_MIN_FILES`` — both sides of an abort pair must have at least
-# this many DICOM files. This prevents the heuristic from flagging a
-# tiny derivative output (e.g. 1-file Phoenix mosaic) as a "redo" of its
-# 200-file actual-acquisition companion.
-#
-# ``TRIVIAL_MAX_FILES`` and ``TRIVIAL_RATIO`` — a row is flagged
-# ``trivial`` (likely a derivative of another series) when its file
-# count is at most ``TRIVIAL_MAX_FILES`` AND there exists a same-name
-# companion in the same group with at least ``TRIVIAL_RATIO`` times more
-# files. SBRef and other genuinely-small but standalone series stay
-# ``planned`` because they have no much-larger same-name companion.
-REDO_WINDOW_S: int = 300
-ABORT_MIN_FILES: int = 10
-TRIVIAL_MAX_FILES: int = 2
-TRIVIAL_RATIO: int = 10
+# What each verdict does to its row: ``inventory.types.EXCLUDING_REPEATS``
+# are left out with the reason; a ``repeated`` run is complete and kept,
+# flagged for the user to decide (``FLAGGED_REPEATS``).
+
+#: Suffixes whose protocol states the volumes it plans reliably enough to call
+#: a shorter series stopped even with no redo beside it. A product choice:
+#: diffusion and ASL protocols count repeats of a whole set, so their volumes
+#: are judged against the redo instead.
+_PLANNED_VOLUME_SUFFIXES = frozenset({"bold"})
 
 
 _DESIGN_MARKER_RE = _re.compile(
@@ -470,18 +459,24 @@ def _classifier_mode(config) -> str:
     return (config or DEFAULT).general.mode
 
 
+def _features_of(df) -> dict:
+    """``{series_uid: SeriesFeatures}`` from the scan's header pass."""
+    from ..classifier.acquisition.features import SeriesFeatures
+
+    raw = df.attrs.get("features_by_uid") or {}
+    return {uid: SeriesFeatures.from_dict(f) for uid, f in raw.items() if f}
+
+
 def _classify_by_parameters(df, rows, chosen, bidsguess, config) -> dict:
     """``{row_id hex: Outcome}`` from the acquisition parameters (empty when
     the classifier is off or nothing has features)."""
     from ..classifier.acquisition import scan as by_parameters
     from ..classifier.acquisition.config import DEFAULT
-    from ..classifier.acquisition.features import SeriesFeatures
 
     config = config or DEFAULT
     if config.general.mode == "off":
         return {}
-    raw = df.attrs.get("features_by_uid") or {}
-    features = {uid: SeriesFeatures.from_dict(f) for uid, f in raw.items() if f}
+    features = _features_of(df)
     if not features:
         return {}
     series = [{"key": r.row_id.hex, "uid": r.series_uid or "",
@@ -494,7 +489,8 @@ def _classify_by_parameters(df, rows, chosen, bidsguess, config) -> dict:
         return {}
 
 
-def _write_classification_columns(df, rows, outcomes, *, applied: bool) -> None:
+def _write_classification_columns(df, rows, outcomes, *, applied: bool,
+                                  decided: frozenset | set = frozenset()) -> None:
     """The classifier's confidence, alternatives and evidence on each row
     (a fieldmap row folded from two series reports its first), and, when its
     decision applies, a note on the rows to check."""
@@ -514,7 +510,7 @@ def _write_classification_columns(df, rows, outcomes, *, applied: bool) -> None:
         for col, value in by_parameters.columns(outcome).items():
             df.at[idx, col] = value
         d = outcome.decision
-        if applied and d.check and d.name and not d.excluded:
+        if applied and d.check and d.name and not d.excluded and r.row_id.hex not in decided:
             issues = str(df.at[idx, "issues"] or "") if "issues" in df.columns else ""
             note = f"{by_parameters.CHECK_TOKEN}: " + (d.note or "the evidence is weak")
             if by_parameters.CHECK_TOKEN not in issues:
@@ -551,37 +547,44 @@ def _detect_aborts(
     rows: list[InventoryRow],
     chosen: dict[str, Classification],
     *,
-    redo_window_s: int = REDO_WINDOW_S,
-    abort_min_files: int = ABORT_MIN_FILES,
-    trivial_max_files: int = TRIVIAL_MAX_FILES,
-    trivial_ratio: int = TRIVIAL_RATIO,
+    features: Optional[dict] = None,
+    cfg=None,
+    reasons: Optional[dict[str, str]] = None,
 ) -> dict[str, str]:
-    """Heuristically separate planned repeats from operator-redo aborts.
+    """Tell planned runs from stopped attempts, repeats and copies.
 
-    Returns ``row_id_hex -> verdict`` where verdict is one of:
+    Returns ``row_id_hex -> verdict``; when ``reasons`` is given it is filled
+    with a sentence per flagged row, with the numbers that decided it.
 
-    * ``"isolated"`` — singleton group; no repetition.
-    * ``"trivial"`` — ``n_files <= trivial_threshold``. Almost always a
-      derivative output (Phoenix mosaic, MoCo summary, scout reformat).
-      Excluded from abort pairing.
-    * ``"planned"`` — repeat is intentional; either the operator encoded a
-      design marker (``run-N`` / ``split-N`` / ``part-N``) in the sequence
-      name, or the same-name companion is far enough away in time to be a
-      separate planned attempt.
-    * ``"suspected_abort"`` — same-name + same-image_type companion sits
-      within ``redo_window_s`` later, with neither side trivial and no
-      design marker in the name. Operator likely saw blur/motion on a quick
-      check and re-recorded; the EARLIER attempt is flagged.
+    * ``isolated``: alone of its kind (subject, session, datatype, suffix,
+      entities).
+    * ``planned``: one of several of its kind; numbered as runs.
+    * ``duplicate``: the same series (SeriesInstanceUID and image type) a
+      second time, e.g. exported twice. One copy is kept. Left out.
+    * ``trivial``: tiny beside a same-name series with many times more files
+      (a mosaic summary, a motion report). Left out.
+    * ``suspected_abort``: stopped. Fewer volumes (by the tolerance
+      ``complete_percent``) than the redo of the same protocol started soon
+      after, or than its plan when the redo's count is unknown. Also a
+      complete redone attempt when the setting says to leave it out. Left
+      out. A run shorter than planned with no redo is NOT judged: stopping
+      the scanner when the task ends is ordinary.
+    * ``repeated``: complete, and the same protocol was started again soon
+      after. Kept and numbered; flagged, because only the person who ran the
+      study knows whether the first attempt was repeated for a reason.
 
-    Three signals that prevent the most common false positives:
-
-    1. Design markers in the SeriesDescription → trust the operator.
-    2. ``image_type`` mismatch → magnitude/phase/derived siblings of one
-       acquisition (NOT aborts).
-    3. ``trivial_threshold`` — 1-file Phoenix mosaics co-exist alongside
-       full acquisitions of the same name; they're not redos.
+    What counts as evidence, strongest first: the volumes against the redo,
+    the volumes against the protocol's plan (``SeriesFeatures.planned_volumes``),
+    the files against the redo. A file count alone is not evidence
+    of completeness: an enhanced DICOM holds a whole series in one file.
+    A run number in the series name is the operator's intent and is never
+    second-guessed. An SBRef follows the run it was acquired for.
     """
+    from ..classifier.acquisition.config import DEFAULT
 
+    settings = (cfg or DEFAULT).runs
+    features = features or {}
+    reasons = reasons if reasons is not None else {}
     rows_by_id = {r.row_id.hex: r for r in rows}
 
     groups: dict[tuple, list[str]] = defaultdict(list)
@@ -596,105 +599,195 @@ def _detect_aborts(
         # would hide an aborted attempt that has no phase twin.
         sig = _entity_signature({k: v for k, v in c.candidate_entities.items()
                                  if k != "part"})
-        gk = (
-            row.subject_hint or "",
-            row.session_hint or "",
-            c.datatype,
-            c.suffix,
-            sig,
-        )
-        groups[gk].append(row_key)
+        groups[(row.subject_hint or "", row.session_hint or "", c.datatype, c.suffix,
+                sig)].append(row_key)
 
     verdicts: dict[str, str] = {}
-
-    # Pass 1 — base verdict (isolated for singletons, planned for the rest).
-    for gk, members in groups.items():
+    for members in groups.values():
         for k in members:
             verdicts[k] = "isolated" if len(members) == 1 else "planned"
 
-    # Pass 2 — trivial detection. A row is trivial only when it's tiny
-    # (``trivial_max_files``) AND another row in the same group with the
-    # SAME SeriesDescription has at least ``trivial_ratio``× more files.
-    # This isolates "1-file Phoenix mosaic next to 132-file actual run"
-    # without false-positively catching standalone short series like SBRef.
-    for gk, members in groups.items():
+    def order(k: str) -> tuple:
+        return _source_order(rows_by_id[k])
+
+    # Copies: one series, twice in one kind. Rows are keyed by folder and
+    # series, so the same UID twice means the same acquisition in two places.
+    for members in groups.values():
+        by_series: dict[tuple, list[str]] = defaultdict(list)
+        for k in members:
+            row = rows_by_id[k]
+            if row.series_uid:
+                by_series[(row.series_uid, row.image_type or "")].append(k)
+        for (uid, _img), same in by_series.items():
+            if len(same) < 2:
+                continue
+            same.sort(key=order)
+            kept = rows_by_id[same[0]]
+            for k in same[1:]:
+                verdicts[k] = "duplicate"
+                reasons[k] = (
+                    f"duplicate: the same acquisition (series ...{uid[-12:]}) is also in "
+                    f"{_folder_name(kept)}, and that copy is kept"
+                )
+
+    # By-products: tiny, beside a same-name series with many times more files.
+    for members in groups.values():
         if len(members) < 2:
             continue
         for k in members:
+            if verdicts[k] == "duplicate":
+                continue
             row = rows_by_id[k]
             n = row.n_files or 0
-            if not (0 < n <= trivial_max_files):
+            if not (0 < n <= settings.trivial_max_files):
                 continue
-            same_name = (row.series_description or "").strip()
+            name = (row.series_description or "").strip()
             for k2 in members:
-                if k2 == k:
-                    continue
                 r2 = rows_by_id[k2]
-                if (r2.series_description or "").strip() != same_name:
-                    continue
-                if (r2.n_files or 0) >= n * trivial_ratio:
+                if k2 != k and verdicts[k2] != "duplicate" and \
+                        (r2.series_description or "").strip() == name and \
+                        (r2.n_files or 0) >= n * settings.trivial_ratio:
                     verdicts[k] = "trivial"
+                    reasons[k] = (
+                        f"trivial: {n} file(s) beside {r2.n_files} of the same name, likely "
+                        f"a by-product of it (mosaic summary, motion report)"
+                    )
                     break
 
-    # Pass 3 — within each same-params group, look for redo clusters.
-    for gk, members in groups.items():
+    # Redos: the same name and image type started again within the window.
+    for members in groups.values():
         if len(members) < 2:
             continue
-        # Cluster by (SeriesDescription, image_type). Siblings of one
-        # acquisition typically differ in image_type (M / P / ND), so this
-        # composite key isolates genuine redos of the same physical
-        # acquisition from magnitude/phase pairs.
-        by_key: dict[tuple[str, str], list[str]] = defaultdict(list)
+        by_name: dict[tuple[str, str], list[str]] = defaultdict(list)
         for k in members:
+            if verdicts[k] in ("trivial", "duplicate"):
+                continue
             row = rows_by_id[k]
-            name = (row.series_description or "").strip()
-            img = (row.image_type or "").strip()
-            by_key[(name, img)].append(k)
-
-        for (name, _img), name_members in by_key.items():
-            # Trivial outputs sit alongside real acquisitions of the same
-            # name; filter them out before checking for redo pairs so we
-            # only compare real attempts.
-            name_members = [k for k in name_members if verdicts.get(k) != "trivial"]
-            if len(name_members) < 2:
+            by_name[((row.series_description or "").strip(),
+                     (row.image_type or "").strip())].append(k)
+        for same in by_name.values():
+            if len(same) < 2:
                 continue
-            # Trust operator-encoded design markers.
-            if any(_has_design_marker(rows_by_id[k].series_description) for k in name_members):
+            if any(_has_design_marker(rows_by_id[k].series_description) for k in same):
                 continue
-
-            sorted_members = sorted(
-                name_members,
-                key=lambda k: (
-                    _parse_time_seconds(rows_by_id[k].acq_time)
-                    if _parse_time_seconds(rows_by_id[k].acq_time) is not None
-                    else float("inf"),
-                    rows_by_id[k].series_uid or "",
-                ),
-            )
-
-            for i in range(len(sorted_members) - 1):
-                k_e = sorted_members[i]
-                k_l = sorted_members[i + 1]
-                row_e = rows_by_id[k_e]
-                row_l = rows_by_id[k_l]
-                # Both sides must look like real, complete acquisitions.
-                if (row_e.n_files or 0) < abort_min_files:
+            timed = [k for k in same if _parse_time_seconds(rows_by_id[k].acq_time) is not None]
+            # Without a time there is no telling a redo from a planned run.
+            timed.sort(key=lambda k: (_parse_time_seconds(rows_by_id[k].acq_time), order(k)))
+            for k_e, k_l in zip(timed, timed[1:]):
+                gap = (_parse_time_seconds(rows_by_id[k_l].acq_time)
+                       - _parse_time_seconds(rows_by_id[k_e].acq_time))
+                # Started at the same moment: one acquisition reconstructed
+                # twice, not a second attempt.
+                if not 0 < gap <= settings.redo_window_s:
                     continue
-                if (row_l.n_files or 0) < abort_min_files:
-                    continue
-                t_e = _parse_time_seconds(row_e.acq_time)
-                t_l = _parse_time_seconds(row_l.acq_time)
-                if t_e is None or t_l is None:
-                    # No timing information: be conservative — only flag if
-                    # there are 3+ same-name same-image_type acquisitions.
-                    if len(sorted_members) >= 3:
-                        verdicts[k_e] = "suspected_abort"
-                    continue
-                gap = t_l - t_e
-                if 0 <= gap <= redo_window_s:
+                stopped, amount = _completeness(
+                    rows_by_id[k_e], rows_by_id[k_l], chosen[k_e], features,
+                    settings.complete_percent)
+                later = f"the same protocol started again {gap:.0f} s later"
+                if stopped:
                     verdicts[k_e] = "suspected_abort"
+                    reasons[k_e] = f"suspected_abort: stopped ({amount}); {later}"
+                elif settings.complete_redo == "leave_out":
+                    verdicts[k_e] = "suspected_abort"
+                    reasons[k_e] = (f"suspected_abort: complete ({amount}), but {later}; left "
+                                    f"out by the setting for complete runs redone soon after")
+                else:
+                    verdicts[k_e] = "repeated"
+                    reasons[k_e] = (f"repeated: complete ({amount}), and {later}. Both are "
+                                    f"kept; leave one out if it was repeated for a reason")
+
+    # A run shorter than its protocol planned, with no redo beside it, is NOT
+    # judged: operators routinely plan more measurements than the task needs
+    # and stop the scanner when it ends (Sina's runs: 2000 planned, 1043 to
+    # 1225 acquired, every one of them a real run).
+
+    # An SBRef belongs to the run acquired right after it, and goes with it.
+    for ref, run in _reference_pairs(rows_by_id, chosen).items():
+        if verdicts.get(run) in EXCLUDING_REPEATS and verdicts.get(ref) not in EXCLUDING_REPEATS:
+            verdicts[ref] = verdicts[run]
+            reasons[ref] = (f"{verdicts[run]}: the reference of a run left out "
+                            f"({reasons.get(run, verdicts[run])})")
 
     return verdicts
+
+
+def _source_order(row: InventoryRow) -> tuple:
+    """A stable order for rows nothing else tells apart: where they were read
+    from, then their place in the scan table (which is built in sorted
+    order). Never the row id, which is new at every scan."""
+    meta = row.raw_metadata or {}
+    return (str(meta.get("source_folder") or row.source or ""),
+            int(meta.get("df_index") or 0))
+
+
+def _folder_name(row: InventoryRow) -> str:
+    meta = row.raw_metadata or {}
+    return str(meta.get("source_folder") or row.source or "another folder")
+
+
+def _planned_and_acquired(row: InventoryRow, c: Classification,
+                          features: dict) -> tuple[Optional[int], Optional[int]]:
+    """``(planned, acquired)`` volumes where the protocol's plan is trusted."""
+    feats = features.get(row.series_uid or "")
+    if feats is None or c.suffix not in _PLANNED_VOLUME_SUFFIXES:
+        return None, None
+    planned = getattr(feats, "planned_volumes", None)
+    acquired = getattr(feats, "n_volumes", None)
+    if not planned or planned <= 1:
+        return None, None
+    return planned, acquired
+
+
+def _completeness(earlier: InventoryRow, later: InventoryRow, c: Classification,
+                  features: dict, percent: int) -> tuple[bool, str]:
+    """``(stopped, what was counted)`` for the earlier of a redo pair.
+
+    The redo itself is the first measure: the same protocol for the same
+    task, so a real attempt reaches about as far. The protocol's plan only
+    when the redo's volumes are unknown (operators plan more than a task
+    needs and stop by hand). Then the files. ``percent`` is the tolerance:
+    two attempts stopped by hand at the end of a task differ by a few volumes,
+    an aborted one by many."""
+    f_e = features.get(earlier.series_uid or "")
+    f_l = features.get(later.series_uid or "")
+    v_e = getattr(f_e, "n_volumes", None) if f_e is not None else None
+    v_l = getattr(f_l, "n_volumes", None) if f_l is not None else None
+    if v_e and v_l and v_l > 1:
+        return v_e * 100 < v_l * percent, f"{v_e} volumes against {v_l} in the redo"
+    planned, acquired = _planned_and_acquired(earlier, c, features)
+    if planned and acquired:
+        return acquired * 100 < planned * percent, f"{acquired} of {planned} planned volumes"
+    n_e, n_l = earlier.n_files or 0, later.n_files or 0
+    if n_l:
+        return n_e * 100 < n_l * percent, f"{n_e} files against {n_l} in the redo"
+    return False, "no count to compare"
+
+
+def _reference_pairs(rows_by_id: dict, chosen: dict[str, Classification]) -> dict[str, str]:
+    """``{sbref row: run row}``: each SBRef and the run of its kind (subject,
+    session, datatype, entities) acquired next, at or after it."""
+    runs: dict[tuple, list[tuple[float, str]]] = defaultdict(list)
+    refs: list[tuple[tuple, float, str]] = []
+    for k, c in chosen.items():
+        row = rows_by_id.get(k)
+        if row is None or c.skip:
+            continue
+        t = _parse_time_seconds(row.acq_time)
+        if t is None:
+            continue
+        kind = (row.subject_hint or "", row.session_hint or "", c.datatype,
+                _entity_signature({e: v for e, v in c.candidate_entities.items()
+                                   if e not in ("run", "part")}))
+        if c.suffix == "sbref":
+            refs.append((kind, t, k))
+        elif c.suffix in ("bold", "dwi"):
+            runs[kind].append((t, k))
+    pairs: dict[str, str] = {}
+    for kind, t, k in refs:
+        after = sorted((tr - t, kr) for tr, kr in runs.get(kind, []) if tr >= t)
+        if after:
+            pairs[k] = after[0][1]
+    return pairs
 
 
 def _entities_from_names(rows: list[InventoryRow], chosen: dict[str, Classification],
@@ -723,13 +816,6 @@ def _entities_from_names(rows: list[InventoryRow], chosen: dict[str, Classificat
     return chosen
 
 
-#: Siemens' distortion-correction markers: ``ND`` is the image as acquired,
-#: ``DIS2D``/``DIS3D`` the same acquisition reconstructed with the gradient
-#: non-linearity corrected (``features._distortion_marker``).
-_CORRECTED = {"DIS2D", "DIS3D"}
-_ND_DESCRIPTION_RE = _re.compile(r"[_\-\s]ND$", _re.IGNORECASE)
-
-
 def _flip_label(angle) -> str:
     """``35.0`` -> ``fa35``, ``7.5`` -> ``fa7p5`` (a BIDS label is alphanumeric)."""
     value = float(angle)
@@ -750,9 +836,11 @@ def _name_megre_protocols(rows: list[InventoryRow], chosen: dict[str, Classifica
 
     - protocols that differ in flip angle get ``acq-fa<angle>`` (``acq-fa35``,
       ``acq-fa14``) in place of a shared acquisition label that told them
-      nothing apart;
-    - a reconstruction without distortion correction (Siemens ``ND``) gets
-      ``rec-nd`` when the corrected reconstruction of it is here too.
+      nothing apart.
+
+    A reconstruction without distortion correction (Siemens ``ND``) gets
+    ``rec-nd`` before this, from ``classifier.qmri.name_uncorrected``, for
+    every kind of image, not MEGRE alone.
 
     Rows of any other suffix, and rows a scan rule named, are left alone.
     """
@@ -798,34 +886,6 @@ def _name_megre_protocols(rows: list[InventoryRow], chosen: dict[str, Classifica
             notes[key].append(f"acq-{label}: the MEGRE protocols differ in flip angle "
                               f"({shown} degrees)")
 
-    # 2. Reconstructions of one acquisition (same entities, part included).
-    groups = defaultdict(list)
-    for key, (row, _f) in megre.items():
-        c = chosen[key]
-        if c.candidate_entities.get("reconstruction"):
-            continue
-        groups[(row.subject_hint or "", row.session_hint or "",
-                without(c.candidate_entities, "echo"))].append(key)
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        marks = {key: str(megre[key][1].get("distortion") or "").upper() for key in members}
-        if any(marks.values()):
-            uncorrected = [k for k, m in marks.items() if m == "ND"]
-            corrected = [k for k, m in marks.items() if m in _CORRECTED]
-        else:  # no marker in the header: the description's ``_ND`` and its twin
-            names = {k: (megre[k][0].series_description or "").strip() for k in members}
-            uncorrected = [k for k, n in names.items() if _ND_DESCRIPTION_RE.search(n)]
-            plain = {_ND_DESCRIPTION_RE.sub("", names[k]).lower() for k in uncorrected}
-            corrected = [k for k, n in names.items()
-                         if k not in uncorrected and n.lower() in plain]
-        if not uncorrected or not corrected:
-            continue
-        for key in uncorrected:
-            chosen[key].candidate_entities["reconstruction"] = "nd"
-            notes[key].append("rec-nd: reconstructed without distortion correction "
-                              "(the corrected reconstruction is named without rec)")
-
     for key, lines in notes.items():
         c = chosen[key]
         note = "; ".join(lines)
@@ -852,7 +912,14 @@ def _normalize_runs(
        (e.g. ``task-foo_run-01_bold``) — this is the user's stated intent.
     2. ``acq_time`` (DICOM AcquisitionTime).
     3. ``series_uid`` lexicographic (Siemens UIDs are time-encoded).
-    4. ``row_id`` (deterministic fallback).
+    4. Where the row was read from, then its place in the scan table: the
+       same data always gets the same numbers. (The row id, which this used
+       to fall back on, is new at every scan, so a re-scan could swap two
+       runs.)
+
+    Rows left out as repeats (``EXCLUDING_REPEATS``) take no number. An SBRef
+    then takes the number of the run it was acquired for, so the two keep
+    matching even when one of them has no partner.
 
     Groups of size 1 lose any pre-existing ``run`` entity.
     """
@@ -865,11 +932,10 @@ def _normalize_runs(
         if c.skip:
             c.candidate_entities.pop("run", None)
             continue
-        # Aborts and trivial derivative outputs are not "planned repeats";
-        # exclude both from run-counting so the surviving planned
-        # acquisitions get clean ``run-1, run-2, …``. The excluded row
-        # keeps no run entity.
-        if abort_verdicts.get(row_key) in {"suspected_abort", "trivial"}:
+        # Stopped attempts, copies and by-products are not planned repeats;
+        # they take no number, so the runs kept are run-1, run-2, ... The
+        # excluded row keeps no run entity.
+        if abort_verdicts.get(row_key) in EXCLUDING_REPEATS:
             c.candidate_entities.pop("run", None)
             continue
         row = rows_by_id.get(row_key)
@@ -901,12 +967,22 @@ def _normalize_runs(
                 run_hint if run_hint is not None else 0,
                 row.acq_time or "",
                 row.series_uid or "",
-                row.row_id.hex,
+                _source_order(row),
             )
 
         member_keys.sort(key=_sort_key)
         for idx, k in enumerate(member_keys, start=1):
             chosen[k].candidate_entities["run"] = str(idx)
+
+    # An SBRef carries the number of its run (or none, when the run has none).
+    for ref, run in _reference_pairs(rows_by_id, chosen).items():
+        if abort_verdicts.get(ref) in EXCLUDING_REPEATS or chosen[ref].skip:
+            continue
+        number = chosen[run].candidate_entities.get("run")
+        if number is None:
+            chosen[ref].candidate_entities.pop("run", None)
+        else:
+            chosen[ref].candidate_entities["run"] = number
 
     return chosen
 
@@ -1134,6 +1210,8 @@ def _augment_dataframe(
     chosen: dict[str, Classification],
     abort_verdicts: Optional[dict[str, str]] = None,
     probe_stats: Optional[dict[str, ProbeFileStats]] = None,
+    repeat_reasons: Optional[dict[str, str]] = None,
+    left_out: Optional[dict[str, str]] = None,
 ) -> pd.DataFrame:
     """Merge classifier output back into the inventory DataFrame.
 
@@ -1144,6 +1222,8 @@ def _augment_dataframe(
 
     abort_verdicts = abort_verdicts or {}
     probe_stats = probe_stats or {}
+    repeat_reasons = repeat_reasons or {}
+    left_out = left_out or {}
 
     # Index rows by DataFrame index.
     rows_by_df_idx: dict[int, list[InventoryRow]] = defaultdict(list)
@@ -1179,22 +1259,12 @@ def _augment_dataframe(
             participant, session, best,
         )
 
-        # Repetition verdict: "isolated" (singleton group), "trivial"
-        # (sub-derivative output), "planned" (intentional repeat), or
-        # "suspected_abort" (operator-redo). Pick the worst verdict across
-        # underlying rows so a partial-abort surfaces rather than being
-        # hidden by a collapsed pair.
-        verdicts = [abort_verdicts.get(r.row_id.hex, "") for r in group_rows]
-        if "suspected_abort" in verdicts:
-            rep_type = "suspected_abort"
-        elif "planned" in verdicts:
-            rep_type = "planned"
-        elif "trivial" in verdicts:
-            rep_type = "trivial"
-        elif "isolated" in verdicts:
-            rep_type = "isolated"
-        else:
-            rep_type = ""
+        # Repetition verdict (``_detect_aborts``), worst first across the
+        # underlying rows, so a stopped half of a collapsed pair surfaces
+        # rather than hiding behind the other.
+        verdicts = {abort_verdicts.get(r.row_id.hex, ""): r.row_id.hex for r in group_rows}
+        rep_type = next((v for v in ("suspected_abort", "duplicate", "trivial", "repeated",
+                                     "planned", "isolated") if v in verdicts), "")
 
         df.at[df_idx, "bids_guess_classifier"] = best.classifier
         df.at[df_idx, "bids_guess_datatype"] = best.datatype
@@ -1205,19 +1275,16 @@ def _augment_dataframe(
         df.at[df_idx, "repetition_type"] = rep_type
 
         annotated_issues = list(issues)
-        if rep_type == "suspected_abort":
-            annotated_issues.append(
-                "suspected_abort: same SeriesDescription as a later companion "
-                "within the redo window (likely operator restart after a "
-                "noisy / blurry initial attempt)"
-            )
+        reason = repeat_reasons.get(verdicts.get(rep_type, ""), "")
+        if rep_type in FLAGGED_REPEATS | EXCLUDING_REPEATS and reason:
+            annotated_issues.append(reason)
+        if rep_type in EXCLUDING_REPEATS:
             df.at[df_idx, "include"] = 0
-        elif rep_type == "trivial":
-            annotated_issues.append(
-                f"trivial: {best.classifier} produced a candidate but the "
-                f"series has very few files — likely a derivative output "
-                f"(Phoenix mosaic / MoCo summary / scout reformat)"
-            )
+        # Left out by a setting (an uncorrected reconstruction): named, unticked,
+        # with the reason, so it can be ticked back in.
+        why = next((left_out[r.row_id.hex] for r in group_rows if r.row_id.hex in left_out), "")
+        if why:
+            annotated_issues.append(why)
             df.at[df_idx, "include"] = 0
 
         # B0 reference reroute: surfaced via the classifier name suffix.
@@ -1451,16 +1518,20 @@ def _flag_nonimage_rows(df: pd.DataFrame) -> None:
 
 # A PET/CT or PET/MR study ships its attenuation-correction companion in the
 # same export. The MR half is ordinary anat/func and converts normally, but
-# BIDS 1.11 has no ``ct`` datatype, so a CT series has nowhere to go in a raw
-# dataset. Flag it the way non-image series are flagged: excluded but visible
-# and reversible, with the reason on the row.
+# the standard has no ``ct`` datatype (asked of the schema, so a version that
+# adds one stops this), so a CT series has nowhere to go in a raw dataset.
+# Flag it the way non-image series are flagged: excluded but visible and
+# reversible, with the reason on the row.
 CT_COMPANION_ISSUE_TOKEN = "ct series"
-CT_COMPANION_ISSUE = (
-    "ct series: this is the CT half of a PET/CT study. BIDS 1.11 has no "
-    "'ct' datatype, so it cannot be placed in a raw BIDS dataset and is "
-    "excluded from conversion. Re-tick include only if you intend to route "
-    "it somewhere yourself."
-)
+
+
+def _ct_companion_issue() -> str:
+    return (
+        f"{CT_COMPANION_ISSUE_TOKEN}: this is the CT half of a PET/CT study. BIDS "
+        f"{schema.bids_version()} has no 'ct' datatype, so it cannot be placed in a "
+        "raw BIDS dataset and is excluded from conversion. Re-tick include only if "
+        "you intend to route it somewhere yourself."
+    )
 
 
 def _flag_ct_companion_rows(df: pd.DataFrame) -> None:
@@ -1471,17 +1542,16 @@ def _flag_ct_companion_rows(df: pd.DataFrame) -> None:
     ``Topogram``. Reversible: the row stays in the inventory with ``include=0``
     so the user can override.
     """
-    if "_dicom_modality" not in df.columns:
+    if "_dicom_modality" not in df.columns or "ct" in schema.list_datatypes():
         return
+    issue = _ct_companion_issue()
     for idx in df.index:
         if str(df.at[idx, "_dicom_modality"] or "").strip().upper() != "CT":
             continue
         df.at[idx, "bids_guess_skip"] = True
         df.at[idx, "include"] = 0
         existing = str(df.at[idx, "issues"] or "").strip()
-        df.at[idx, "issues"] = (
-            f"{CT_COMPANION_ISSUE} | {existing}" if existing else CT_COMPANION_ISSUE
-        )
+        df.at[idx, "issues"] = f"{issue} | {existing}" if existing else issue
 
 
 _SUB_LABEL_RE = _re.compile(r"^sub-(\d+)$")
@@ -1656,13 +1726,13 @@ def _mrs_may_overrule(classifier: str) -> bool:
 def _classify_mrs_rows(df: pd.DataFrame) -> None:
     """Classify MR spectroscopy from its DICOM header, not from a conversion.
 
-    ``mrs`` only ever arrived via dcm2niix's BidsGuess, and on Windows
-    dcm2niix does not survive spectroscopy: it dies with a stack overflow
-    (``0xC00000FD``) and an EMPTY stderr. Measured on two unrelated samples,
-    one Siemens CSA non-image and one stored under the standard MR
-    Spectroscopy SOP class; in both, ordinary images in the same study
-    converted fine. The spectroscopy series then reached the inventory with no
-    datatype at all, and a series with no datatype is also the one
+    ``mrs`` only ever arrived via dcm2niix's BidsGuess, and dcm2niix releases
+    before v1.0.20261029 did not survive spectroscopy on Windows: they died
+    with a stack overflow (``0xC00000FD``) and an EMPTY stderr. Measured on two
+    unrelated samples, one Siemens CSA non-image and one stored under the
+    standard MR Spectroscopy SOP class; in both, ordinary images in the same
+    study converted fine. The spectroscopy series then reached the inventory
+    with no datatype at all, and a series with no datatype is also the one
     :func:`_is_spectroscopy_row` cannot rescue from the non-image cull. That
     is what "MRS is not detected" was.
 
@@ -1670,7 +1740,7 @@ def _classify_mrs_rows(df: pd.DataFrame) -> None:
     not wait for a converter. Same contract as :func:`_classify_pet_rows`: it
     fills in only where nothing else has, at a confidence just under
     BidsGuess's 0.85, so a real BidsGuess result still wins where dcm2niix
-    does survive (it does on macOS).
+    gives one.
 
     The suffix comes from the standard rather than from the protocol name:
 
@@ -2186,6 +2256,15 @@ def _apply_index_widths(df: "pd.DataFrame", widths: dict[str, int]) -> int:
     return changed
 
 
+def load_meg_config(path: Optional[Path]):
+    """The MEG settings in ``path`` (JSON), or the defaults without one."""
+    from ..recording_meta.meg_config import DEFAULT, load_json
+
+    if path is None:
+        return DEFAULT
+    return load_json(Path(path).read_text(encoding="utf-8"))
+
+
 @logged("scan", lambda a: (
     dataset_root_for(Path(a["output_tsv"]).parent),
     {"raw data": a["dicom_root"], "inventory": a["output_tsv"], "workers": a["n_jobs"],
@@ -2216,6 +2295,7 @@ def run_scan(
     drop_entities: Optional[list[str]] = None,
     subject_from: str = "number",
     name_entities: Optional[list[str]] = None,
+    meg_config=None,
 ) -> pd.DataFrame:
     """Run the full scan pipeline and return the DataFrame written to TSV.
 
@@ -2287,6 +2367,7 @@ def run_scan(
         dataset=dataset_slug,
         line_freq=line_freq,
         montage=montage,
+        meg_config=meg_config,
     )
 
     # ECAT branch: a third independent walk. ECAT is PET's non-DICOM native
@@ -2373,8 +2454,25 @@ def run_scan(
                                      forced=forced)
 
     chosen = _reroute_b0_references_to_fmap_epi(rows, chosen)
+    # Names a whole session decides (classifier/qmri.py): an MPM set, the
+    # receive-field correction pairs, Siemens rf_map, then every
+    # reconstruction without distortion correction beside its corrected twin.
+    from ..classifier import qmri
+    from ..classifier.acquisition.config import DEFAULT as _CLS_DEFAULT
+
+    series_features = _features_of(df)
+    quantitative = (classifier_config or _CLS_DEFAULT).quantitative
+    chosen = qmri.name_mpm_sets(rows, chosen, series_features)
+    chosen = qmri.name_rb1cor_pairs(rows, chosen, series_features)
+    chosen = qmri.name_rf_maps(rows, chosen, series_features, quantitative.rf_map_as)
+    left_out: dict[str, str] = {}
+    chosen = qmri.name_uncorrected(rows, chosen, series_features,
+                                   leave_out=quantitative.uncorrected == "leave_out",
+                                   left_out=left_out)
     chosen = _name_megre_protocols(rows, chosen, df)
-    abort_verdicts = _detect_aborts(rows, chosen)
+    repeat_reasons: dict[str, str] = {}
+    abort_verdicts = _detect_aborts(rows, chosen, features=series_features,
+                                    cfg=classifier_config, reasons=repeat_reasons)
     chosen = _normalize_runs(rows, chosen, abort_verdicts)
     # Last, so what the operator wrote wins over every estimate above,
     # the run numbering included.
@@ -2418,9 +2516,15 @@ def run_scan(
                             probe_dir, exc,
                         )
 
-    df = _augment_dataframe(df, rows, chosen, abort_verdicts, probe_stats)
+    df = _augment_dataframe(df, rows, chosen, abort_verdicts, probe_stats, repeat_reasons,
+                            left_out)
+    # A name a session rule decided (an MPM set, a coil pair, an rf_map) is
+    # not the parameter classifier's to doubt: its "check" note is left off.
+    decided = {k for k, c in chosen.items()
+               if any(tag in c.classifier for tag in ("+mpm", "+rb1cor", "+rf_map"))}
     _write_classification_columns(df, rows, outcomes,
-                                  applied=_classifier_mode(classifier_config) == "applied")
+                                  applied=_classifier_mode(classifier_config) == "applied",
+                                  decided=decided)
     df.drop(columns=["_source_dir"], errors="ignore", inplace=True)
 
     # Concatenate MRI + EEG/MEG rows into the unified shape. Columns that
@@ -2629,6 +2733,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--print-classifier-config", action="store_true",
         help="Print the parameter classifier's default settings as JSON and stop.")
+    parser.add_argument(
+        "--meg-config", type=Path, default=None, metavar="JSON",
+        help="MEG settings (JSON): how a recorded gantry angle becomes the dewar "
+             "position, when the head coils count as running, where an empty-room "
+             "recording goes (--print-meg-config writes one).")
+    parser.add_argument(
+        "--print-meg-config", action="store_true",
+        help="Print the MEG settings' defaults as JSON and stop.")
 
     add_log_arguments(parser)
     args = parser.parse_args(argv)
@@ -2637,6 +2749,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         print(ClassifierConfig().model_dump_json(indent=2))
         return 0
+    if args.print_meg_config:
+        from ..recording_meta.meg_config import MegConfig
+
+        print(MegConfig().model_dump_json(indent=2))
+        return 0
+    try:
+        meg_config = load_meg_config(args.meg_config)
+    except (OSError, ValueError) as exc:
+        parser.error(f"--meg-config could not be read: {exc}")
     from .classify import load_config
 
     try:
@@ -2721,6 +2842,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             drop_entities=drop_entities,
             subject_from=subject_from,
             name_entities=name_entities,
+            meg_config=meg_config,
             **log_keywords(args),
         )
         version = import_scan_as_version(
@@ -2750,6 +2872,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         drop_entities=drop_entities,
         subject_from=subject_from,
         name_entities=name_entities,
+        meg_config=meg_config,
         **log_keywords(args),
     )
     return 0

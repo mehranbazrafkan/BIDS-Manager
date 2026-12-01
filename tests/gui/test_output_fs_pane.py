@@ -53,8 +53,8 @@ def _wait_scan_idle(qtbot, pane: OutputFsPane, timeout: int = 5000) -> None:
 def test_pane_starts_empty(qtbot) -> None:
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     assert pane._empty.isVisible()
     assert not pane._tree.isVisible()
 
@@ -68,8 +68,8 @@ def test_pane_populates_from_a_bids_tree(qtbot, tmp_path: Path) -> None:
 
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
 
     # Visibility flips synchronously; the populated tree arrives off-thread.
@@ -87,8 +87,8 @@ def test_pane_populates_from_a_bids_tree(qtbot, tmp_path: Path) -> None:
 def test_pane_clears_on_none(qtbot, tmp_path: Path) -> None:
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     (tmp_path / "x").mkdir()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
@@ -143,8 +143,8 @@ def test_user_expansion_survives_rebuild(qtbot, tmp_path: Path) -> None:
     (tmp_path / "study" / "sub-001" / "anat").mkdir(parents=True)
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
 
@@ -171,8 +171,8 @@ def test_user_expanded_deep_path_survives_rebuild(qtbot, tmp_path: Path) -> None
     (tmp_path / "study" / "sub-001" / "anat").mkdir(parents=True)
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
 
@@ -189,8 +189,8 @@ def test_user_selection_survives_rebuild(qtbot, tmp_path: Path) -> None:
     (tmp_path / "study" / "sub-001").mkdir(parents=True)
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
 
@@ -212,8 +212,8 @@ def test_pane_live_refreshes_when_file_created(qtbot, tmp_path: Path) -> None:
     (tmp_path / "study").mkdir()
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
     assert "marker.tsv" not in str(_walk_labels(pane))
@@ -236,8 +236,8 @@ def test_pane_live_refreshes_when_dir_deleted(qtbot, tmp_path: Path) -> None:
     (tmp_path / "study" / "leaf.tsv").write_text("x\n")
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
     assert any("leaf.tsv" in lbl for lbl in _walk_labels(pane))
@@ -252,8 +252,8 @@ def test_pane_live_refreshes_when_dir_deleted(qtbot, tmp_path: Path) -> None:
 def test_pane_refreshes_after_files_appear(qtbot, tmp_path: Path) -> None:
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
 
@@ -310,6 +310,9 @@ def test_convert_finished_refreshes_output_pane(qtbot, tmp_path: Path) -> None:
     # after the assertions did. Silence the dialog, which is not what this test
     # is about.
     panel._show_convert_dialog = lambda *_a, **_k: None
+    # Nor start the post-convert chain: its workers outlived the test and
+    # logged into the user's real ~/.bidsmgr/logs after it had ended.
+    panel._maybe_run_post_convert = lambda *_a, **_k: False
 
     panel._on_convert_finished(rc=0, bids_parent=bids_parent)
     _wait_scan_idle(qtbot, panel._output_pane)
@@ -439,8 +442,8 @@ def test_an_open_folder_keeps_its_contents_across_a_rebuild(
     (anat / "sub-001_T1w.nii.gz").write_bytes(b"")
     pane = OutputFsPane()
     qtbot.addWidget(pane)
-    pane.show()
-    qtbot.waitExposed(pane)
+    with qtbot.waitExposed(pane):
+        pane.show()
     pane.set_root(tmp_path)
     _wait_scan_idle(qtbot, pane)
 

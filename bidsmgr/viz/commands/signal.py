@@ -10,7 +10,7 @@ from typing import Literal, Optional, TYPE_CHECKING
 
 from . import command
 from ..compute.filters import FilterSpec, validate
-from ..scene import Span
+from ..scene import EventSource, Span
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..store import SceneStore
@@ -536,6 +536,42 @@ def traces_quality(store: "SceneStore", value: Optional[bool] = None) -> set[str
     return {"traces.quality"}
 
 
+@command("traces.sensors", "Sensor map", category="Channels")
+def traces_sensors(store: "SceneStore", value: Optional[bool] = None,
+                   ch_type: Optional[str] = None, show: Optional[str] = None) -> set[str]:
+    """Show or hide the sensor map beside the traces; ``ch_type`` the type it
+    maps, ``show`` what (``signal`` or a QC measure)."""
+    tr = store.scene.traces
+    changed = False
+    toggle = value is None and ch_type is None and show is None
+    new = (not tr.sensors) if toggle else (tr.sensors if value is None else bool(value))
+    if new != tr.sensors:
+        tr.sensors = new
+        changed = True
+    if ch_type is not None and ch_type != tr.sensors_type:
+        tr.sensors_type = str(ch_type)
+        changed = True
+    if show is not None and show != tr.sensors_value:
+        tr.sensors_value = str(show)
+        changed = True
+    return {"traces.sensors"} if changed else set()
+
+
+@command("traces.sensor_view", "Sensor map display", category="Channels")
+def traces_sensor_view(store: "SceneStore", **changes) -> set[str]:
+    """Change how the sensor map is drawn (``SensorView`` fields: ``layout``,
+    ``outline``, ``names``, ``colormap``, what the 3-D view shows, ...).
+    An unknown field or value is refused with the reason."""
+    from ..scene import SensorView
+
+    tr = store.scene.traces
+    new = SensorView.model_validate({**tr.sensor_view.model_dump(), **changes})
+    if new == tr.sensor_view:
+        return set()
+    tr.sensor_view = new
+    return {"traces.sensors"}
+
+
 @command("traces.normalize", "Normalise each channel", category="Channels")
 def traces_normalize(store: "SceneStore", value: Optional[bool] = None) -> set[str]:
     tr = store.scene.traces
@@ -638,8 +674,7 @@ def events_show(store: "SceneStore", value: Optional[bool] = None) -> set[str]:
 
 @command("events.source", "Choose where events come from", category="Events")
 def events_source(store: "SceneStore",
-                  which: Literal["auto", "events.tsv", "stim", "annotations"] = "auto"
-                  ) -> set[str]:
+                  which: EventSource = "auto") -> set[str]:
     tr = store.scene.traces
     if tr.event_source == which:
         return set()

@@ -281,7 +281,10 @@ def _plan_root(root: Path, links: Mapping[str, list[str]]):
     grouped: dict[str, dict] = {}
     for sidecar in sorted(fmap_dir.glob("*.json")):
         if not _FMAP_SUFFIX_STRIP_RE.search(sidecar.name[: -len(".json")]):
-            continue            # not a fieldmap file (a name BIDS does not define)
+            # Not a B0 fieldmap: an M0 scan or a B1 map (TB1*/RB1*) is a BIDS
+            # fmap file too, but corrects no distortion; its links are made
+            # elsewhere (the B1 maps' to the MPM images, phase 1).
+            continue
         key = _fieldmap_group_key(sidecar)
         meta = _load_json(sidecar)
         slot = grouped.setdefault(key, {"members": [], "time": None, "shim": None,

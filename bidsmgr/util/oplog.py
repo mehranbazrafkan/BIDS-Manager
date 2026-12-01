@@ -42,14 +42,40 @@ LIBRARIES = ("mne", "mne_bids", "nibabel", "pydicom")
 
 def dataset_root_for(path: Optional[Path]) -> Optional[Path]:
     """The dataset ``path`` belongs to: the nearest folder (itself or a
-    parent) holding a ``.bidsmgr`` folder, else ``None``."""
+    parent) that IS a dataset, else ``None``.
+
+    A dataset is a folder with a ``.bidsmgr`` folder AND either a
+    ``dataset_description.json`` or a project bundle (``.bidsmgr/project``).
+    A ``.bidsmgr`` alone is not enough: the one in the home folder is BIDS
+    Manager's own folder for runs without a dataset (logs, the update log),
+    and counting it made every path under the home folder a "dataset", so
+    the test suite logged into the user's real log folder whenever its
+    temporary folders sat under the home folder (``active/
+    CROSS_PLATFORM_TESTBENCH.md``). Deciding by content, not by
+    ``Path.home()``, also holds in a subprocess given another ``HOME``."""
     if path is None:
         return None
     p = Path(path)
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home = None
     for candidate in (p, *p.parents):
-        if (candidate / ".bidsmgr").is_dir():
+        marker = candidate / ".bidsmgr"
+        if not marker.is_dir():
+            continue
+        if home is not None and _same(candidate, home):
+            continue
+        if (candidate / "dataset_description.json").is_file() or (marker / "project").is_dir():
             return candidate
     return None
+
+
+def _same(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b
+    except OSError:
+        return False
 
 
 def log_dir(root: Optional[Path]) -> Path:

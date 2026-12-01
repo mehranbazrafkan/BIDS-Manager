@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .dialog_chrome import run_modal
 from .theme_manager import CUR
 
 # What the user chose.
@@ -139,7 +140,7 @@ def ask_what_the_name_means(
     dialog = RenameDatasetDialog(
         folder_name, new_name, parent, can_rename=can_rename,
     )
-    if dialog.exec() != QDialog.DialogCode.Accepted:
+    if run_modal(dialog) != QDialog.DialogCode.Accepted:
         return None
     return dialog.choice()
 

@@ -17,7 +17,6 @@ and the spectrum run as jobs (QThread, never a pool: they end in scipy).
 from __future__ import annotations
 
 import logging
-import math
 from pathlib import Path
 from typing import Any, Optional
 
@@ -28,6 +27,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from ...dialog_chrome import run_modal
 from ....viz.bids import full_ext, suffix_of
 from ....viz.commands import signal as sigcmd
 from ....viz.compute.filters import PRESETS, preset_of
@@ -53,7 +53,8 @@ _DECIMALS = 3
 #: (``panels.signal_controls``), grouped the same way.
 TOOLBAR_ROWS = (
     ("widget:count", "widget:scale", "traces.reset", "|", "widget:preset", "|",
-     "traces.quality", "annotate.toggle", "review.save", "|", "widget:psd", "stretch",
+     "traces.quality", "traces.sensors", "annotate.toggle", "review.save", "|", "widget:psd",
+     "stretch",
      "help.shortcuts", "signal.close"),
 )
 
@@ -164,7 +165,19 @@ class SignalPresenter:
         self._traces_slot.setContentsMargins(0, 0, 0, 0)
         self._traces_slot.setSpacing(0)
         self._traces_holder = holder
-        self.qc_split.addWidget(holder)
+        # The traces and, beside them, the sensor map (shown on request).
+        from ..panels.sensor_map import SensorMapPanel
+
+        self.map_split = Splitter(Qt.Orientation.Horizontal)
+        self.map_split.setChildrenCollapsible(False)
+        self.map_split.setHandleWidth(6)
+        self.map_split.addWidget(holder)
+        self.sensor_panel = SensorMapPanel(self)
+        self.sensor_panel.setVisible(False)
+        self.map_split.addWidget(self.sensor_panel)
+        self.map_split.setStretchFactor(0, 3)
+        self.map_split.setStretchFactor(1, 1)
+        self.qc_split.addWidget(self.map_split)
         self.quality_row = self._build_quality_row()
         self.qc_split.addWidget(self.quality_row)
         self.qc_split.setStretchFactor(0, 3)
@@ -449,11 +462,12 @@ class SignalPresenter:
             src = self.source
             if src is not None:
                 self.qc_tracks.set_x_range(0.0, float(src.duration))
+                from ....viz.compute.meeg_qc import flagged_segments
+
                 res = self.quality_result()
-                step = float(res["segment_s"])
                 start = float(res.get("start_time", 0.0))
-                spans = [(float(t) - start, float(t) - start + step)
-                         for t, bad in zip(res["times"], res["flagged"]) if bad]
+                # Merged: overlapping (Gaussian) windows shade once.
+                spans = [(t - start, t - start + d) for t, d in flagged_segments(res)]
                 self.qc_tracks.set_regions(spans)
                 self.qc_tracks.set_window((tr.t0, min(tr.t0 + tr.width, src.duration)))
                 cursor = self.ctx.scene.cursor.time
@@ -538,15 +552,49 @@ class SignalPresenter:
         self._run_ui("traces.qc_view", hidden=list(tr.qc_hidden) + [track_id])
 
     def _maximise_qc(self, on: bool) -> None:
-        self._traces_holder.setVisible(not on)
+        self.map_split.setVisible(not on)
+
+    # -- the sensor map ----------------------------------------------------------
+
+    def _sync_sensor_map(self, paths=()) -> None:
+        """Show or hide the map with the scene, and bring it up to date when
+        something it shows changed."""
+        tr = self.ctx.scene.traces
+        panel = self.sensor_panel
+        want = bool(tr.sensors and self.source is not None and panel.has_positions())
+        if want != panel.isVisibleTo(self.map_split):
+            panel.setVisible(want)
+            if want:
+                total = self.map_split.width() or 1000
+                self.map_split.setSizes([int(total * 0.7), int(total * 0.3)])
+            return
+        if want and (not paths or any(
+                p in ("traces.sensors", "traces.time", "cursor.time", "traces.filter",
+                      "traces.look", "traces.quality", "scene") or p.startswith("sources")
+                for p in paths)):
+            panel.refresh()
+
+    def show_channel(self, name: str) -> None:
+        """A sensor clicked on the map: its channel on the traces, outlined at
+        the time cursor (the page's middle without one)."""
+        src = self.source
+        if src is None or name not in src.ch_names:
+            return
+        tr = self.ctx.scene.traces
+        cursor = self.ctx.scene.cursor.time
+        onset = (float(cursor) if cursor is not None
+                 else float(src.start_time) + float(tr.t0) + float(tr.width) / 2.0)
+        self._run_ui("traces.go_to", channel=name, onset=onset)
+        self.viewer.status_message.emit(f"{name} (outlined on the traces)")
 
     def _describe_qc_x(self, x: float) -> str:
+        from ....viz.compute.meeg_qc import window_at
+
         res = self.quality_result()
         if res is None:
             return f"{x:.1f} s"
-        step = float(res["segment_s"])
-        lo = (x // step) * step
-        return f"{lo:.1f} to {lo + step:.1f} s"
+        lo, hi = window_at(res, x)
+        return f"{lo:.1f} to {hi:.1f} s"
 
     def _qc_go_to(self, x: float) -> None:
         tr = self.ctx.scene.traces
@@ -559,12 +607,13 @@ class SignalPresenter:
         src = self.source
         if res is None or src is None:
             return
-        step = float(res["segment_s"])
-        start = math.floor(float(x) / step) * step
+        from ....viz.compute.meeg_qc import window_at
+
+        start, end = window_at(res, x)
         self._run_ui("traces.go_to", channel=channel, onset=float(src.start_time) + start,
-                     duration=step)
+                     duration=end - start)
         self.viewer.status_message.emit(
-            f"{channel}, {start:.1f} to {start + step:.1f} s (outlined on the traces)")
+            f"{channel}, {start:.1f} to {end:.1f} s (outlined on the traces)")
 
     def _qc_area(self) -> Optional[tuple[int, int]]:
         """The QC plots' left and right edges: the traces' plot area, its
@@ -1120,7 +1169,16 @@ class SignalPresenter:
         elif tag == "quality":
             self.viewer.loading_changed.emit(False, "")
             self._quality = result
+            if self.source is not None:
+                from ....viz.compute.meeg_qc import qc_events
+
+                # The beats and blinks become an event source (Events menu,
+                # and Show events for a recording with none of its own).
+                self.source.events_qc = qc_events(result)
+                self.sync_widgets()
+                self.viewer.refresh_actions()
             self._sync_quality()
+            self._sync_sensor_map(("traces.quality",))
             self.controls.sync()
             self.viewer.status_message.emit(f"QC: {result['summary']}")
         elif tag == "psd":
@@ -1337,7 +1395,7 @@ class SignalPresenter:
         if src is None:
             return
         dlg = ChannelPicker(src, self.ctx.scene.traces.picks, parent=self.viewer)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        if run_modal(dlg) == QDialog.DialogCode.Accepted:
             self._run_ui("traces.pick", names=dlg.selected())
             n = len(src.picks_for("all", self.ctx.scene.traces.picks))
             self.viewer.status_message.emit(f"Showing {n} channels")
@@ -1351,6 +1409,7 @@ class SignalPresenter:
                 p.startswith("traces") and p not in ("traces.annotations",) for p in paths):
             self._memory_timer.start()
         self._sync_quality()
+        self._sync_sensor_map(paths)
         self.sync_widgets()
         self.viewer.update_footer()
 
@@ -1458,6 +1517,8 @@ class SignalPresenter:
             "fit": showing and self._file_kind == "physio",
             "filtered": bool(tr.hp or tr.lp or tr.notch),
             "events": bool(src and src.event_sources()),
+            "sensors": tr.sensors,
+            "sensors.placed": bool(src is not None and self.sensor_panel.has_positions()),
             "events.on": tr.events,
             "normalize": tr.normalize,
             "relatives": len(self._relatives) > 1,
@@ -1653,7 +1714,7 @@ class SignalPresenter:
         dlg = LineStyleDialog(ts.line_width, ts.line_color or None, channel_types=types,
                               max_width=cap, traces_shown=shown, parent=self.viewer)
         self.line_dialog = dlg
-        dlg.exec()
+        run_modal(dlg)
 
     # ------------------------------------------------------------------
     # Footer

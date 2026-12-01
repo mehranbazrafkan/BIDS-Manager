@@ -78,7 +78,7 @@ def show(anchor: QWidget, key: str, *, at: Optional[QPoint] = None, here: str = 
     """Open the explanation of ``key`` under ``anchor`` (or at ``at``, global)."""
     from ..menus import popup_menu
 
-    menu = popup_menu(anchor)
+    menu = popup_menu(anchor, transient=True)
     body = QFrame()
     body.setObjectName("viz-explain")
     lay = QVBoxLayout(body)

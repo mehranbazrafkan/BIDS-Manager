@@ -50,7 +50,9 @@ def read_recording(path, *, preload: bool):
 
     p = str(path)
     try:
-        return mne.io.read_raw(p, preload=preload, verbose=False)
+        from ...util.recordings import open_recording
+
+        return open_recording(p, preload=preload, verbose=False)
     except Exception as primary:
         readers = _SPECIFIC_READERS.get(full_ext(path))
         if not readers:
@@ -113,6 +115,10 @@ def summarize(raw, path) -> dict:
     }
 
 
+#: The event source of the beats and blinks QC found.
+QC_EVENTS = "heartbeats and blinks"
+
+
 @dataclass
 class SignalSource:
     """One recording, preloaded, with what the Raw cannot carry."""
@@ -140,6 +146,10 @@ class SignalSource:
     #: annotations, so it is the authority), else the file's own BAD
     #: annotations.
     bad_spans: list[Event] = field(default_factory=list)
+    #: The heartbeats and blinks the QC found, in seconds from the
+    #: recording's first sample (set when QC has run): an event source of
+    #: their own, never part of "auto" (a line per beat on every page).
+    events_qc: list[Event] = field(default_factory=list)
     # -- derived, set by refresh() ---------------------------------------
     sfreq: float = 1.0
     ch_names: list[str] = field(default_factory=list)
@@ -180,6 +190,9 @@ class SignalSource:
         if source in ("auto", "annotations") and self.events_annotations:
             out += [Event(e.onset + self.start_time, e.duration, e.label, e.kind)
                     for e in self.events_annotations]
+        if source == QC_EVENTS:
+            out = [Event(e.onset + self.start_time, e.duration, e.label, e.kind)
+                   for e in self.events_qc]
         return out
 
     def event_sources(self) -> list[str]:
@@ -190,6 +203,8 @@ class SignalSource:
             out.append("stim")
         if self.events_annotations:
             out.append("annotations")
+        if self.events_qc:
+            out.append(QC_EVENTS)
         return out
 
     # -- units and scale ----------------------------------------------------
@@ -469,11 +484,11 @@ def resampled(src: SignalSource, sfreq: float) -> SignalSource:
                        events_stim=list(src.events_stim),
                        events_annotations=list(src.events_annotations),
                        bads=set(src.bads), bads_from=src.bads_from,
-                       bad_spans=list(src.bad_spans))
+                       bad_spans=list(src.bad_spans), events_qc=list(src.events_qc))
     return out
 
 
 __all__ = [
-    "SignalSource", "channel_types", "channels_sibling", "is_ctf", "open_meeg",
+    "QC_EVENTS", "SignalSource", "channel_types", "channels_sibling", "is_ctf", "open_meeg",
     "open_physio", "read_bad_channels", "read_recording", "resampled", "summarize",
 ]

@@ -280,7 +280,8 @@ class SettingsDialog(QDialog):
         from .classifier_rules import ClassifierSettingsPage
 
         self._classifier_page = ClassifierSettingsPage(
-            ("general", "weights", "anatomy", "gradient_echo", "echoes", "series", "contrast"),
+            ("general", "weights", "anatomy", "gradient_echo", "echoes", "series", "contrast",
+             "runs", "quantitative"),
             root=ClassifierConfig,
             hint="An MRI series is named from how it was acquired (echo, repetition and "
                  "inversion times, readout, volumes, diffusion weighting) and from the "
@@ -295,6 +296,19 @@ class SettingsDialog(QDialog):
         self._add_page("Convert", "settings_convert",
                        "How a conversion writes the dataset, and what runs after it.",
                        self._build_convert_tab())
+        from ..recording_meta.meg_config import MegConfig
+        from .viz.settings_pages import GeneratedSettingsPage
+
+        self._meg_page = GeneratedSettingsPage(
+            ("dewar", "head_coils", "empty_room"), root=MegConfig,
+            hint="What a scan and a conversion read from a MEG recording: the dewar "
+                 "position from the gantry angle, whether the head coils ran, MaxFilter's "
+                 "parameters, the system. Each value decided keeps the recorded one beside "
+                 "it (RecordedValues). bidsmgr-scan and bidsmgr-convert read the same "
+                 "settings from a JSON file (--print-meg-config writes one).")
+        self._add_page("MEG recordings", "settings_meg",
+                       "What is read from a MEG recording, and where an empty room goes.",
+                       self._meg_page, scroll=False)
         self._add_page("Validation", "file_check",
                        "What validation checks and what it shows.",
                        self._build_validation_tab())
@@ -356,6 +370,7 @@ class SettingsDialog(QDialog):
         # Populate every widget from the current settings.
         self._load_into_widgets(self._settings)
         self._classifier_page.load(self._settings.classifier())
+        self._meg_page.load(self._settings.meg())
         self._viewer_page.load(self._viz_settings)
         self._qc_page.load(self._viz_settings)
         self._shortcuts_page.load(self._viz_settings)
@@ -1138,7 +1153,9 @@ class SettingsDialog(QDialog):
             "Keep each subject's source data in the dataset's sourcedata/ folder, the "
             "place BIDS reserves for data before conversion: "
             "sourcedata/sub-<label>/[ses-<label>/]<modality>/<series>/. A manifest.tsv "
-            "per subject lists every file with its checksum.\n\nArchives are fewer "
+            "per subject lists every file with its checksum. The recordings the scan "
+            "left out (stopped runs, by-products, uncorrected reconstructions) are kept "
+            "too, so nothing is lost on its judgement.\n\nArchives are fewer "
             "files, compress DICOM well and keep paths short on Windows. The "
             "conversion is refused before it starts when the disk cannot hold them.")
         form.addRow("Keep in sourcedata/:", self._convert_sourcedata)
@@ -3316,6 +3333,9 @@ class SettingsDialog(QDialog):
         from ..viz.settings import VizSettings
 
         self._classifier_page.load(ClassifierConfig())
+        from ..recording_meta.meg_config import MegConfig
+
+        self._meg_page.load(MegConfig())
 
         self._viewer_page.load(VizSettings())
         self._qc_page.load(VizSettings())
@@ -3409,6 +3429,9 @@ class SettingsDialog(QDialog):
         classifier = s.classifier()
         self._classifier_page.apply_to(classifier)
         s.classifier_config = classifier.model_dump_json()
+        meg = s.meg()
+        self._meg_page.apply_to(meg)
+        s.meg_config = meg.model_dump_json()
 
         s.ai_enabled = self._ai_enabled.isChecked()
         s.ai_timeout = self._ai_timeout.value()

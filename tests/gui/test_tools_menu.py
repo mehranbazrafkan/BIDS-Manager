@@ -174,6 +174,9 @@ def test_compare_opens_on_the_image_the_tree_passed(
         def exec(self):
             return 0
 
+        def deleteLater(self):  # noqa: N802 - run_modal deletes what it showed
+            pass
+
     monkeypatch.setattr(
         "bidsmgr.gui.deface_compare.DefaceCompareDialog", _Fake,
     )

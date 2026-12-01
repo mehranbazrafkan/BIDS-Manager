@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from ...dialog_chrome import run_modal
 from ....viz import keynames
 from ....viz.data.spectrum import SpectrumSource, read_mrs
 from ....viz.scene import Scene, SourceRef, SpectrumLayer
@@ -313,7 +314,7 @@ class SpectrumPresenter:
             dlg = LineStyleDialog(ts.line_width, ts.line_color or None,
                                   channel_types=(), parent=self.viewer)
             self.line_dialog = dlg
-            dlg.exec()
+            run_modal(dlg)
             return True
         return False
 

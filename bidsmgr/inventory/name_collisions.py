@@ -128,13 +128,17 @@ def _entities(row) -> dict:
 def _order_for_numbering(df, indices: list) -> list:
     """A stable order for the runs about to be numbered.
 
-    Acquisition time first, so run-1 is the one acquired first. Falling back to
-    the source path keeps it deterministic for formats that record no time, so
-    a re-scan gives the same numbers rather than renaming files under the user.
+    Acquisition time first, so run-1 is the one acquired first: a DICOM
+    series' time, or an EEG/MEG recording's ``recording_time`` (without it two
+    empty rooms of one session were numbered by file name, ``emptypost``
+    before ``emptypre``). Falling back to the source path keeps it
+    deterministic for formats that record no time, so a re-scan gives the
+    same numbers rather than renaming files under the user.
     """
     def sort_key(idx):
         row = df.loc[idx]
-        for column in ("acq_time", "AcquisitionTime", "StudyDate", "scan_start"):
+        for column in ("acq_time", "AcquisitionTime", "recording_time", "StudyDate",
+                       "scan_start"):
             value = str(row.get(column, "") or "").strip()
             if value:
                 return (0, value, str(row.get("source_file", "") or ""))

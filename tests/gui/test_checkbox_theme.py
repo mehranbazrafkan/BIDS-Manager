@@ -110,12 +110,14 @@ def test_the_deface_previews_use_the_same_name_as_the_others(qtbot, tmp_path):
 
 
 def test_the_old_name_is_gone_rather_than_aliased():
-    """One name for one thing. An alias is a second thing to keep in step."""
-    import subprocess
+    """One name for one thing. An alias is a second thing to keep in step.
 
-    root = Path(__file__).resolve().parents[2]
-    found = subprocess.run(
-        ["grep", "-rn", "rename-preview", str(root / "bidsmgr")],
-        capture_output=True, text=True,
-    )
-    assert not found.stdout.strip(), found.stdout
+    Searched in Python, not with ``grep``, which Windows does not have."""
+    root = Path(__file__).resolve().parents[2] / "bidsmgr"
+    found = [
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+        and b"rename-preview" in path.read_bytes()
+    ]
+    assert not found, found

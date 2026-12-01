@@ -41,6 +41,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Mapping, Optional, Sequence
 
+from .. import schema as _schema
+
 #: Where a value in a predicted file comes from.
 SOURCES = {
     "scan": "read from the header during the scan",
@@ -56,6 +58,25 @@ _FILE_BASED_EEG = {".edf": ".edf", ".bdf": ".bdf", ".set": ".set", ".vhdr": ".vh
 _MEG_FORMATS = {".fif": ".fif", ".fif.gz": ".fif", ".ds": ".ds", ".con": ".con", ".sqd": ".sqd",
                 ".kdf": ".kdf"}
 _MNE_DATATYPES = ("eeg", "ieeg", "meg", "nirs")
+
+
+#: What the hMRI toolbox reads (MPM, its receive-field correction pairs; any
+#: TB1* map is added by prefix). A product's needs, not the standard's.
+_HMRI_SUFFIXES = frozenset({"MPM", "RB1COR"})
+HMRI_NII_NOTE = ("The hMRI toolbox reads a sidecar only beside a .nii file: for it, convert "
+                 "uncompressed (Settings > Convert > NIfTI images, or bidsmgr-convert "
+                 "--no-compress).")
+
+
+@lru_cache(maxsize=None)
+def _mne_keeps(datatype: str) -> tuple[str, ...]:
+    """The formats mne-bids writes as recorded for ``datatype`` (its
+    ``ALLOWED_DATATYPE_EXTENSIONS``); the rest it re-encodes."""
+    try:
+        from mne_bids.config import ALLOWED_DATATYPE_EXTENSIONS
+    except Exception:  # noqa: BLE001 - mne-bids is a dependency; be safe anyway
+        return tuple(_FILE_BASED_EEG)
+    return tuple(ALLOWED_DATATYPE_EXTENSIONS.get(datatype, ()))
 
 
 @dataclass(frozen=True)
@@ -234,18 +255,20 @@ _SPLIT_WARNING = ("dcm2niix splits a series with several echoes into one file pe
 def _mne_basename(name: str) -> str:
     """The name MNE-BIDS writes for a table name.
 
-    The backend hands it only the subject, session, task and run, the run as
-    an integer, so ``run-01`` comes out ``run-1`` and any other entity
-    (``acq-``, ``rec-``, ...) is not written.
+    The backend hands it the subject, session, task, acquisition, run,
+    processing and recording (``converter/backends/mne_bids``), the run as an
+    integer, so ``run-01`` comes out ``run-1``; any other entity is not
+    written. The order is MNE-BIDS' own.
     """
     ents = _split_name(name)
-    parts = [f"{key}-{ents[key]}" for key in ("sub", "ses", "task") if ents.get(key)]
+    parts = [f"{key}-{ents[key]}" for key in ("sub", "ses", "task", "acq") if ents.get(key)]
     run = ents.get("run", "")
     if run:
         try:
             parts.append(f"run-{int(float(run))}")
         except ValueError:
             pass
+    parts += [f"{key}-{ents[key]}" for key in ("proc", "recording") if ents.get(key)]
     return "_".join(parts + [name.rsplit("_", 1)[-1]])
 
 
@@ -266,7 +289,8 @@ def _renamed_reason(name: str, written: str) -> str:
 
 def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
                    diffusion: bool = False, echoes: int = 1,
-                   physio_layout: str = "by_rate", compress: bool = True) -> list[PlannedFile]:
+                   physio_layout: str = "by_rate", compress: bool = True,
+                   dixon: tuple[str, ...] = ()) -> list[PlannedFile]:
     name = _cell(df, i, "bids_name")
     datatype = _cell(df, i, "datatype")
     subject = _cell(df, i, "participant_id") or f"sub-{_split_name(name).get('sub', '')}"
@@ -314,6 +338,28 @@ def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
             return out
         origin = "dcm2niix"
         nii = ".nii.gz" if compress else ".nii"
+        if suffix == "TB1RFM" or "+rf_map" in _cell(df, i, "bids_guess_classifier"):
+            # Siemens rf_map: its image and its flip-angle map, split at
+            # conversion and named by the conversion's own rule.
+            from .backends.dcm2niix_direct import RF_MAP_IMAGES, rf_map_basename
+
+            for kind in RF_MAP_IMAGES:
+                own = rf_map_basename(name, suffix, kind)
+                add(f"{folder}/{own}{nii}", origin)
+                add(f"{folder}/{own}.json", origin, "sidecar")
+            return out
+        if len(dixon) >= 2:
+            # A Dixon series: one image per kind (water, fat, in/out of phase),
+            # each named ``rec-<kind>`` by the conversion's own rule.
+            from .backends.dcm2niix_direct import dixon_basename
+
+            for kind in dixon:
+                own = dixon_basename(name, datatype, suffix, kind)
+                if own is not None:
+                    add(f"{folder}/{own}{nii}", origin)
+                    add(f"{folder}/{own}.json", origin, "sidecar")
+            if out:
+                return out
         if echoes >= 2 and suffix not in _ECHO_SUFFIXES:
             # One file per echo, each named by the conversion's own rule.
             from .backends.dcm2niix_direct import echo_basename
@@ -359,7 +405,10 @@ def _files_for_row(df, i, two_echoes: bool, force_edf: bool,
         elif datatype == "nirs":
             data_ext = ".snirf"
         else:
-            data_ext = _FILE_BASED_EEG.get(ext, ".vhdr")
+            # Kept as recorded when mne-bids keeps that format for this
+            # datatype (its own list: iEEG has no .bdf), else BrainVision.
+            data_ext = ext if ext in _FILE_BASED_EEG and ext in _mne_keeps(datatype) \
+                else ".vhdr"
         add(f"{base}{data_ext}", origin, renamed=renamed)
         if data_ext == ".vhdr":
             add(f"{base}.eeg", origin)
@@ -457,6 +506,20 @@ def _diffusion(features: Mapping, uid: str) -> bool:
         "DIFFUSION" in (getattr(feats, "image_type", []) or [])
 
 
+#: The Dixon image kinds by the DICOM ImageType token that says them.
+_DIXON_TOKENS = {"WATER": "water", "FAT": "fat", "IN_PHASE": "inphase", "OUT_OF_PHASE": "outphase"}
+
+
+def _dixon(features: Mapping, uid: str) -> tuple[str, ...]:
+    """The kinds of image a Dixon series holds (dcm2niix writes one file per
+    kind), from the image types the scan read; empty for anything else."""
+    feats = _features_of(features, uid)
+    tokens = set(getattr(feats, "image_type", []) or []) if feats is not None else set()
+    if "DIXON" not in tokens:
+        return ()
+    return tuple(kind for token, kind in _DIXON_TOKENS.items() if token in tokens)
+
+
 def _echoes(features: Mapping, uid: str) -> int:
     feats = _features_of(features, uid)
     return len(getattr(feats, "echo_times", []) or []) if feats is not None else 1
@@ -505,7 +568,8 @@ def plan_output(df, included: Optional[Sequence[bool]] = None,
         uid = _cell(df, i, "series_uid")
         files = _files_for_row(df, i, _two_echoes(features or {}, uid), options.force_edf,
                                _diffusion(features or {}, uid), _echoes(features or {}, uid),
-                               options.physio_layout, options.compress)
+                               options.physio_layout, options.compress,
+                               _dixon(features or {}, uid))
         for f in files + _attached(df, i, files):
             put(f)
         subject = _cell(df, i, "participant_id")
@@ -816,7 +880,8 @@ def _fresh_dataset() -> str:
     folder = tempfile.mkdtemp(prefix="bidsmgr-preview-")
     atexit.register(shutil.rmtree, folder, True)
     Path(folder, "dataset_description.json").write_text(
-        json.dumps({"Name": "preview", "BIDSVersion": "1.10.0", "DatasetType": "raw"}),
+        json.dumps({"Name": "preview", "BIDSVersion": _schema.bids_version(),
+                    "DatasetType": "raw"}),
         encoding="utf-8")
     return folder
 
@@ -1013,7 +1078,8 @@ def _scans_tsv(df, planned: PlannedFile, features, options: PlanOptions) -> File
         uid = _cell(df, i, "series_uid")
         by_row[i] = _files_for_row(df, i, _two_echoes(features or {}, uid), options.force_edf,
                                    _diffusion(features or {}, uid), _echoes(features or {}, uid),
-                                   options.physio_layout, options.compress)
+                                   options.physio_layout, options.compress,
+                                   _dixon(features or {}, uid))
     # As the metadata step lists them, by its own rule: the recordings, not
     # their sidecars, gradient tables or side files.
     listed = _listed([f for files in by_row.values() for f in files])
@@ -1460,11 +1526,20 @@ def _eeg_fields(df, row, renamed: bool, spec, out: _Fields) -> None:
     out.put("SoftwareFilters", UNKNOWN if fif else "n/a", "converter")
     out.put("RecordingDuration", UNKNOWN, "converter")
     out.put("RecordingType", "continuous", "converter")
-    if datatype in ("eeg", "ieeg"):
+    # What mne-bids writes (``write._sidecar_json``): the EEG reference
+    # fields for EEG, ``iEEGReference`` (REQUIRED) for iEEG. The EEG ones were
+    # predicted for iEEG too, where the standard does not declare them.
+    if datatype == "eeg":
         for key in ("EEGReference", "EEGGround", "EEGPlacementScheme"):
             out.put(key, "n/a", "converter")
+    elif datatype == "ieeg":
+        out.put("iEEGReference", "n/a", "converter")
     if datatype == "meg":
         out.put("DewarPosition", "n/a", "converter")
+        # What the conversion then reads from the recording
+        # (``fixups.meg_sidecar``), from the facts the scan stored, by the
+        # same merge, with the empty room of the day.
+        out.apply(lambda data: _complete_meg(data, df, row, spec), "scan")
     # The conversion's enrichment writes the task protocol, on the file it
     # finds by the table's name.
     if spec is not None and task and not renamed:
@@ -1479,6 +1554,29 @@ def _eeg_fields(df, row, renamed: bool, spec, out: _Fields) -> None:
                 out.put("TaskDescription", proto.task_description, "stated")
             if proto.instructions:
                 out.put("Instructions", proto.instructions, "stated")
+
+
+def _complete_meg(data: dict, df, row, spec) -> None:
+    """``data`` (a predicted MEG sidecar) completed as ``fixups.meg_sidecar``
+    completes the written one."""
+    from ..fixups.meg_sidecar import empty_room_links, merge_meg_fields
+    from ..recording_meta.meg_header import SIDECAR_FIELDS
+
+    stored = (getattr(spec, "row_preview", {}) or {}).get(_row_id(df, row)) if spec else None
+    if not stored:
+        try:
+            stored = json.loads(_cell(df, row, "_derived_fields") or "{}")
+        except ValueError:
+            stored = {}
+    found = {k: v for k, v in (stored or {}).items() if k in SIDECAR_FIELDS}
+    link = empty_room_links(df).get(_cell(df, row, "bids_name"), "")
+    if not found and not link:
+        return
+    unknown = {k for k, v in data.items() if v == UNKNOWN}
+    merged = merge_meg_fields({k: (None if k in unknown else v) for k, v in data.items()},
+                              found, empty_room=link)
+    data.clear()
+    data.update({k: (UNKNOWN if v is None and k in unknown else v) for k, v in merged.items()})
 
 
 def _stated_line_freq(df, row, spec) -> str:
@@ -1599,10 +1697,14 @@ def _sidecar(df, row, planned: PlannedFile, options: PlanOptions, features, spec
         if removed:
             out.put("NumberOfVolumesDiscardedByUser", removed, "settings")
 
-    if suffix not in ("channels", "events", "coordsystem", "electrodes", "physio", "physioevents"):
+    # Only an image can be defaced: a suffix the standard stores as NIfTI here
+    # (a hand list of tables let a PET blood table or an ASL context through).
+    if {".nii", ".nii.gz"} & set(_schema.list_extensions(datatype, suffix)):
         note = _deface(df, row, datatype, suffix, options, features, out)
         if note:
             notes.append(note)
+    if options.compress and (suffix in _HMRI_SUFFIXES or suffix.startswith("TB1")):
+        notes.append(HMRI_NII_NOTE)
     if datatype == "pet":
         from ..fixups.pet_sidecar import NON_BIDS_KEYS
 

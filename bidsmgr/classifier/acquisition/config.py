@@ -259,6 +259,64 @@ class ClsContrast(_Section):
         1, 10, step=1, unit="volumes")
 
 
+class ClsRuns(_Section):
+    """When a recording is a repeat, a stopped attempt or a copy."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True,
+                              title="Repeated and aborted runs")
+
+    redo_window_s: int = _num(
+        300, "A redo follows within",
+        "The same protocol with the same name started again this soon after is a "
+        "redo of the earlier attempt rather than a planned run.", 30, 3600, step=30,
+        unit="s")
+    complete_percent: int = _num(
+        90, "An attempt is complete with",
+        "The share of the redo's volumes (or, when those are unknown, of the planned "
+        "volumes) an earlier attempt needs. Fewer, and it was stopped: left out, with "
+        "the reason. Below 100 because two attempts stopped by hand at the end of a "
+        "task differ by a few volumes.", 50, 100, step=1, unit="%")
+    complete_redo: Literal["keep", "leave_out"] = Field(
+        "keep", title="A complete run redone soon after",
+        description="Both attempts are complete, so only the person who ran the study "
+                    "knows whether the first was repeated for a reason (motion, a "
+                    "wrong instruction). Keep both, numbered and flagged, or leave the "
+                    "earlier one out.",
+        **_hint(labels={"keep": "Keep both, flagged", "leave_out": "Leave the earlier one out"}))
+    trivial_max_files: int = _num(
+        2, "A by-product has at most",
+        "A series this small beside one of the same name with many times more files is "
+        "a by-product of it (a mosaic summary, a motion report), not an attempt.",
+        1, 10, step=1, unit="files")
+    trivial_ratio: int = _num(
+        10, "Beside a series with at least",
+        "How many times the by-product's files the full series of the same name must "
+        "have for the small one to be its by-product.", 2, 100,
+        step=1, unit="times its files")
+
+
+class ClsQuantitative(_Section):
+    """Reconstructions without distortion correction, and quantitative MRI."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True,
+                              title="Reconstructions and quantitative MRI")
+
+    uncorrected: Literal["leave_out", "keep"] = Field(
+        "leave_out", title="Uncorrected reconstructions (Siemens _ND)",
+        description="A reconstruction without distortion correction, beside the corrected "
+                    "one of the same acquisition. It is named rec-nd either way; left out, "
+                    "the row stays in the table unticked with the reason, and can be "
+                    "ticked back in.",
+        **_hint(labels={"leave_out": "Leave out", "keep": "Keep, named rec-nd"}))
+    rf_map_as: Literal["TB1RFM", "magnitude"] = Field(
+        "TB1RFM", title="Siemens rf_map written as",
+        description="rf_map holds two images in one series: the anatomical image and a "
+                    "flip-angle map. BIDS names them acq-anat and acq-famp of a TB1RFM "
+                    "B1 map. Some pipelines expect magnitude1 and magnitude2 instead.",
+        **_hint(labels={"TB1RFM": "TB1RFM, acq-anat and acq-famp",
+                        "magnitude": "magnitude1 and magnitude2"}))
+
+
 class ClassifierConfig(_Section):
     """The whole configuration, as the classifier takes it."""
 
@@ -269,6 +327,8 @@ class ClassifierConfig(_Section):
     echoes: ClsEchoes = Field(default_factory=ClsEchoes)
     series: ClsSeries = Field(default_factory=ClsSeries)
     contrast: ClsContrast = Field(default_factory=ClsContrast)
+    runs: ClsRuns = Field(default_factory=ClsRuns)
+    quantitative: ClsQuantitative = Field(default_factory=ClsQuantitative)
     #: Changes to the evidence rules, laid over the shipped ``rulebook.json``
     #: (``{"candidates": {name: {...}}}``: a candidate given replaces the
     #: shipped one with its evidence lines and weights, ``null`` removes it).
@@ -291,4 +351,5 @@ def load_json(text: str) -> ClassifierConfig:
 
 
 __all__ = ["DEFAULT", "ClassifierConfig", "ClsAnatomy", "ClsContrast", "ClsEchoes",
-           "ClsGeneral", "ClsGradientEcho", "ClsSeries", "ClsWeights", "key", "load_json"]
+           "ClsGeneral", "ClsGradientEcho", "ClsQuantitative", "ClsRuns", "ClsSeries",
+           "ClsWeights", "key", "load_json"]

@@ -36,6 +36,8 @@ from bidsmgr.deface.select import (
 )
 from bidsmgr.project.operations import undo_last
 
+from tests.fixtures.scratch_home import scratch_home_env
+
 T1 = "sub-01/anat/sub-01_T1w.nii.gz"
 PREPROC = "derivatives/fmriprep/sub-01/anat/sub-01_desc-preproc_T1w.nii.gz"
 MNI = ("derivatives/fmriprep/sub-01/anat/"
@@ -276,11 +278,11 @@ def test_the_command_line_lists_derivatives_only_when_asked(tmp_path):
     root = _dataset(tmp_path)
     plain = subprocess.run(
         [sys.executable, "-m", "bidsmgr.cli.deface", str(root), "--dry-run"],
-        capture_output=True, text=True, check=True).stdout
+        capture_output=True, text=True, check=True, env=scratch_home_env(tmp_path)).stdout
     asked = subprocess.run(
         [sys.executable, "-m", "bidsmgr.cli.deface", str(root), "--dry-run",
          "--include-derivatives"],
-        capture_output=True, text=True, check=True).stdout
+        capture_output=True, text=True, check=True, env=scratch_home_env(tmp_path)).stdout
     def listed(text: str) -> bool:
         return any(line.strip() == PREPROC for line in text.splitlines())
 

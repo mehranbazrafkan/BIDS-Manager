@@ -200,6 +200,10 @@ def test_start_dataset_validation_stamps_tree_and_chips(
         check_params_cb=lambda msg: "Validation done" in msg,
     ):
         panel.start_dataset_validation()
+    # The worker says "Validation done" as progress BEFORE it sends the report
+    # (two queued signals): wait for the report itself, or a loaded machine
+    # looks in between (failed once on the Mac, 2026-11-30).
+    qtbot.waitUntil(lambda: panel.current_report() is not None, timeout=5000)
 
     # ``log_message`` fires inside ``_on_report_ready`` — that's BEFORE
     # the worker's ``finished`` slot runs and re-enables the button.
@@ -244,6 +248,10 @@ def test_change_root_clears_old_badges_and_report(
         check_params_cb=lambda msg: "Validation done" in msg,
     ):
         panel.start_dataset_validation()
+    # The worker says "Validation done" as progress BEFORE it sends the report
+    # (two queued signals): wait for the report itself, or a loaded machine
+    # looks in between (failed once on the Mac, 2026-11-30).
+    qtbot.waitUntil(lambda: panel.current_report() is not None, timeout=5000)
     assert panel.current_report() is not None
 
     new_root = tmp_path / "OtherDataset"

@@ -294,10 +294,16 @@ def test_dataset_files() -> None:
     rows = [_row("sub-02", "sub-02_T1w", "anat", uid="u1", PatientAge="034Y", PatientSex="F"),
             _row("sub-01", "sub-01_T1w", "anat", uid="u2", PatientSex="M")]
     df = pd.DataFrame(rows)
-    plan = plan_output(df, options=PlanOptions(dataset="study", bids_version="1.11.1"))
+    from bidsmgr.schema import bids_version
+
+    # The version the app works to: the metadata step writes the active
+    # schema's version, so the preview does too (a literal here went stale
+    # when the default moved to 1.11.2).
+    current = bids_version()
+    plan = plan_output(df, options=PlanOptions(dataset="study", bids_version=current))
     desc = _fields(approximate(df, plan.find("dataset_description.json"),
-                               PlanOptions(dataset="study", bids_version="1.11.1", version="9.9")))
-    assert desc["Name"] == ("study", "settings") and desc["BIDSVersion"][0] == "1.11.1"
+                               PlanOptions(dataset="study", bids_version=current, version="9.9")))
+    assert desc["Name"] == ("study", "settings") and desc["BIDSVersion"][0] == current
     assert desc["License"] == ("TODO", "todo")
     # Recommended while the dataset has no CITATION.cff, which a new one has
     # not at the metadata step: the schema's rule, as the step applies it.
@@ -368,15 +374,30 @@ def test_json_text_reads_as_the_file_would() -> None:
 
 
 def test_a_large_table_is_planned_quickly() -> None:
+    """Planning grows with the table, not with its square.
+
+    Measured by SCALING, not against a fixed time: 1,500 rows took 2.0 to 3.7 s
+    on the Linux and Windows test laptops against a 2 s limit that the Mac
+    passed (``active/CROSS_PLATFORM_TESTBENCH.md``). Five times the rows must
+    take well under 25 times as long (what a quadratic step would take); the
+    absolute ceiling only catches a catastrophe."""
     import time
 
-    rows = []
-    for i in range(1500):
-        rows.append(_row(f"sub-{i:04d}", f"sub-{i:04d}_task-rest_bold", "func", uid=f"u{i}"))
-    start = time.perf_counter()
-    plan = plan_output(pd.DataFrame(rows))
-    assert time.perf_counter() - start < 2.0
-    assert len(plan.files) > 4500
+    def table(n: int) -> pd.DataFrame:
+        return pd.DataFrame([_row(f"sub-{i:04d}", f"sub-{i:04d}_task-rest_bold", "func",
+                                  uid=f"u{i}") for i in range(n)])
+
+    def seconds(df: pd.DataFrame) -> float:
+        start = time.perf_counter()
+        plan_output(df)
+        return time.perf_counter() - start
+
+    plan_output(table(10))                       # schema caches warm
+    small, big = table(300), table(1500)
+    t_small, t_big = seconds(small), seconds(big)
+    assert t_big < 12 * t_small + 0.5, (t_small, t_big)
+    assert t_big < 30.0
+    assert len(plan_output(big).files) > 4500
 
 
 # ---------------------------------------------------------------------------
@@ -481,10 +502,10 @@ def test_mne_bids_names_are_shown_as_written() -> None:
     rows = [_row("sub-01", "sub-01_task-rest_acq-high_run-01_eeg", "eeg", source="r.edf",
                  modality="eeg", run="01")]
     plan = plan_output(pd.DataFrame(rows))
-    data = plan.find("sub-01/eeg/sub-01_task-rest_run-1_eeg.edf")
-    assert data is not None, "MNE-BIDS keeps subject, session, task and run only"
-    assert "acq-high left out" in data.renamed and "run-1" in data.renamed
-    assert not any("acq-high" in p for p in _paths(plan))
+    data = plan.find("sub-01/eeg/sub-01_task-rest_acq-high_run-1_eeg.edf")
+    assert data is not None, "MNE-BIDS is handed acq (and proc, recording) since phase 2"
+    assert "run-1" in data.renamed, "the run is written as an integer"
+    assert not any("run-01" in p for p in _paths(plan))
 
 
 def test_fieldmaps_are_numbered_as_the_conversion_numbers_them() -> None:

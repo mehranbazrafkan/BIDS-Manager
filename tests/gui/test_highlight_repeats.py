@@ -2,7 +2,7 @@
 
 Three concerns:
 
-* ``InventoryTableModel.is_row_aborted`` flags only the rows the
+* ``InventoryTableModel.is_flagged_repeat`` flags only the rows the
   scanner marked as ``suspected_abort`` (planned / trivial / isolated
   rows stay un-highlighted).
 * ``set_highlight_aborts`` publishes the role across the table and
@@ -61,21 +61,23 @@ def make_df(rows) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Model classification — only ``suspected_abort`` is treated as aborted
+# Model classification: the flagged repeats
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("kind,expected", [
-    ("suspected_abort",  True),   # the only kind that counts
+    ("suspected_abort",  True),   # stopped, left out
+    ("duplicate",        True),   # one series twice, left out
+    ("repeated",         True),   # complete and started again: kept, for the user
     ("planned",          False),  # legitimate repeats stay un-highlighted
-    ("trivial",          False),  # derivative outputs are not aborts
+    ("trivial",          False),  # by-products are not attempts
     ("isolated",         False),
     ("",                 False),
 ])
-def test_is_row_aborted_only_matches_suspected_abort(kind: str, expected: bool) -> None:
+def test_only_the_repeats_worth_a_look_are_highlighted(kind: str, expected: bool) -> None:
     df = make_df([_row(repetition_type=kind)])
     model = InventoryTableModel(df)
-    assert model.is_row_aborted(0) is expected
+    assert model.is_flagged_repeat(0) is expected
 
 
 def test_highlight_role_off_by_default() -> None:

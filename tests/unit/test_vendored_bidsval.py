@@ -311,3 +311,19 @@ def test_the_version_is_stated_not_looked_up() -> None:
         if not line.lstrip().startswith("#")
     ]
     assert not [line for line in code if 'version("bidsval")' in line]
+
+
+def test_the_dataset_description_form_has_its_fields_under_every_bundled_schema() -> None:
+    """Schema 2.0 (BIDS 1.11.2) moved the dataset_description rules from
+    ``rules.dataset_metadata`` to ``rules.json.dataset``; read only at the old
+    place, the form had no field at all on 1.11.2 (2026-11-30)."""
+    from bidsmgr.vendor.bidsval.schema import available_versions, dataset_description_fields
+    from bidsmgr.vendor.bidsval.schema.resolve import DEFAULT_VERSION
+
+    assert DEFAULT_VERSION in available_versions()
+    for version in available_versions():
+        fields = {f.name: str(getattr(f.level, "value", f.level)) for f in dataset_description_fields(schema=version)}
+        assert fields.get("Name") == "required" and fields.get("BIDSVersion") == "required", (
+            version, sorted(fields))
+        assert "License" in fields and "Authors" in fields, version
+

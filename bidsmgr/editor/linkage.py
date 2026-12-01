@@ -99,17 +99,27 @@ _FIELD_DATATYPES: dict[str, Optional[frozenset[str]]] = {
 # What each field may point AT. Same reasoning: the standard is broad and a
 # useful candidate list is narrow.
 _TARGET_DATATYPES: dict[str, Optional[frozenset[str]]] = {
-    "IntendedFor": frozenset({"func", "dwi", "perf", "asl"}),
+    "IntendedFor": frozenset({"func", "dwi", "perf"}),
     "AssociatedEmptyRoom": frozenset({"meg"}),
     "Sources": None,
     "RawSources": None,
     "AnatomicalImage": frozenset({"anat"}),
 }
 
-_IMAGE_EXTS = (".nii.gz", ".nii")
-_RECORDING_EXTS = _IMAGE_EXTS + (
-    ".fif", ".fif.gz", ".edf", ".bdf", ".set", ".vhdr", ".con", ".sqd", ".ds",
-)
+
+
+def _is_recording(root: Path, path: Path) -> bool:
+    """A file a link may point at: what the scans table lists (the
+    standard's rule). A list of nine extensions stood here and missed
+    ``.snirf``, ``.kdf``, ``.nwb``, motion ``.tsv`` and the microscopy
+    images, which could then never be picked as a ``Sources`` target."""
+    from ..metadata.tables import is_scans_entry
+
+    try:
+        rel = path.relative_to(root).as_posix()
+    except ValueError:
+        rel = path.name
+    return is_scans_entry(rel, is_dir=path.is_dir())
 
 
 # --------------------------------------------------------------------------
@@ -139,13 +149,12 @@ class Link:
 
 def sidecar_for(path: Path) -> Path:
     """The editable ``.json`` for a data file, or the file if it is one."""
-    name = path.name
-    if name.endswith(".json"):
+    from .. import schema as schema_mod
+
+    stem, extension = schema_mod.split_name(path.name)
+    if extension == ".json":
         return path
-    for ext in _RECORDING_EXTS:
-        if name.endswith(ext):
-            return path.with_name(name[: -len(ext)] + ".json")
-    return path.with_suffix(".json")
+    return path.with_name(stem + ".json")
 
 
 def _load(path: Path) -> dict:
@@ -299,10 +308,14 @@ def data_file_for(sidecar: Path) -> Path:
     sidecar = Path(sidecar)
     if not sidecar.name.endswith(".json"):
         return sidecar
-    stem = sidecar.name[: -len(".json")]
-    for ext in _RECORDING_EXTS:
-        candidate = sidecar.with_name(stem + ext)
-        if candidate.exists():
+    import glob
+
+    from .. import schema as schema_mod
+
+    stem = schema_mod.split_name(sidecar.name)[0]
+    for candidate in sorted(sidecar.parent.glob(glob.escape(stem) + ".*")):
+        if candidate != sidecar and schema_mod.split_name(candidate.name)[0] == stem \
+                and not candidate.name.endswith(".json"):
             return candidate
     return sidecar
 
@@ -388,7 +401,7 @@ def sources(
     # walked the same directory forty times.
     cache: dict[tuple, list] = {}
     for path in walk_dataset(root):
-        if not path.name.endswith(_RECORDING_EXTS):
+        if not _is_recording(root, path):
             continue
         try:
             key = path.relative_to(root).as_posix()
@@ -504,7 +517,7 @@ def candidates(root: Path, path: Path, field: str) -> list[Path]:
 
     out: list[Path] = []
     for candidate in walk_dataset(root):
-        if not candidate.name.endswith(_RECORDING_EXTS):
+        if not _is_recording(root, candidate):
             continue
         if candidate == path or candidate == sidecar_for(path):
             continue

@@ -109,8 +109,8 @@ def test_saving_a_quality_setting_reaches_the_checks(qtbot) -> None:
 def test_the_dialog_shrinks_from_the_sides(qtbot) -> None:
     dlg = SettingsDialog(AppSettings.load())
     qtbot.addWidget(dlg)
-    dlg.show()
-    qtbot.waitExposed(dlg)
+    with qtbot.waitExposed(dlg):
+        dlg.show()
     wide = dlg._nav.width()
     assert dlg._nav.item(0).text() == "BIDS version"
     # Every page lets the dialog go narrow: its content scrolls or wraps.
