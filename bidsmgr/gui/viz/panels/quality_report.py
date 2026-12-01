@@ -22,8 +22,9 @@ _VERDICT = {"noisy": "Noisy", "flat": "Flat", "uncorrelated": "Uncorrelated",
             "line noise": "Line noise"}
 #: The explanation (``qc.explain``) each row of "The recording" carries.
 _RECORDING_HELP = {"Heart rate": "plot.meeg.heart", "Blinks": "plot.meeg.blinks",
-                   "Head to sensors": "meeg.head", "MaxFilter's bad channels": "meeg.maxfilter",
-                   "SNR over the empty room": "meeg.snr"}
+                   "Sensor-to-scalp distance": "meeg.head",
+                   "MaxFilter's bad channels": "meeg.maxfilter",
+                   "SNR against the empty room": "meeg.snr"}
 #: How a channel type is named in a value.
 _LABEL = {"mag": "magnetometers", "grad": "gradiometers"}
 
@@ -68,7 +69,7 @@ class QualityReport(QDialog):
         if result.get("projected"):
             notes.append("The recording's SSP projectors were applied first.")
         if result.get("slope_method") == "specparam":
-            notes.append("Spectral exponents from specparam's aperiodic fit.")
+            notes.append("Aperiodic exponents from specparam's aperiodic fit.")
         if result.get("slope_note"):
             notes.append(result["slope_note"][0].upper() + result["slope_note"][1:] + ".")
         how = QLabel(" ".join([HELP["channels"], HELP["reading"], *notes]))
@@ -124,8 +125,18 @@ class QualityReport(QDialog):
         return table
 
     def _channel_table(self, result: dict) -> QTableWidget:
+        from ....viz.data.signal import SignalSource
+
         def number(fmt: str):
             return lambda v: "" if v is None else fmt.format(v)
+
+        def amplitude(key: str):
+            # In the channel's own unit (fT, fT/cm, uV): types differ.
+            def show(c):
+                unit, factor = SignalSource.UNITS.get(c["type"], ("a.u.", 1.0))
+                value = c.get(key)
+                return "" if value is None else f"{value * factor:.3g} {unit}"
+            return show
 
         # (header, value of a channel, its explanation, shown only when the
         # recording gives it a value): the verdict beside the name, then the
@@ -135,21 +146,23 @@ class QualityReport(QDialog):
             ("Type", lambda c: c["label"], "", False),
             ("Verdict", lambda c: ", ".join(_VERDICT.get(x, x) for x in c["reasons"])
              or "Within range", "", False),
-            ("STD vs its type (z)", lambda c: f"{c['std_z']:+.1f}", "meeg.level", False),
-            ("Peak-to-peak vs its type (z)", lambda c: f"{c['ptp_z']:+.1f}", "meeg.level",
-             False),
-            ("Follows its type", lambda c: number("{:.2f}")(c.get("follows")), "meeg.follows",
-             False),
-            ("Line noise (dB over type)", lambda c: number("{:+.1f}")(c["line_db"]),
+            ("STD", amplitude("std"), "meeg.std", False),
+            ("PtP", amplitude("ptp"), "meeg.ptp", False),
+            ("STD robust z", lambda c: f"{c['std_z']:+.1f}", "meeg.level", False),
+            ("PtP robust z", lambda c: f"{c['ptp_z']:+.1f}", "meeg.ptp_z", False),
+            ("Correlation (PREP)", lambda c: number("{:.2f}")(c.get("follows")),
+             "meeg.follows", False),
+            ("Line noise (dB over type median)", lambda c: number("{:+.1f}")(c["line_db"]),
              "meeg.line_noise", False),
-            ("Segments off", lambda c: f"{100.0 * c['off_share']:.0f} %", "plot.meeg.off",
-             False),
-            ("Spectral exponent", lambda c: number("{:.2f}")(c.get("slope")), "meeg.slope",
+            ("Deviant segments", lambda c: f"{100.0 * c['off_share']:.0f} %",
+             "plot.meeg.off", False),
+            ("Aperiodic exponent", lambda c: number("{:.2f}")(c.get("slope")), "meeg.slope",
              True),
-            ("Cardiac field", lambda c: number("{:.2f}")(c.get("cardiac")), "meeg.cardiac",
-             True),
-            ("Head (mm)", lambda c: number("{:.0f}")(c.get("head_mm")), "meeg.head", True),
-            ("SNR over empty room (dB)", lambda c: number("{:+.1f}")(c.get("snr_db")),
+            ("Cardiac artefact (SD)", lambda c: number("{:.2f}")(c.get("cardiac")),
+             "meeg.cardiac", True),
+            ("Sensor-to-scalp (mm)", lambda c: number("{:.0f}")(c.get("head_mm")),
+             "meeg.head", True),
+            ("SNR vs empty room (dB)", lambda c: number("{:+.1f}")(c.get("snr_db")),
              "meeg.snr", True),
             ("MaxFilter", lambda c: "bad" if c.get("maxfilter_bad") else "", "meeg.maxfilter",
              True),
@@ -218,7 +231,7 @@ class QualityReport(QDialog):
                 how += f"; the head top {head['below_helmet_top_mm']:.0f} mm below the helmet's"
             if head.get("far"):
                 value += ", far from the sensors"
-            rows.append(("Head to sensors", value, how))
+            rows.append(("Sensor-to-scalp distance", value, how))
         room = result.get("empty_room")
         if room:
             if room.get("median_db"):
@@ -231,7 +244,7 @@ class QualityReport(QDialog):
                     how += f"; {room['note']}"
             else:
                 value, how = "not compared", room.get("note", "")
-            rows.append(("SNR over the empty room", value, how))
+            rows.append(("SNR against the empty room", value, how))
         bads = result.get("maxfilter_bads")
         if bads is not None:
             both = sorted(set(bads) & set(result.get("suggested_bads") or ()))

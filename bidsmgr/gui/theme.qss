@@ -1517,6 +1517,13 @@ QLabel#viewer-meta-section {
     padding-top: 10px;
 }
 QWidget#viewer-meta-row { background: transparent; }
+/* A purpose's sub-heading among parameters (the MEG/EEG QC's groups). */
+QLabel#viz-param-group {
+    color: $text;
+    font-size: 12px;
+    font-weight: 600;
+    padding-top: 8px;
+}
 QLabel#viewer-meta-key {
     color: $dim;
     font-size: 12px;

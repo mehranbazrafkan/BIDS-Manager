@@ -204,12 +204,14 @@ class MeegQcSettings(_Section):
     types: list[str] = Field(
         default_factory=list, title="Channel types checked",
         description="The channel types QC runs on (mag, grad, eeg, ...); empty: all of "
-                    "them. Chosen per recording in the QC section.")
+                    "them. Chosen per recording in the QC section.",
+        **_hint(group="Data and segments"))
     segment_s: float = Field(
-        2.0, title="Segment length", **_hint(range=(0.5, 30.0), step=0.5, unit="s"),
+        2.0, title="Segment (epoch) length",
+        **_hint(group="Data and segments", range=(0.5, 30.0), step=0.5, unit="s"),
         description="The recording is checked in segments (epochs) of this length.")
     window: Literal["rectangular", "gaussian"] = Field(
-        "rectangular", title="Segment window",
+        "rectangular", title="Segment window function",
         description="Rectangular: segments side by side, every sample counted once, as "
                     "they are marked bad. Gaussian: windows of the segment length every "
                     "half segment, each weighted by a Gaussian (standard deviation a "
@@ -217,39 +219,46 @@ class MeegQcSettings(_Section):
                     "segments has a window centred on it instead of half in each. The "
                     "peak-to-peak range is taken over the whole window, as a range "
                     "cannot be weighted.",
-        **_hint(labels={"rectangular": "Rectangular (side by side)",
+        **_hint(group="Data and segments", labels={"rectangular": "Rectangular (side by side)",
                         "gaussian": "Gaussian (overlapping)"}))
     highpass_hz: float = Field(
-        1.0, title="Ignore drifts below", **_hint(range=(0.0, 20.0), step=0.1, unit="Hz",
+        1.0, title="High-pass cutoff",
+        **_hint(group="Data and segments", range=(0.0, 20.0), step=0.1, unit="Hz",
                                                  zero="Off"),
         description="A zero-phase high-pass filter applied before measuring: slow drifts "
                     "(the environment, sweat, electrode settling) differ from sensor to "
                     "sensor and would otherwise decide which channel looks noisy. 0 "
                     "measures the raw signal.")
     apply_proj: bool = Field(
-        True, title="Apply the recording's SSP projectors",
+        True, title="Apply SSP projectors",
         description="MEG recordings usually carry projectors that remove the room's "
-                    "magnetic field; applied, a sensor is judged by what is left.")
+                    "magnetic field; applied, a sensor is judged by what is left.",
+        **_hint(group="Data and segments"))
     use_std: bool = Field(
-        True, title="Use the standard deviation (STD)",
-        description="Judge channels and segments by their standard deviation.")
+        True, title="Standard deviation (STD) criterion",
+        description="Judge channels and segments by their standard deviation.",
+        **_hint(group="Channel amplitude"))
     use_ptp: bool = Field(
-        True, title="Use the peak-to-peak amplitude (PtP)",
+        True, title="Peak-to-peak (PtP) criterion",
         description="Judge channels and segments by their peak-to-peak range: catches "
-                    "jumps and pops that barely move the standard deviation.")
+                    "jumps and pops that barely move the standard deviation.",
+        **_hint(group="Channel amplitude"))
     noisy_z: float = Field(
-        3.0, title="Noisy channel above", **_hint(range=(1.0, 10.0), step=0.5,
+        3.0, title="Noisy-channel threshold",
+        **_hint(group="Channel amplitude", range=(1.0, 10.0), step=0.5,
                                                   unit="robust SD"),
         description="A channel is NOISY when its level (log STD or log PtP) is more than "
                     "this many robust standard deviations above the other channels of "
                     "its type.")
     flat_ratio: float = Field(
-        0.01, title="Flat channel below", **_hint(range=(0.001, 0.5), step=0.001,
+        0.01, title="Flat-channel threshold",
+        **_hint(group="Channel amplitude", range=(0.001, 0.5), step=0.001,
                                                  unit="of its type"),
         description="A channel is FLAT when its level is below this fraction of its "
                     "type's median (0.01: a hundred times quieter than the rest).")
     min_correlation: float = Field(
-        0.6, title="Channels follow their type above", **_hint(range=(0.0, 0.99), step=0.05,
+        0.6, title="Minimum correlation (PREP)",
+        **_hint(group="Correlation", range=(0.0, 0.99), step=0.05,
                                                               unit="correlation", zero="Off"),
         description="How well a channel correlates with the other channels of its type "
                     "(98th percentile, the PREP pipeline's measure). A loud channel that "
@@ -257,81 +266,101 @@ class MeegQcSettings(_Section):
                     "below this, at a normal level, is called uncorrelated. 0 judges by "
                     "level alone.")
     correlation_meg: bool = Field(
-        False, title="Judge MEG channels by correlation too",
+        False, title="Correlation criterion for MEG",
         description="The correlation measure is PREP's, an EEG measure. Planar "
                     "gradiometers measure local field gradients and do not follow each "
                     "other, and after the SSP projectors magnetometers often do not either: "
                     "judged by it, MNE's Vectorview sample had 203 of 204 gradiometers "
                     "'uncorrelated' and the Oldenburg click task 249 of 306 MEG channels. "
-                    "Off, MEG channels are judged by their level alone.")
+                    "Off, MEG channels are judged by their level alone.",
+        **_hint(group="Correlation"))
     line_db: float = Field(
-        10.0, title="Line noise above", **_hint(range=(1.0, 40.0), step=1.0, unit="dB"),
+        10.0, title="Line-noise threshold",
+        **_hint(group="Line noise", range=(1.0, 40.0), step=1.0, unit="dB"),
         description="A channel has LINE NOISE when its power at the line frequency is "
                     "this much above its type's typical. Needs the recording's "
                     "PowerLineFrequency.")
     segment_factor: float = Field(
-        4.0, title="Channel off in a segment beyond", **_hint(range=(1.5, 20.0), step=0.5,
+        4.0, title="Segment deviation factor",
+        **_hint(group="Bad segments", range=(1.5, 20.0), step=0.5,
                                                               unit="x its level"),
         description="In a segment, a channel is OFF when its STD or PtP there is more "
                     "than this many times its own usual level, or less than its inverse.")
     segment_share: float = Field(
-        0.2, title="Segment flagged when off on", **_hint(range=(0.01, 1.0), step=0.01,
+        0.2, title="Bad-segment channel fraction",
+        **_hint(group="Bad segments", range=(0.01, 1.0), step=0.01,
                                                          unit="of a type"),
         description="A segment is flagged when at least this share of the channels of "
                     "ONE type are off in it.")
     muscle: bool = Field(
-        True, title="Look for muscle",
+        True, title="Muscle (EMG) detection",
         description="The muscle band's share of the power, z-scored over time per "
                     "channel and averaged per type (after MNE's annotate_muscle_zscore). "
-                    "Needs a sampling rate above twice the band's top.")
-    muscle_low: float = Field(110.0, title="Muscle band from",
-                              **_hint(range=(20.0, 500.0), step=5.0, unit="Hz"))
-    muscle_high: float = Field(140.0, title="Muscle band to",
-                               **_hint(range=(30.0, 1000.0), step=5.0, unit="Hz"))
+                    "Needs a sampling rate above twice the band's top.",
+        **_hint(group="Muscle artefacts"))
+    muscle_low: float = Field(110.0, title="EMG band: lower edge",
+                              **_hint(group="Muscle artefacts", range=(20.0, 500.0), step=5.0, unit="Hz"),
+        description="The lower edge of the band whose share of the power marks muscle "
+                    "activity (EMG).")
+    muscle_high: float = Field(140.0, title="EMG band: upper edge",
+                               **_hint(group="Muscle artefacts", range=(30.0, 1000.0), step=5.0, unit="Hz"),
+        description="The upper edge of the muscle (EMG) band; must stay below half the "
+                    "sampling rate.")
     muscle_z: float = Field(
-        4.0, title="Muscle above", **_hint(range=(1.0, 20.0), step=0.5, unit="z"),
+        4.0, title="Muscle threshold",
+        **_hint(group="Muscle artefacts", range=(1.0, 20.0), step=0.5, unit="z"),
         description="A segment is flagged for muscle when its type's mean z is above this.")
     heart: bool = Field(
-        True, title="Find heartbeats and blinks",
+        True, title="Cardiac and ocular events (ECG, EOG)",
         description="Heartbeats from the ECG channel, or from the mean of the "
                     "magnetometers when there is none or it gives no steady rhythm (MNE's "
                     "QRS detector); a series is believed only when most beat intervals are "
                     "regular. Blinks from the EOG channels. Shown as rates over time and, "
-                    "per channel, the size of its beat-locked average (the cardiac field).")
+                    "per channel, the size of its beat-locked average (the cardiac field).",
+        **_hint(group="Heartbeats and blinks"))
     slope: bool = Field(
-        True, title="Measure the spectral slope",
+        True, title="Aperiodic (1/f) exponent",
         description="Per channel, the slope of the power spectrum in log-log between the "
                     "two frequencies below (a straight-line fit, from Welch spectra of 4 s "
                     "windows of the signal before the high-pass above; line-frequency "
                     "peaks left out). Reported as the exponent: larger means steeper, more "
-                    "low-frequency power against high.")
+                    "low-frequency power against high.",
+        **_hint(group="Aperiodic slope"))
     slope_method: Literal["linear", "specparam"] = Field(
-        "linear", title="Slope method",
+        "linear", title="Aperiodic fit method",
         description="Straight line: a least-squares line through log power against log "
                     "frequency (no extra package). specparam: the aperiodic exponent of "
                     "specparam's model, which fits rhythmic peaks (alpha, beta) apart from "
                     "the aperiodic part instead of letting them pull the line; it needs "
                     "the specparam (or its predecessor fooof) package, and without it the "
                     "straight line is used and the report says so.",
-        **_hint(labels={"linear": "Straight line in log-log",
+        **_hint(group="Aperiodic slope", labels={"linear": "Straight line in log-log",
                         "specparam": "specparam aperiodic fit"}))
-    slope_low_hz: float = Field(0.5, title="Slope from",
-                                **_hint(range=(0.25, 20.0), step=0.25, unit="Hz"))
-    slope_high_hz: float = Field(40.0, title="Slope to",
-                                 **_hint(range=(5.0, 200.0), step=5.0, unit="Hz"))
+    slope_low_hz: float = Field(0.5, title="Fit range: lower frequency",
+                                **_hint(group="Aperiodic slope", range=(0.25, 20.0), step=0.25, unit="Hz"),
+        description="The lowest frequency of the fit of log power against log frequency.")
+    slope_high_hz: float = Field(40.0, title="Fit range: upper frequency",
+                                 **_hint(group="Aperiodic slope", range=(5.0, 200.0), step=5.0, unit="Hz"),
+        description="The highest frequency of the fit of log power against log frequency.")
     snr: bool = Field(
-        True, title="Compare with the empty room",
+        True, title="SNR against the empty room",
         description="MEG: each channel's power in the band below over the same channel's "
                     "in the empty-room recording (the one the recording's "
                     "AssociatedEmptyRoom names, else an empty-room recording in the same "
                     "folder), in dB, with the recording's projectors applied to both. "
-                    "Read from up to 60 windows of 4 s spread over each recording.")
-    snr_low_hz: float = Field(1.0, title="SNR band from",
-                              **_hint(range=(0.25, 100.0), step=0.25, unit="Hz"))
-    snr_high_hz: float = Field(40.0, title="SNR band to",
-                               **_hint(range=(2.0, 400.0), step=1.0, unit="Hz"))
+                    "Read from up to 60 windows of 4 s spread over each recording.",
+        **_hint(group="Empty-room SNR"))
+    snr_low_hz: float = Field(1.0, title="SNR band: lower edge",
+                              **_hint(group="Empty-room SNR", range=(0.25, 100.0), step=0.25, unit="Hz"),
+        description="The lower edge of the band in which each channel's power is compared "
+                    "with the empty room's.")
+    snr_high_hz: float = Field(40.0, title="SNR band: upper edge",
+                               **_hint(group="Empty-room SNR", range=(2.0, 400.0), step=1.0, unit="Hz"),
+        description="The upper edge of the band in which each channel's power is compared "
+                    "with the empty room's.")
     head_far_mm: float = Field(
-        45.0, title="Head far from the sensors beyond", **_hint(range=(20.0, 100.0), step=1.0,
+        45.0, title="Sensor-to-scalp distance threshold",
+        **_hint(group="Head position", range=(20.0, 100.0), step=1.0,
                                                                unit="mm"),
         description="MEG with a digitised head: the head is reported as far from the "
                     "sensors when the mean distance from each magnetometer to the nearest "

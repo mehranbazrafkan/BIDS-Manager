@@ -1,6 +1,7 @@
-"""The sensor map beside the traces (phase 5): offered when a recording has
-positions, the signal at the cursor and QC measures mapped, a click shows
-the channel, bad channels crossed, hidden from its corner."""
+"""The sensor map beside the traces (phase 5 and round 2): offered when a
+recording has positions, the signal at the cursor and QC measures mapped
+(grouped, explained), a click shows the channel highlighted, bad channels
+crossed, three outlines, names, one colour map, hidden from its corner."""
 
 from __future__ import annotations
 
@@ -87,7 +88,7 @@ def test_the_signal_at_the_cursor(qtbot, placed):
     canvas = _map_shown(qtbot, viewer)
     assert len(canvas.pairs) == len(NAMES)
     assert canvas.signed and canvas.unit == "µV"
-    assert "EEG at" in canvas.caption and "mean over the page" in canvas.caption
+    assert "EEG: amplitude at" in canvas.caption and "mean over the page" in canvas.caption
     first = canvas.values.copy()
     # The field turns over every 2.5 s: another moment, another map, from
     # the page already read.
@@ -128,27 +129,136 @@ def test_bad_channels_are_crossed(qtbot, placed):
     assert "T7" in canvas.bad
 
 
+def _menu_titles(menu):
+    return [a.text() for a in menu.actions() if not a.isSeparator()]
+
+
 def test_a_qc_measure(qtbot, placed):
     viewer = _loaded(qtbot, placed)
     p = viewer.presenter
+    panel = p.sensor_panel
     viewer.trigger("traces.sensors")
     viewer.qstore.flush()
     _map_shown(qtbot, viewer)
-    combo = p.sensor_panel.value_combo
-    assert [combo.itemData(i) for i in range(combo.count())] == ["signal"], \
+    assert [m.key for m in panel.available_measures("eeg")] == ["signal"], \
         "measures only once QC has run"
+    panel._fill_value_menu()
+    titles = _menu_titles(panel.value_menu)
+    assert "Amplitude at the time cursor" in titles and "QUALITY MEASURES" in titles
     viewer.run("traces.sensors", show="std_z")
     viewer.qstore.flush()
-    assert p.sensor_panel.canvas.message.startswith("Run QC")
+    assert panel.canvas.message.startswith("Run QC")
     viewer.trigger("traces.quality")
     qtbot.waitUntil(lambda: p.quality_result() is not None, timeout=30_000)
     viewer.qstore.flush()
-    canvas = p.sensor_panel.canvas
+    canvas = panel.canvas
     qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
-    assert canvas.caption == "EEG: Level against its type" and canvas.signed
-    offered = [combo.itemData(i) for i in range(combo.count())]
-    assert offered[0] == "signal" and "std_z" in offered and "slope" in offered
+    assert canvas.caption == "EEG: STD, robust z-score within the type" and canvas.signed
+    assert panel.value_button.text().startswith("STD, robust z-score")
+    offered = [m.key for m in panel.available_measures("eeg")]
+    assert offered[0] == "signal" and {"std", "ptp", "std_z", "ptp_z", "slope"} <= set(offered)
     assert "head_mm" not in offered, "no head distance for EEG"
+    # Grouped by purpose, each choice explained.
+    panel._fill_value_menu()
+    titles = _menu_titles(panel.value_menu)
+    for heading in ("SIGNAL", "AMPLITUDE", "SPECTRUM"):
+        assert heading in titles
+    assert titles.index("AMPLITUDE") < titles.index("Standard deviation (STD)") < \
+        titles.index("SPECTRUM") < titles.index("Aperiodic exponent (1/f slope)")
+    chosen = [a for a in panel.value_menu.actions() if a.isCheckable() and a.isChecked()]
+    assert [a.text() for a in chosen] == ["STD, robust z-score within the type"]
+    assert all(a.toolTip() for a in panel.value_menu.actions() if a.isCheckable())
+    # STD in the signal's own unit.
+    viewer.run("traces.sensors", show="std")
+    viewer.qstore.flush()
+    assert canvas.unit == "µV" and not canvas.signed
+    assert np.nanmax(canvas.values) > 1.0, "microvolts, not volts"
+
+
+def test_what_the_map_shows_is_explained(qtbot, placed):
+    from bidsmgr.gui.viz.panels import explain_popup
+
+    viewer = _loaded(qtbot, placed)
+    panel = viewer.presenter.sensor_panel
+    viewer.trigger("traces.sensors")
+    viewer.qstore.flush()
+    _map_shown(qtbot, viewer)
+    panel.info_button.click()
+    menu, label = explain_popup.last_shown()
+    assert "Amplitude at the time cursor" in label.text()
+    assert "Clough-Tocher" in label.text(), "how it is computed"
+    menu.close()
+    assert panel.value_button.toolTip(), "the chooser says what it is too"
+
+
+def test_the_three_outlines_and_names(qtbot, placed):
+    viewer = _loaded(qtbot, placed)
+    panel = viewer.presenter.sensor_panel
+    viewer.trigger("traces.sensors")
+    viewer.qstore.flush()
+    canvas = _map_shown(qtbot, viewer)
+    assert canvas.outline and np.allclose(np.linalg.norm(canvas.grid.boundary, axis=1), 1.0)
+    viewer.run("traces.sensor_view", outline="around")
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
+    assert np.linalg.norm(canvas.xy, axis=1).max() > 1.0, "the lowest electrodes outside"
+    assert np.linalg.norm(canvas.grid.boundary, axis=1).min() > 1.0, "and the map with them"
+    viewer.run("traces.sensor_view", outline="none", names=True)
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
+    assert canvas.outline == {}, "no head"
+    canvas.repaint()
+    assert canvas.labels[NAMES.index("Cz")] == "Cz"
+    assert canvas.names_drawn >= len(NAMES) // 2, "the names painted"
+    panel._fill_display_menu()
+    titles = _menu_titles(panel.display_menu)
+    assert {"Sensors inside the head", "Sensors around the head, as placed",
+            "Sensor layout, no head", "Channel names", "Colour map"} <= set(titles)
+    checked = [a.text() for a in panel.display_menu.actions() if a.isChecked()]
+    assert "Sensor layout, no head" in checked and "Channel names" in checked
+
+
+def test_one_colour_map_for_every_value(qtbot, placed):
+    from bidsmgr.viz.compute import colormaps
+
+    viewer = _loaded(qtbot, placed)
+    viewer.trigger("traces.sensors")
+    viewer.qstore.flush()
+    canvas = _map_shown(qtbot, viewer)
+    background = viewer.ctx.theme.plot_background
+    assert np.array_equal(canvas.lut(), colormaps.sensor_lut("rdbu", background)), \
+        "red-blue by default, for a signed value"
+    viewer.run("traces.sensor_view", colormap="viridis", reverse=True)
+    viewer.qstore.flush()
+    assert np.array_equal(canvas.lut(), colormaps.sensor_lut("viridis", background, True))
+    viewer.trigger("traces.quality")
+    qtbot.waitUntil(lambda: viewer.presenter.quality_result() is not None, timeout=30_000)
+    viewer.run("traces.sensors", show="std")
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas._image is not None and "STD" in canvas.caption,
+                    timeout=10_000)
+    assert not canvas.signed
+    assert np.array_equal(canvas.lut(), colormaps.sensor_lut("viridis", background, True)), \
+        "an unsigned value in the same colour map"
+
+
+def test_a_clicked_sensor_highlights_its_trace(qtbot, placed):
+    viewer = _loaded(qtbot, placed)
+    viewer.trigger("traces.sensors")
+    viewer.qstore.flush()
+    canvas = _map_shown(qtbot, viewer)
+    canvas.clicked.emit(("Cz",))
+    viewer.qstore.flush()
+    traces = viewer.presenter.traces
+    shown = [traces.source.ch_names[c] for c in traces._shown]
+    k = shown.index("Cz")
+    pen = traces._curves[k].opts["pen"]
+    warning = viewer.ctx.theme.token("warning", "#d29922").lower()
+    assert pen.color().name() == warning, "the whole trace in the highlight colour"
+    other = traces._curves[(k + 1) % len(shown)].opts["pen"]
+    assert other.color().name() != warning and pen.widthF() > other.widthF()
+    assert traces._curves[k].zValue() > traces._curves[(k + 1) % len(shown)].zValue()
+    assert traces.focus_rect() is None, "no stretch outlined: the trace itself is"
 
 
 def test_hidden_from_its_corner_and_with_the_traces(qtbot, placed):
@@ -223,14 +333,18 @@ def test_another_type_never_shows_the_last_types_map(qtbot, meg_and_eeg):
 def test_without_a_gpu_the_map_stays_2d(qtbot, placed):
     """The offscreen test platform has no OpenGL: no 3-D view is made, none
     offered, and asking for it keeps the map (the real GPU render is checked
-    with QOffscreenSurface on a Mac, see QMRI_MEG_PROGRESS.md)."""
+    in ``test_meeg3d_gpu.py`` on a desktop session)."""
     viewer = _loaded(qtbot, placed)
     p = viewer.presenter
     panel = p.sensor_panel
-    assert panel.view3d is None and panel.three_d_button is None
-    viewer.run("traces.sensors", value=True, three_d=True)
+    assert panel.view3d is None and panel.layout_button is None
+    viewer.run("traces.sensors", value=True)
+    viewer.run("traces.sensor_view", layout="both")
     viewer.qstore.flush()
     _map_shown(qtbot, viewer)
-    assert viewer.scene.traces.sensors_3d, "remembered for a machine that can draw it"
-    assert panel.stack.currentWidget() is panel.canvas
-    assert not panel.view_button.isVisible()
+    assert viewer.scene.traces.sensor_view.layout == "both", \
+        "remembered for a machine that can draw it"
+    assert panel.canvas.isVisible()
+    panel._fill_display_menu()
+    titles = _menu_titles(panel.display_menu)
+    assert "3-D VIEW" not in titles and "No transparency" not in titles

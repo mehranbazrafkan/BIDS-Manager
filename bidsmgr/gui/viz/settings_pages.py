@@ -211,10 +211,19 @@ class GeneratedSettingsPage(QWidget):
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         switches: dict[str, QCheckBox] = {}
+        group = None
         for name, info in model_cls.model_fields.items():
             control = _control_for(info)
             if control is None:
                 continue
+            # Fields that name a purpose (``group`` hint) under a sub-heading
+            # each, so a long section reads by what its settings are for.
+            wanted = (info.json_schema_extra or {}).get("group")
+            if wanted and wanted != group:
+                group = wanted
+                heading = QLabel(group)
+                heading.setObjectName("viz-param-group")
+                form.addRow(heading)
             label = QLabel(info.title or name)
             if info.description:
                 label.setToolTip(info.description)

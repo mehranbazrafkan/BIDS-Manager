@@ -538,15 +538,12 @@ def traces_quality(store: "SceneStore", value: Optional[bool] = None) -> set[str
 
 @command("traces.sensors", "Sensor map", category="Channels")
 def traces_sensors(store: "SceneStore", value: Optional[bool] = None,
-                   ch_type: Optional[str] = None, show: Optional[str] = None,
-                   three_d: Optional[bool] = None, field: Optional[bool] = None) -> set[str]:
+                   ch_type: Optional[str] = None, show: Optional[str] = None) -> set[str]:
     """Show or hide the sensor map beside the traces; ``ch_type`` the type it
-    maps, ``show`` what (``signal`` or a QC measure), ``three_d`` in 3-D,
-    ``field`` the values painted over the 3-D surface."""
+    maps, ``show`` what (``signal`` or a QC measure)."""
     tr = store.scene.traces
     changed = False
-    toggle = (value is None and ch_type is None and show is None and three_d is None
-              and field is None)
+    toggle = value is None and ch_type is None and show is None
     new = (not tr.sensors) if toggle else (tr.sensors if value is None else bool(value))
     if new != tr.sensors:
         tr.sensors = new
@@ -557,13 +554,22 @@ def traces_sensors(store: "SceneStore", value: Optional[bool] = None,
     if show is not None and show != tr.sensors_value:
         tr.sensors_value = str(show)
         changed = True
-    if three_d is not None and bool(three_d) != tr.sensors_3d:
-        tr.sensors_3d = bool(three_d)
-        changed = True
-    if field is not None and bool(field) != tr.sensors_field:
-        tr.sensors_field = bool(field)
-        changed = True
     return {"traces.sensors"} if changed else set()
+
+
+@command("traces.sensor_view", "Sensor map display", category="Channels")
+def traces_sensor_view(store: "SceneStore", **changes) -> set[str]:
+    """Change how the sensor map is drawn (``SensorView`` fields: ``layout``,
+    ``outline``, ``names``, ``colormap``, what the 3-D view shows, ...).
+    An unknown field or value is refused with the reason."""
+    from ..scene import SensorView
+
+    tr = store.scene.traces
+    new = SensorView.model_validate({**tr.sensor_view.model_dump(), **changes})
+    if new == tr.sensor_view:
+        return set()
+    tr.sensor_view = new
+    return {"traces.sensors"}
 
 
 @command("traces.normalize", "Normalise each channel", category="Channels")

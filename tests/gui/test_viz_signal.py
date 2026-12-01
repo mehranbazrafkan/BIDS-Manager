@@ -1375,17 +1375,20 @@ class TestQualityCheck:
                 for r in range(dlg.recording.rowCount())}
         assert rows["Heart rate"].startswith("72 bpm")
         assert rows["Blinks"].endswith("per minute")
-        assert "Head to sensors" not in rows, "no digitised head: not measured"
+        assert "Sensor-to-scalp distance" not in rows, "no digitised head: not measured"
         assert "MaxFilter's bad channels" not in rows, "no MaxFilter log beside it"
         table = dlg.channels
         shown = [table.horizontalHeaderItem(c).text() for c in range(table.columnCount())
                  if not table.isColumnHidden(c)]
-        assert "Spectral exponent" in shown and "Cardiac field" in shown
-        assert "Head (mm)" not in shown and "MaxFilter" not in shown
-        cardiac = _column(table, "Cardiac field")
+        assert "Aperiodic exponent" in shown and "Cardiac artefact (SD)" in shown
+        assert {"STD", "PtP", "STD robust z", "PtP robust z"} <= set(shown)
+        assert "Sensor-to-scalp (mm)" not in shown and "MaxFilter" not in shown
+        std = _column(table, "STD")
+        assert table.item(0, std).text().endswith(" fT"), "in the channel's own unit"
+        cardiac = _column(table, "Cardiac artefact (SD)")
         assert table.horizontalHeaderItem(cardiac).toolTip().startswith(
             "How strongly the heartbeat shows")
-        assert table.horizontalHeaderItem(_column(table, "Follows its type")).toolTip(), \
+        assert table.horizontalHeaderItem(_column(table, "Correlation (PREP)")).toolTip(), \
             "every measure explains itself"
         field = {table.item(r, 0).text(): float(table.item(r, cardiac).text())
                  for r in range(table.rowCount())}
@@ -1431,12 +1434,12 @@ class TestQualityCheck:
         rows = {dlg.recording.item(r, 0).text(): (dlg.recording.item(r, 1).text(),
                                                    dlg.recording.item(r, 2).text())
                 for r in range(dlg.recording.rowCount())}
-        value, how = rows["SNR over the empty room"]
+        value, how = rows["SNR against the empty room"]
         assert value.startswith("magnetometers +") and value.endswith("dB")
         assert how.startswith("against sub-01_task-noise_meg.fif (the empty-room recording "
                               "in the same folder)")
         table = dlg.channels
-        assert not table.isColumnHidden(_column(table, "SNR over empty room (dB)"))
+        assert not table.isColumnHidden(_column(table, "SNR vs empty room (dB)"))
 
     def test_overlapping_windows_are_named_windows(self, qtbot, noisy_rec):
         viewer = _load_signal(qtbot, _open(qtbot, _viewer(qtbot), noisy_rec, noisy_rec.parent))
@@ -1465,8 +1468,8 @@ class TestQualityCheck:
         assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())][-1].startswith(
             "Segments"), "no heart, no blinks, no head, no MaxFilter: nothing to tell"
         table = dlg.channels
-        assert table.isColumnHidden(_column(table, "Cardiac field"))
-        assert not table.isColumnHidden(_column(table, "Spectral exponent"))
+        assert table.isColumnHidden(_column(table, "Cardiac artefact (SD)"))
+        assert not table.isColumnHidden(_column(table, "Aperiodic exponent"))
 
     def test_qc_settings_opens_the_column_at_qc(self, qtbot, noisy_rec):
         viewer, p = self._checked(qtbot, noisy_rec)

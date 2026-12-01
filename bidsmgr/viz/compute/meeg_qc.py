@@ -492,7 +492,7 @@ def quality(src, *, settings: Optional[MeegQcSettings] = None,
         summary += f"; {extra['blinks']['per_minute']:.0f} blinks per minute"
     room = extra.get("empty_room") or {}
     if room.get("median_db"):
-        summary += "; SNR over the empty room " + ", ".join(
+        summary += "; SNR against the empty room " + ", ".join(
             f"{type_label(t)} {v:.0f}\u00a0dB" for t, v in room["median_db"].items())
     if (extra.get("head") or {}).get("far"):
         summary += f"; the head {extra['head']['mean_mm']:.0f} mm from the sensors, far"

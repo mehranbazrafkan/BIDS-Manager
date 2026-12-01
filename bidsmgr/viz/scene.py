@@ -310,6 +310,45 @@ class TraceFocus(_Model):
     duration: float = 0.0
 
 
+class SensorView(_Model):
+    """How the sensor map beside the traces is drawn: the 2-D map, the 3-D
+    view or both; how the map places the sensors against the head; the one
+    colour map every value uses; what the 3-D view shows."""
+
+    #: ``map`` (2-D), ``3d``, or ``both`` (the map above the 3-D view).
+    layout: Literal["map", "3d", "both"] = "map"
+    #: The 2-D map: sensors ``inside`` the head, ``around`` it as placed, or
+    #: ``none`` (the system's layout, no head): ``viz.data.sensors.OUTLINES``.
+    outline: Literal["inside", "around", "none"] = "inside"
+    #: Channel names beside the sensors, in 2-D and 3-D.
+    names: bool = False
+    #: Contour lines on the 2-D map.
+    contours: bool = True
+    #: The colour map of every value (``viz.compute.colormaps.SENSOR_MAPS``).
+    colormap: str = "rdbu"
+    reverse: bool = False
+    #: 3-D: what is drawn.
+    sensors: bool = True
+    #: Every MEG sensor of a location (a magnetometer and two planar
+    #: gradiometers), not only the mapped type's.
+    all_meg: bool = True
+    helmet: bool = True
+    #: The head: fitted to the digitised points (MEG), or the surface the
+    #: EEG electrodes sit on.
+    head: bool = True
+    head_points: bool = True
+    fiducials: bool = True
+    coils: bool = True
+    #: The orientation cube in the corner.
+    cube: bool = True
+    #: The mapped values painted over the helmet (or the head).
+    field: bool = True
+    #: Helmet and head drawn solid instead of as glass.
+    opaque: bool = False
+    #: The participant's T1w scalp, once the recording is coregistered.
+    mri: bool = True
+
+
 #: Where the traces' events come from: chosen, or "auto" (the events table,
 #: else the trigger channel, with the annotations); "heartbeats and blinks"
 #: is what the QC found (``viz.data.signal.QC_EVENTS``).
@@ -377,10 +416,8 @@ class TracesState(_Model):
     sensors: bool = False
     sensors_type: str = ""
     sensors_value: str = "signal"
-    #: The sensors in 3-D (the helmet, the head shape) instead of the map.
-    sensors_3d: bool = False
-    #: In 3-D, the mapped values painted over the helmet (or the head).
-    sensors_field: bool = True
+    #: How the sensor map is drawn (2-D, 3-D, both; outline; colour map; ...).
+    sensor_view: SensorView = Field(default_factory=SensorView)
     #: One channel over one stretch, outlined (``traces.go_to``); never
     #: remembered from one file to the next.
     focus: Optional[TraceFocus] = None

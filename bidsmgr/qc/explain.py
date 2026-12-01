@@ -2413,7 +2413,7 @@ _MEEG: dict[str, Explanation] = {
         references=(_MNE, _BENTIVOGLIO),
     ),
     "meeg.level": Explanation(
-        title="Level against its type",
+        title="STD, robust z-score within the type",
         short=("How loud the channel is, in robust standard deviations from the other "
                "channels of its type. Near zero is usual; above 3 with nothing shared is noisy."),
         measures="Channels much louder (noisy) or much quieter (flat) than their type.",
@@ -2434,8 +2434,95 @@ _MEEG: dict[str, Explanation] = {
             "and is not called noisy."),
         references=(_PREP, _MNE),
     ),
+    "meeg.std": Explanation(
+        title="Standard deviation (STD)",
+        short=("The channel's typical amplitude: the standard deviation of its quieter "
+               "segments, in its own unit. Compare it with neighbouring sensors of its type."),
+        measures="How large the channel's signal is when nothing unusual happens.",
+        computed=(
+            _MEEG_SEGMENTS + " The standard deviation of every segment, then the 20th "
+            "percentile over the recording: the level of the channel's quieter stretches, "
+            "so that blinks, movement or a jump do not set it. In fT for magnetometers, "
+            "fT/cm for gradiometers, µV for EEG."),
+        reading=(
+            "Neighbouring sensors of one type should be alike; a sensor far above its "
+            "neighbours is noisy, one far below is flat or disconnected. The z-score of "
+            "the same level against the type is the measure QC flags by."),
+        causes=("A noisy sensor or electrode, a poor contact, a nearby source of "
+                "interference, the head close to (or far from) the sensor."),
+        caveats=(
+            "An absolute level: magnetometers far from the head are quieter by nature, so "
+            "read a map of it by neighbourhood, not by its extremes."),
+        references=(_MNE,),
+    ),
+    "meeg.ptp": Explanation(
+        title="Peak-to-peak amplitude (PtP)",
+        short=("The channel's typical range from its lowest to its highest value per "
+               "segment, in its own unit. Sensitive to jumps and pops the STD barely shows."),
+        measures="How far the channel swings within a segment.",
+        computed=(
+            _MEEG_SEGMENTS + " The range (maximum minus minimum) of every segment, then "
+            "the 20th percentile over the recording."),
+        reading=(
+            "Read with the STD: a channel whose range is high while its STD is usual has "
+            "short jumps or spikes."),
+        causes="Jumps (SQUID resets, electrode pops), spikes, saturation.",
+        caveats="A range cannot be weighted, so it is taken over the whole of each window.",
+        references=(_MNE,),
+    ),
+    "meeg.ptp_z": Explanation(
+        title="PtP, robust z-score within the type",
+        short=("How large the channel's peak-to-peak range is, in robust standard deviations "
+               "from the other channels of its type. Above 3 is noisy."),
+        measures="Channels whose range stands out from their type's.",
+        computed=(
+            "The log of the channel's peak-to-peak level (see PtP) against the type's "
+            "median, in robust standard deviations (the median absolute deviation scaled "
+            "to a standard deviation, at least 0.1 in log units). " + _MEEG_TYPES),
+        reading="Between about -2 and 2 is usual; QC calls a channel noisy above 3.",
+        causes="Jumps, spikes, a loose electrode, a broken sensor.",
+        caveats="Relative to this recording, as the STD z-score.",
+        references=(_PREP, _MNE),
+    ),
+    "meeg.slope_r2": Explanation(
+        title="Aperiodic fit, R squared",
+        short=("How well a straight line in log-log describes the channel's spectrum over "
+               "the fit range. Near 1: the exponent is meaningful."),
+        measures="Whether the aperiodic exponent of the channel can be trusted.",
+        computed=(
+            "The coefficient of determination of the least-squares line through log10 "
+            "power against log10 frequency (the straight-line method of the aperiodic "
+            "exponent)."),
+        reading=(
+            "Above about 0.9 the spectrum falls as a power law; lower values mean strong "
+            "peaks (alpha, beta, line noise residue) or a knee in the range, and the "
+            "exponent says less."),
+        causes="Strong rhythms in the fit range, a bend of the spectrum, sensor noise.",
+        caveats="Not computed by the specparam method, which models peaks itself.",
+        references=(_DONOGHUE,),
+    ),
+    "map.signal": Explanation(
+        title="Amplitude at the time cursor",
+        short=("Each sensor's signal at the time cursor, as the traces show it (with their "
+               "filters), against its own mean over the page."),
+        measures="The field over the head at one moment: where it is positive and negative.",
+        computed=(
+            "The page on screen is read with the traces' filters; each channel's mean over "
+            "the page is taken away, and its value at the cursor is mapped. Planar "
+            "gradiometers are combined per location as the root mean square of the pair, "
+            "so their map shows magnitude, not sign."),
+        reading=(
+            "A dipolar pattern (one positive and one negative area) on magnetometers or "
+            "EEG is a source between them; gradiometers peak right above it. Move the "
+            "cursor to follow the field in time."),
+        causes="Brain activity, artefacts (heart, eyes, movement), environmental fields.",
+        caveats=(
+            "One moment, one page: the mean taken away depends on the page shown. The "
+            "map between sensors is interpolated (Clough-Tocher)."),
+        references=(_MNE,),
+    ),
     "meeg.follows": Explanation(
-        title="Follows its type",
+        title="Correlation with the type (PREP)",
         short=("How well the channel correlates with the other channels of its type. An EEG "
                "channel at a normal level that follows nothing (below 0.6) is uncorrelated."),
         measures="Whether a channel shares the signals its neighbours of the same type see.",
@@ -2456,7 +2543,7 @@ _MEEG: dict[str, Explanation] = {
         references=(_PREP,),
     ),
     "meeg.line_noise": Explanation(
-        title="Line noise",
+        title="Line-noise power over the type median",
         short=("The power at the line frequency over the power around it, against the "
                "channel's type, in dB. Above 10 dB over its type the channel has line noise."),
         measures="Mains interference picked up by one channel more than by its type.",
@@ -2474,7 +2561,7 @@ _MEEG: dict[str, Explanation] = {
         references=(_MNE,),
     ),
     "meeg.slope": Explanation(
-        title="Spectral exponent",
+        title="Aperiodic exponent (1/f slope)",
         short=("How steeply the channel's power spectrum falls with frequency (the exponent "
                "of a 1/f^x fit). Compared with its type, much flatter often means sensor noise."),
         measures=(
@@ -2502,7 +2589,7 @@ _MEEG: dict[str, Explanation] = {
         references=(_DONOGHUE, _GAO),
     ),
     "meeg.cardiac": Explanation(
-        title="Cardiac field",
+        title="Cardiac artefact amplitude",
         short=("How strongly the heartbeat shows in the channel: its beat-locked average "
                "over how much single beats vary around it. High values are where the heart shows."),
         measures="The size of the cardiac artefact in each channel.",
@@ -2522,7 +2609,7 @@ _MEEG: dict[str, Explanation] = {
         references=(_MNE, _GROSS),
     ),
     "meeg.head": Explanation(
-        title="Head to sensors",
+        title="Sensor-to-scalp distance",
         short=("The distance from each magnetometer to the nearest digitised head point, in "
                "mm. The closer, the stronger the brain's field at the sensor."),
         measures="How well the head fills the helmet.",
@@ -2544,7 +2631,7 @@ _MEEG: dict[str, Explanation] = {
         references=(_GROSS,),
     ),
     "meeg.snr": Explanation(
-        title="SNR over the empty room",
+        title="SNR against the empty room",
         short=("The channel's power over the same channel's in the empty-room recording, "
                "in dB, between 1 and 40 Hz. Higher means more of the signal is the participant."),
         measures=(

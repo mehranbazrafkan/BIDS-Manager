@@ -458,6 +458,10 @@ class TracesCanvas(QWidget):
         self._offsets = []
         dim = _qcolor(self.ctx.theme.dim)
         dim.setAlpha(150)
+        # The channel a sensor or a QC cell was picked for: its whole trace
+        # in the highlight colour (the focus outline's), wider, on top.
+        focused = tr.focus.channel if tr.focus is not None else None
+        highlight = _qcolor(self.ctx.theme.token("warning", "#d29922"))
         for i, ((xd, env, mean, spread), ch) in enumerate(zip(envs, shown)):
             ch_type = src.ch_types[ch]
             if tr.normalize:
@@ -475,9 +479,13 @@ class TracesCanvas(QWidget):
             yd = rel + offset
             curve = self._curves[i]
             bad = src.ch_names[ch] in bads
-            colour = dim if bad else self.colour_for(ch_type)
-            curve.setPen(self._pg.mkPen(color=colour, width=pen_w))
-            curve.setZValue(-1 if bad else 0)
+            if src.ch_names[ch] == focused:
+                curve.setPen(self._pg.mkPen(color=highlight, width=pen_w + 1.5))
+                curve.setZValue(5)
+            else:
+                colour = dim if bad else self.colour_for(ch_type)
+                curve.setPen(self._pg.mkPen(color=colour, width=pen_w))
+                curve.setZValue(-1 if bad else 0)
             curve.setData(xd + src.start_time, yd, connect="finite")
             self._offsets.append(offset)
         pi = self.plot.getPlotItem()
@@ -906,11 +914,13 @@ class TracesCanvas(QWidget):
                     band = row_of[src.ch_types[ch]]
                 else:
                     band, row = len(shown) - 1 - i, i
-        if band is None:
+        if band is None or focus.duration <= 0:
+            # A channel picked at a moment (a sensor clicked on the map): the
+            # trace itself is highlighted, no stretch to outline.
             for item in self._focus_items:
                 if item.isVisible():
                     item.setVisible(False)
-            return None
+            return row
         if not self._focus_items:
             for z in (14, 15):
                 item = QGraphicsRectItem()
@@ -918,8 +928,7 @@ class TracesCanvas(QWidget):
                 self.plot.addItem(item, ignoreBounds=True)
                 self._focus_items.append(item)
         theme = self.ctx.theme
-        width = focus.duration if focus.duration > 0 else tr.width / 200.0
-        rect = QRectF(float(focus.onset), band - 0.5, float(width), 1.0)
+        rect = QRectF(float(focus.onset), band - 0.5, float(focus.duration), 1.0)
         for item, colour, px in ((self._focus_items[0], theme.plot_background, 5.0),
                                  (self._focus_items[1], theme.token("warning", "#d29922"), 2.0)):
             pen = QPen(_qcolor(colour), px)

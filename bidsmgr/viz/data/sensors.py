@@ -57,6 +57,10 @@ class Sensor:
     normal: np.ndarray
     group: int = -1
     bad: bool = False
+    #: The coil's own x and y axes (unit; zeros for EEG): the plane it lies in
+    #: and, for a planar gradiometer, ``ex`` is the direction of its gradient.
+    ex: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    ey: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
 
 @dataclass(frozen=True, eq=False)
@@ -141,6 +145,7 @@ def sensor_geometry(info) -> SensorGeometry:
         ch = info["chs"][i]
         kind = _kind_of(info, i)
         loc = np.asarray(ch["loc"], dtype=float)
+        ex = ey = np.zeros(3)
         if kind == "eeg":
             position = loc[:3].copy()
             if not np.all(np.isfinite(position)) or not np.any(position):
@@ -150,15 +155,18 @@ def sensor_geometry(info) -> SensorGeometry:
         else:
             position = loc[:3]
             normal = loc[9:12] if loc.size >= 12 else np.zeros(3)
+            if loc.size >= 9:
+                ex, ey = loc[3:6], loc[6:9]
             if to_head is not None:
                 position = apply_trans(to_head, position)
-                normal = rotation @ normal
-            normal = _unit(normal)
+                normal, ex, ey = rotation @ normal, rotation @ ex, rotation @ ey
+            normal, ex, ey = _unit(normal), _unit(ex), _unit(ey)
         key = tuple(np.round(loc[:3], 4)) if kind != "eeg" else None
         group = groups.setdefault(key, len(groups)) if key is not None else -1
         sensors.append(Sensor(ch["ch_name"], kind, int(ch.get("coil_type", 0)),
                               np.asarray(position, dtype=float), np.asarray(normal, dtype=float),
-                              group, ch["ch_name"] in bads))
+                              group, ch["ch_name"] in bads, np.asarray(ex, dtype=float),
+                              np.asarray(ey, dtype=float)))
     assumed = False
     if eeg_missing:
         sensors, assumed = _standard_eeg(sensors, eeg_missing)
@@ -225,7 +233,8 @@ def _standard_eeg(sensors: list[Sensor], missing: list[int]) -> tuple[list[Senso
         if pos is None and s.name.split():
             pos = by_name.get(_plain(s.name.split()[-1]))
         if pos is not None:
-            out[i] = Sensor(s.name, s.kind, s.coil_type, pos, _unit(pos), s.group, s.bad)
+            out[i] = Sensor(s.name, s.kind, s.coil_type, pos, _unit(pos), s.group, s.bad, s.ex,
+                            s.ey)
             placed = True
     return out, placed
 
@@ -247,36 +256,96 @@ def head_outline(points: int = 101) -> dict:
             "left_ear": np.c_[-ear_x, ear_y]}
 
 
-def layout_2d(info, kind: str, geometry: Optional[SensorGeometry] = None) -> Layout2D:
-    """2-D positions of ``kind`` (mag, grad, eeg): MNE's layout for the
-    system when it has one, else a projection of the 3-D positions."""
-    import mne
+#: How a 2-D map places the sensors against the head:
+#: ``inside``: every sensor on the head (MNE's system layout fitted into the
+#: head circle, else the projection pulled in); ``around``: where each sensor
+#: really is around the head (the projection about the HEAD's sphere, so the
+#: lower rows of a helmet fall outside the head circle, as MNE draws MEG);
+#: ``none``: the system's own sensor layout with no head.
+OUTLINES = ("inside", "around", "none")
+#: Head points needed to fit the head's sphere; fewer: MNE's default sphere.
+MIN_SPHERE_POINTS = 10
+#: MNE's default head sphere centre in the head frame (m), for a recording
+#: without enough digitised points.
+DEFAULT_HEAD_CENTRE = np.array([0.0, 0.0, 0.04])
 
+
+def head_centre(geometry: SensorGeometry) -> np.ndarray:
+    """The centre of the head's sphere in the geometry's frame: fitted to the
+    digitised head points (with the EEG electrodes when the points are
+    few), else MNE's default (0, 0, 40 mm) in the head frame."""
+    points = np.asarray(geometry.head_points, dtype=float).reshape(-1, 3)
+    if len(points) < MIN_SPHERE_POINTS:
+        eeg = [s.position for s in geometry.sensors
+               if s.kind == "eeg" and np.all(np.isfinite(s.position))]
+        if eeg:
+            points = np.vstack([points, np.asarray(eeg, dtype=float)])
+    if len(points) >= MIN_SPHERE_POINTS:
+        return _sphere_centre(points)
+    return DEFAULT_HEAD_CENTRE.copy()
+
+
+def layout_2d(info, kind: str, geometry: Optional[SensorGeometry] = None,
+              outline: str = "inside") -> Layout2D:
+    """2-D positions of ``kind`` (mag, grad, eeg) for ``outline`` (see
+    :data:`OUTLINES`): MNE's layout for the system when it has one, else a
+    projection of the 3-D positions."""
     geometry = geometry if geometry is not None else sensor_geometry(info)
     # An electrode with no position (none in the file, no standard name) is
     # not drawn: there is nowhere to put it.
     wanted = [s for s in geometry.sensors
               if s.kind == kind and np.all(np.isfinite(s.position))]
     names = tuple(s.name for s in wanted)
+    shape = {} if outline == "none" else head_outline()
     if not wanted:
-        return Layout2D(kind, (), np.zeros((0, 2)), "", head_outline())
-    if kind in ("mag", "grad"):
-        try:
-            # Bad channels too: the map marks them, it does not hide them.
-            layout = mne.channels.find_layout(info, ch_type=kind, exclude=[])
-        except Exception:  # noqa: BLE001 - no layout for this system
-            layout = None
-        if layout is not None:
-            position = {n: p for n, p in zip(layout.names, layout.pos)}
-            norm = {n.replace(" ", ""): p for n, p in position.items()}
-            rows = [position.get(n, norm.get(n.replace(" ", ""))) for n in names]
-            if all(r is not None for r in rows):
-                box = np.asarray(rows, dtype=float)
-                centres = box[:, :2] + box[:, 2:4] / 2
-                return Layout2D(kind, names, _fit_in_head(centres),
-                                f"MNE layout {layout.kind}", head_outline())
-    return Layout2D(kind, names, _inside_head(_project([s.position for s in wanted])),
-                    "projection", head_outline())
+        return Layout2D(kind, (), np.zeros((0, 2)), "", shape)
+    positions = [s.position for s in wanted]
+    if outline == "around":
+        if geometry.frame == "head":
+            return Layout2D(kind, names, _project(positions, head_centre(geometry)),
+                            "projection about the head", shape)
+        # No head to place them around: the sensors' own sphere.
+        return Layout2D(kind, names, _project(positions), "projection", shape)
+    system = _system_layout(info, kind, names)
+    if system is not None:
+        xy, source = system
+        if outline == "none":
+            return Layout2D(kind, names, _unit_radius(xy), source, shape)
+        return Layout2D(kind, names, _fit_in_head(xy), source, shape)
+    xy = _project(positions)
+    if outline == "none":
+        return Layout2D(kind, names, _unit_radius(xy), "projection", shape)
+    return Layout2D(kind, names, _inside_head(xy), "projection", shape)
+
+
+def _system_layout(info, kind: str, names) -> Optional[tuple[np.ndarray, str]]:
+    """MNE's own layout of this MEG system: box centres for ``names`` and
+    the layout's name, or None (EEG, or a system MNE has no layout for)."""
+    import mne
+
+    if kind not in ("mag", "grad"):
+        return None
+    try:
+        # Bad channels too: the map marks them, it does not hide them.
+        layout = mne.channels.find_layout(info, ch_type=kind, exclude=[])
+    except Exception:  # noqa: BLE001 - no layout for this system
+        return None
+    if layout is None:
+        return None
+    position = {n: p for n, p in zip(layout.names, layout.pos)}
+    norm = {n.replace(" ", ""): p for n, p in position.items()}
+    rows = [position.get(n, norm.get(n.replace(" ", ""))) for n in names]
+    if not all(r is not None for r in rows):
+        return None
+    box = np.asarray(rows, dtype=float)
+    return box[:, :2] + box[:, 2:4] / 2, f"MNE layout {layout.kind}"
+
+
+def _unit_radius(xy: np.ndarray) -> np.ndarray:
+    """Positions centred, the outermost at radius 1 (a layout with no head)."""
+    centred = xy - (xy.min(axis=0) + xy.max(axis=0)) / 2
+    radius = float(np.max(np.linalg.norm(centred, axis=1))) or 1.0
+    return centred / radius
 
 
 #: The outermost projected sensor sits at most here (head circle 1).
@@ -301,11 +370,12 @@ def _fit_in_head(xy: np.ndarray) -> np.ndarray:
     return centred / radius * 0.9
 
 
-def _project(positions) -> np.ndarray:
-    """Azimuthal equidistant projection about the centre of the positions'
-    sphere (the vertex at the origin of the map), radius 1 at the equator."""
+def _project(positions, centre=None) -> np.ndarray:
+    """Azimuthal equidistant projection about ``centre`` (default: the centre
+    of the positions' own sphere), the vertex at the origin of the map,
+    radius 1 at the equator (MNE's topomap projection)."""
     p = np.asarray(positions, dtype=float)
-    centre = _sphere_centre(p)
+    centre = _sphere_centre(p) if centre is None else np.asarray(centre, dtype=float)
     v = p - centre
     r = np.linalg.norm(v, axis=1)
     r[r == 0] = 1.0
@@ -355,5 +425,6 @@ def head_distances(geometry: SensorGeometry, kind: str = "mag") -> Optional[Head
         mean_m=float(distances.mean()), below_helmet_top_m=below)
 
 
-__all__ = ["KINDS", "MIN_HEAD_POINTS", "HeadDistances", "Layout2D", "Sensor", "SensorGeometry", "head_distances",
+__all__ = ["DEFAULT_HEAD_CENTRE", "KINDS", "MIN_HEAD_POINTS", "OUTLINES", "HeadDistances",
+           "Layout2D", "Sensor", "SensorGeometry", "head_centre", "head_distances",
            "head_outline", "layout_2d", "sensor_geometry"]

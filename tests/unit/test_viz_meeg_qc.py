@@ -566,7 +566,7 @@ class TestEmptyRoom:
         assert room["median_db"]["mag"] == pytest.approx(10.0, abs=1.5), \
             "signal nine times the noise's power: 10 dB"
         assert all(c["snr_db"] == pytest.approx(10.0, abs=2.5) for c in r["channels"])
-        assert "SNR over the empty room MEG mag 10\u00a0dB" in r["summary"]
+        assert "SNR against the empty room MEG mag 10\u00a0dB" in r["summary"]
 
     def test_a_room_at_another_sampling_rate(self, tmp_path):
         """Power DENSITY: white noise of the same density at half the rate
