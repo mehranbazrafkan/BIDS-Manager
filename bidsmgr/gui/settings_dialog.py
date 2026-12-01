@@ -1809,10 +1809,10 @@ class SettingsDialog(QDialog):
         self._ai_api_base.setPlaceholderText("https://api.openai.com/v1")
         self._ai_api_base.setToolTip(
             "The root URL of the OpenAI-compatible API, normally ending "
-            "in /v1.\n\n"
-            "For a local Ollama server this is usually "
-            "http://127.0.0.1:11434/v1; for LM Studio it is usually "
-            "http://127.0.0.1:1234/v1."
+            "in /v1; a trailing slash is fine.\n\n"
+            "Academic Cloud (GWDG): https://chat-ai.academiccloud.de/v1\n"
+            "Ollama: http://127.0.0.1:11434/v1\n"
+            "LM Studio: http://127.0.0.1:1234/v1"
         )
         api_form.addRow("Base URL:", self._ai_api_base)
         self._ai_api_key = QLineEdit()
