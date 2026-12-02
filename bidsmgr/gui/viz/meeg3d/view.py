@@ -663,18 +663,15 @@ class MeegView3D(QOpenGLWidget):
         return prog
 
     def item_colours(self) -> np.ndarray:
-        """One RGBA per ``scene.items``: as set, bad sensors in the error
-        colour."""
+        """One RGBA per ``scene.items``: as set (a bad sensor keeps its
+        value's colour: it is crossed over the render, as on the map, so
+        the cross never hides a value)."""
         scene, theme = self.scene, self.ctx.theme
         names = scene.items
         n = len(names)
         colours = self.colours if len(self.colours) == n else \
             np.tile(np.array(_rgba(theme.plot_foreground, 0.9), np.float32), (n, 1))
         colours = np.array(colours, dtype=np.float32)
-        bad = np.array(_rgba(theme.token("error", "#f85149")), np.float32)
-        for k, name in enumerate(names):
-            if any(part in self.bad for part in name.split("/")):
-                colours[k] = bad
         if self._hover is not None and 0 <= self._hover < n:
             colours[self._hover] = np.array(_rgba(theme.accent), np.float32)
         return colours
@@ -1069,6 +1066,8 @@ class MeegView3D(QOpenGLWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.render_width(), self.height()
+        if self.show["sensors"] and self.bad:
+            self._paint_bad(p, view, proj, w, h)
         if self.show["names"] and self.show["sensors"] and len(self.labels) == len(scene.items):
             self._paint_names(p, view, proj, w, h)
         p.setFont(fonts.font(fonts.SMALL_PX, bold=True))
@@ -1112,6 +1111,60 @@ class MeegView3D(QOpenGLWidget):
             self.overlay(p, self.width(), h)
         p.end()
 
+    def bad_items(self) -> list[int]:
+        """The indices of ``scene.items`` marked bad."""
+        return [k for k, name in enumerate(self.scene.items)
+                if any(part in self.bad for part in name.split("/"))]
+
+    def _paint_bad(self, p: QPainter, view, proj, w: int, h: int) -> None:
+        """A cross over each bad sensor facing the camera, along its coil's
+        diagonals (a sphere: its size on screen), drawn as the map draws
+        it: the value's colour stays readable under it."""
+        from ..panels.sensor_canvas import paint_cross
+
+        scene = self.scene
+        bad = self.bad_items()
+        if not bad:
+            return
+        facing = self.facing_items(view)
+        spheres = len(scene.sensors.names)
+        positions = scene.item_positions
+        right = np.linalg.inv(view)[:3, 0]
+        radius = scene.sensors.radius * self.sensor_scale
+        width = max(1.5, fonts.px(16) / 10.0)
+        for k in bad:
+            if not facing[k]:
+                continue
+            centre = positions[k]
+            if k < spheres:
+                pts = np.vstack([centre, centre + right * radius * 1.3])
+                px, _d = project(pts, view, proj, w, h)
+                r = float(np.hypot(*(px[1] - px[0])))
+                c = QPointF(float(px[0, 0]), float(px[0, 1]))
+                paint_cross(p, QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r),
+                            self.ctx.theme, width)
+                continue
+            t = k - spheres
+            u, v = scene.tiles.u[t] * self.sensor_scale, scene.tiles.v[t] * self.sensor_scale
+            # A square in the coil's plane, as wide as its longer side: on a
+            # gradiometer's thin bar the bar's own diagonals made a spike.
+            half = 0.8 * max(np.linalg.norm(u), np.linalg.norm(v))
+            u = u / max(np.linalg.norm(u), 1e-12) * half
+            v = v / max(np.linalg.norm(v), 1e-12) * half
+            corners = np.vstack([centre - u - v, centre + u + v, centre - u + v, centre + u - v])
+            px, _d = project(corners, view, proj, w, h)
+            halo = QPen(QColor(0, 0, 0, 170))
+            halo.setWidthF(width + 2.0)
+            halo.setCapStyle(Qt.PenCapStyle.RoundCap)
+            ink = QPen(QColor(*parse_colour(self.ctx.theme.token("error", "#f85149"))))
+            ink.setWidthF(width)
+            ink.setCapStyle(Qt.PenCapStyle.RoundCap)
+            for pen in (halo, ink):
+                p.setPen(pen)
+                p.drawLine(QPointF(*px[0]), QPointF(*px[1]))
+                p.drawLine(QPointF(*px[2]), QPointF(*px[3]))
+        p.setPen(Qt.PenStyle.NoPen)
+
     def _paint_names(self, p: QPainter, view, proj, w: int, h: int) -> None:
         """Each facing sensor's label beside it, nearest first, skipping one
         that would overlap a label already drawn."""
@@ -1120,9 +1173,10 @@ class MeegView3D(QOpenGLWidget):
         metrics = p.fontMetrics()
         px, depth = project(scene.item_positions, view, proj, w, h)
         facing = self.facing_items(view)
-        # Only the mapped type's names: the other type's would double them.
+        # Only the mapped type's names (the other type's would double them);
+        # both MEG types: every coil, whose labels name each location once.
         mapped = np.array([True] * len(scene.sensors.names)
-                          + [k == scene.kind for k in scene.tiles.kinds], dtype=bool)
+                          + [scene.kind in (k, "meg") for k in scene.tiles.kinds], dtype=bool)
         order = np.argsort(depth)
         taken: list[QRectF] = []
         ink = QColor(*parse_colour(theme.plot_foreground))

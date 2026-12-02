@@ -34,7 +34,7 @@ VOLUME_LOOK_KEYS = ("display", "render", "clips")
 #: The trace options a signal viewer keeps for the next recording.
 TRACE_KEYS = ("ch_type", "count", "scale", "width", "normalize", "page_scale", "remove_dc",
               "clip", "butterfly", "events", "event_source", "hp", "lp", "notch", "quality",
-              "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "qc_beside",
+              "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "dock", "folded",
               "sensors", "sensors_type", "sensors_value", "sensor_view")
 #: The spectrum options kept for the next file (never its phase: that is
 #: the file's).
@@ -92,6 +92,11 @@ def restore_traces(opening: Mapping[str, Any], remembered: Optional[Mapping[str,
             state[key] = remembered[key]
     if "sensor_view" in remembered:
         state["sensor_view"] = _sensor_view(remembered["sensor_view"])
+    if "dock" in remembered:
+        state["dock"] = _dock(remembered["dock"])
+    if not isinstance(state.get("folded"), list) or not all(
+            f in ("qc", "sensors") for f in state.get("folded") or []):
+        state["folded"] = []
     if not qc_on_open:
         state["quality"] = opening.get("quality", False)
     duration = float(getattr(src, "duration", 0.0) or 0.0)
@@ -119,6 +124,19 @@ def restore_traces(opening: Mapping[str, Any], remembered: Optional[Mapping[str,
         return TracesState.model_validate(state).model_dump()
     except ValueError:
         return dict(opening)
+
+
+def _dock(remembered) -> dict:
+    """The remembered arrangement of the panels, normalised; the default
+    when it cannot be read (never the rest of the preferences with it)."""
+    from . import dock
+    from .scene import DockNode
+
+    try:
+        tree = DockNode.model_validate(remembered)
+    except ValueError:
+        tree = None
+    return dock.normalise(tree).model_dump()
 
 
 def _sensor_view(remembered) -> dict:

@@ -272,3 +272,32 @@ def test_overlapping_boxes_are_moved_apart() -> None:
     np.testing.assert_allclose(out[5], xy[5]), "a box clear of the others does not move"
     apart = np.array([[0.0, 0.0], [0.2, 0.0], [0.0, 0.2]])
     np.testing.assert_allclose(separate(apart, side), apart)
+
+
+def test_region_zones_tile_the_map() -> None:
+    """Round 4, request 4: brain regions as zones. Each location's Voronoi
+    cell, clipped to the hull: the cells tile the hull, each location in its
+    own, and a region's zone is its locations' cells."""
+    from bidsmgr.viz.compute.topomap import clip_convex, hull, region_zones, zone_cells
+
+    rng = np.random.default_rng(4)
+    points = rng.uniform(-1.0, 1.0, (60, 2))
+    clip = hull(points, margin=0.15)
+
+    def area(poly) -> float:
+        x, y = poly[:, 0], poly[:, 1]
+        return 0.5 * abs(float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
+
+    cells = zone_cells(points, clip)
+    assert len(cells) == len(points)
+    assert sum(area(c) for c in cells) == pytest.approx(area(clip), rel=1e-9)
+    assert all(inside_polygon(p[None], c)[0] for p, c in zip(points, cells))
+    keys = [("left", "frontal") if x < 0 else ("right", "frontal") for x, _y in points]
+    keys[0] = None
+    zones = region_zones(points, keys, clip)
+    assert set(zones) == {("left", "frontal"), ("right", "frontal")}
+    assert sum(len(v) for v in zones.values()) == len(points) - 1, "None is in no zone"
+    square = np.array([[0, 0], [2, 0], [2, 2], [0, 2]], float)
+    cut = clip_convex(square, np.array([[1, -1], [3, -1], [3, 3], [1, 3]], float))
+    assert area(cut) == pytest.approx(2.0)
+    assert not len(clip_convex(square, square + 5.0)), "apart: nothing"

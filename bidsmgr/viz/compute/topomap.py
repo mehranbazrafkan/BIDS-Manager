@@ -508,6 +508,79 @@ def region_title(side: str, lobe: str) -> str:
     return lobe.capitalize() if side == "midline" else f"{side.capitalize()} {lobe}"
 
 
+def _ccw(polygon: np.ndarray) -> np.ndarray:
+    """``polygon`` with its vertices counter-clockwise."""
+    x, y = polygon[:, 0], polygon[:, 1]
+    area = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    return polygon if area >= 0 else polygon[::-1]
+
+
+def clip_convex(subject, clip) -> np.ndarray:
+    """The part of the convex polygon ``subject`` inside the convex polygon
+    ``clip`` (Sutherland-Hodgman): (k, 2), empty when they do not meet."""
+    out = _ccw(np.asarray(subject, dtype=float).reshape(-1, 2))
+    edges = _ccw(np.asarray(clip, dtype=float).reshape(-1, 2))
+    for a, b in zip(edges, np.roll(edges, -1, axis=0)):
+        if not len(out):
+            break
+        edge = b - a
+        side = edge[0] * (out[:, 1] - a[1]) - edge[1] * (out[:, 0] - a[0])
+        kept = []
+        for k in range(len(out)):
+            p, q = out[k], out[(k + 1) % len(out)]
+            sp, sq = side[k], side[(k + 1) % len(out)]
+            if sp >= 0:
+                kept.append(p)
+            if (sp >= 0) != (sq >= 0):
+                t = sp / (sp - sq)
+                kept.append(p + t * (q - p))
+        out = np.asarray(kept, dtype=float).reshape(-1, 2)
+    return out
+
+
+def zone_cells(points, clip) -> list[np.ndarray]:
+    """Each point's Voronoi cell (where the plane is nearer to it than to
+    any other point), clipped to the convex polygon ``clip``: one polygon
+    per point, empty where its cell misses the clip. A ring of far points
+    closes the outer cells."""
+    from scipy.spatial import Voronoi
+
+    p = np.asarray(points, dtype=float).reshape(-1, 2)
+    if not len(p):
+        return []
+    clip = np.asarray(clip, dtype=float).reshape(-1, 2)
+    centre = p.mean(axis=0)
+    reach = 10.0 * (float(np.max(np.linalg.norm(np.vstack([p, clip]) - centre, axis=1)))
+                    + 1.0)
+    angles = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
+    far = centre + reach * np.column_stack([np.cos(angles), np.sin(angles)])
+    vor = Voronoi(np.vstack([p, far]))
+    cells = []
+    for k in range(len(p)):
+        region = vor.regions[vor.point_region[k]]
+        if not region or -1 in region:
+            cells.append(np.zeros((0, 2)))
+            continue
+        poly = vor.vertices[region]
+        # Ordered around the cell (a cell is convex): Qhull's order is not
+        # promised.
+        middle = poly.mean(axis=0)
+        poly = poly[np.argsort(np.arctan2(poly[:, 1] - middle[1], poly[:, 0] - middle[0]))]
+        cells.append(clip_convex(poly, clip))
+    return cells
+
+
+def region_zones(points, keys, clip) -> dict:
+    """The map divided by region: for each key (a region, ``(side, lobe)``)
+    the clipped Voronoi cells of its points (``keys`` per point; None
+    belongs to no zone). Together the zones tile ``clip``."""
+    out: dict = {}
+    for cell, key in zip(zone_cells(points, clip), keys):
+        if key is not None and len(cell) >= 3:
+            out.setdefault(key, []).append(cell)
+    return out
+
+
 def contour_segments(image, levels) -> list[np.ndarray]:
     """Contour lines of ``image`` (NaN outside the map) at each of
     ``levels``: per level a ``(k, 4)`` array of segments ``u0, v0, u1, v1``
@@ -588,4 +661,5 @@ __all__ = ["BOX_SHARE", "BY_KEY", "Box", "EXTENT", "GRID", "GROUPS", "LOBES", "H
            "Measure", "SIGNAL", "SIGNAL_UNIT", "TopoGrid", "boundary_for", "build_grid",
            "circle", "combine_pairs", "compact_names", "contour_segments", "gradiometer_pairs",
            "box_layout", "brain_regions", "hull", "inside_polygon", "measure_values",
-           "region_title", "separate", "symmetric_range", "value_range"]
+           "clip_convex", "region_title", "region_zones", "separate", "symmetric_range",
+           "value_range", "zone_cells"]

@@ -35,13 +35,13 @@ from typing import Optional
 import numpy as np
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QPainter
-from PyQt6.QtWidgets import QComboBox, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ....viz.compute import colormaps, topomap
 from ....viz.theme import parse_colour
 from .. import fonts
 from ..bridge import connect_while_alive
-from ..menus import popup_menu, submenu
+from ..menus import keep_open, popup_menu, submenu
 from .panel_header import PanelHeader, corner_button
 from .sensor_canvas import (
     Scale, TopomapCanvas, _qcolor, bar_width, make_scale, paint_colour_bar, swatch_icon,
@@ -231,6 +231,54 @@ def page_signal(src, indices: list[int], t0: float, t1: float, spec):
     return {"times": np.asarray(seg.times, dtype=float), "data": data}
 
 
+class BusyNote(QWidget):
+    """A spinner and its words on a rounded halo, over a corner of a view
+    (the 3-D view's, while the T1w is read or its brain found):
+    GUI_LOOK_AND_FEEL 4.14, something being computed shows where it will
+    appear."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        from ...widgets.spinner import BusySpinner
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(fonts.px(8), fonts.px(3), fonts.px(10), fonts.px(3))
+        self.spinner = BusySpinner(self)
+        row.addWidget(self.spinner)
+        self.text = ""
+        self.setVisible(False)
+
+    def set_text(self, text: str) -> None:
+        if text == self.text:
+            return
+        self.text = text
+        if text:
+            self.spinner.set_busy(True, message=text)
+            metrics = self.spinner._message.fontMetrics()      # the words' own font
+            margins = self.layout().contentsMargins()
+            width = (margins.left() + margins.right() + 44 + 8
+                     + metrics.horizontalAdvance(text) + fonts.px(6))
+            self.setFixedSize(width, max(fonts.px(26), metrics.height() + fonts.px(10)))
+            self.setVisible(True)
+            self.raise_()
+        else:
+            self.spinner.set_busy(False)
+            self.setVisible(False)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        from ..bridge import ThemeHub
+
+        theme = ThemeHub.instance().theme
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(_qcolor(theme.token("border", theme.dim), 200))
+        p.setBrush(_qcolor(theme.plot_background, 230))
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.drawRoundedRect(r, r.height() / 2.0, r.height() / 2.0)
+        p.end()
+
+
 class SensorMapPanel(QWidget):
     """The header and the map (and/or the 3-D view), beside the traces."""
 
@@ -247,6 +295,7 @@ class SensorMapPanel(QWidget):
         title = QLabel("Sensors")
         title.setObjectName("viewer-meta-section")
         header.controls.addWidget(title)
+        self.title = title
         self.type_combo = QComboBox()
         self.type_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.type_combo.setToolTip("The channel type shown: each type on its own, as QC "
@@ -271,6 +320,8 @@ class SensorMapPanel(QWidget):
         self.display_menu = popup_menu(self.display_button)
         self.display_menu.setToolTipsVisible(True)
         self.display_menu.aboutToShow.connect(self._fill_display_menu)
+        keep_open(self.display_menu, after=self._resync_display)
+        self._display_syncs: list = []
         self.display_button.setMenu(self.display_menu)
         self.canvas = TopomapCanvas(self.ctx)
         self.canvas.clicked.connect(self._sensor_clicked)
@@ -280,6 +331,7 @@ class SensorMapPanel(QWidget):
         self.split = Splitter(Qt.Orientation.Vertical)
         self.split.setChildrenCollapsible(False)
         self.split.addWidget(self.canvas)
+        self.split.splitterMoved.connect(lambda *_a: self._place_busy())
         # The 3-D view, where a GPU can draw it: created now, with the
         # viewer (a GL widget added to a shown window makes Qt rebuild the
         # native window on Windows and Linux), drawn only when shown.
@@ -298,17 +350,8 @@ class SensorMapPanel(QWidget):
             self.layout_button = header.add_corner(corner_button(
                 "layout_3d", "The 2-D map, the 3-D view (the sensors around the head: drag "
                 "to turn, wheel to zoom, double-click to reset), or both"))
-            layout_menu = popup_menu(self.layout_button)
-            layout_menu.setToolTipsVisible(True)
-            self._layout_actions = {}
-            for key, text, tip in (("map", "2-D map", "The topographic map"),
-                                   ("3d", "3-D view", "The sensors around the head"),
-                                   ("both", "Map above the 3-D view", "Both at once")):
-                act = layout_menu.addAction(text, lambda k=key: self._set_view(layout=k))
-                act.setCheckable(True)
-                act.setToolTip(tip)
-                self._layout_actions[key] = act
-            self.layout_button.setMenu(layout_menu)
+            self.layout_button.setMenu(self._build_layout_menu())
+        self.busy = BusyNote(self)
         self.close_button = header.add_corner(corner_button(
             "close", "Hide the sensor map (M)"))
         self.close_button.clicked.connect(lambda: self.ctx.run("traces.sensors", value=False))
@@ -325,6 +368,8 @@ class SensorMapPanel(QWidget):
         self._wanted_key = None
         self._generation = 0
         self._split_shape = None
+        self._fit_key = None
+        self._layout_syncs = getattr(self, "_layout_syncs", [])
         #: The participant's T1w, once a coregistration is recorded:
         #: ``{"key": path or None, "state": found|reading|ready|none,
         #: "how": landmarks|space, "space": head-to-T1w transform or None,
@@ -337,6 +382,46 @@ class SensorMapPanel(QWidget):
         # A theme change recolours both views: the "theme" colour map's
         # middle is the theme's card colour, the head points its dim colour.
         connect_while_alive(self.ctx.theme_hub.changed, self, lambda w, _t: w._retheme())
+
+    def _build_layout_menu(self):
+        """The 2-D map, the 3-D view or both, and how both are arranged;
+        it stays open while they are tried."""
+        from ...combo_popup import menu_section
+
+        menu = popup_menu(self.layout_button)
+        menu.setToolTipsVisible(True)
+        self._layout_syncs: list = []
+
+        def item(text: str, tip: str, on, slot, enabled=lambda: True) -> None:
+            act = menu.addAction(text, slot)
+            act.setCheckable(True)
+            act.setToolTip(tip)
+
+            def sync() -> None:
+                act.setChecked(bool(on()))
+                act.setEnabled(bool(enabled()))
+
+            self._layout_syncs.append(sync)
+
+        menu_section(menu, "Show")
+        for key, text, tip in (("map", "2-D map", "The topographic map"),
+                               ("3d", "3-D view", "The sensors around the head"),
+                               ("both", "Both", "The map and the 3-D view at once")):
+            item(text, tip, lambda k=key: self.view.layout == k,
+                 lambda k=key: self._set_view(layout=k))
+        menu_section(menu, "Both, arranged")
+        for key, text, tip in (
+                ("auto", "As the panel's shape suits",
+                 "Side by side when the panel is clearly wider than tall, else the map above "
+                 "the 3-D view: follows the panel wherever it is docked"),
+                ("stacked", "Map above the 3-D view", "Always above each other"),
+                ("side", "Side by side", "Always side by side, the map on the left")):
+            item(text, tip, lambda k=key: self.view.arrange == k,
+                 lambda k=key: self._set_view(arrange=k),
+                 enabled=lambda: self.view.layout == "both")
+        keep_open(menu, after=lambda: [sync() for sync in self._layout_syncs])
+        menu.aboutToShow.connect(lambda: [sync() for sync in self._layout_syncs])
+        return menu
 
     def _retheme(self) -> None:
         self.canvas.refresh_theme()
@@ -385,12 +470,21 @@ class SensorMapPanel(QWidget):
         """The channel types a choice shows."""
         return ("mag", "grad") if kind == BOTH else (kind,)
 
-    def boxes_on(self, kind: str) -> bool:
-        """Whether the map shows boxes (else a field)."""
-        if kind == BOTH:
-            return True
+    def style_2d(self, kind: Optional[str]) -> str:
+        """How the map shows ``kind``: ``boxes`` (asked for: by default with
+        no head), else ``dots`` for both MEG types (a field cannot mix two
+        units: each channel a dot in its own value's colour), else
+        ``field``."""
         view = self.view
-        return bool(view.boxes_bare if view.outline == "none" else view.boxes_head)
+        if view.boxes_bare if view.outline == "none" else view.boxes_head:
+            return "boxes"
+        return "dots" if kind == BOTH else "field"
+
+    def _toggle_boxes(self) -> None:
+        """Boxes on or off for the outline shown now (read when clicked: the
+        display menu stays open while the outline changes)."""
+        field = "boxes_bare" if self.view.outline == "none" else "boxes_head"
+        self._set_view(**{field: not getattr(self.view, field)})
 
     # -- the header ----------------------------------------------------------
 
@@ -456,70 +550,112 @@ class SensorMapPanel(QWidget):
             note = menu.addAction("Run QC (Q) to map its measures")
             note.setEnabled(False)
 
-    def _check(self, menu, text: str, on: bool, slot, tip: str = "", enabled: bool = True):
+    def _check(self, menu, text: str, on, slot, tip: str = "", enabled=True):
+        """A checkable item whose tick (``on``) and availability
+        (``enabled``) are read from the view, now and again after every
+        click while the menu stays open (callables; a plain value is
+        fixed)."""
         act = menu.addAction(text, slot)
         act.setCheckable(True)
-        act.setChecked(bool(on))
-        act.setEnabled(enabled)
         if tip:
             act.setToolTip(tip)
+        on_fn = on if callable(on) else (lambda v=bool(on): v)
+        enabled_fn = enabled if callable(enabled) else (lambda v=bool(enabled): v)
+
+        def sync() -> None:
+            act.setChecked(bool(on_fn()))
+            act.setEnabled(bool(enabled_fn()))
+
+        sync()
+        self._display_syncs.append(sync)
         return act
+
+    def _sub(self, menu, title: str, enabled=None):
+        """A rounded submenu that stays open too; ``enabled`` (callable)
+        follows the view."""
+        sub = submenu(menu, title)
+        sub.setToolTipsVisible(True)
+        keep_open(sub, after=self._resync_display)
+        if enabled is not None:
+            def sync() -> None:
+                sub.menuAction().setEnabled(bool(enabled()))
+
+            sync()
+            self._display_syncs.append(sync)
+        return sub
+
+    def _resync_display(self) -> None:
+        """The open display menu's ticks and enabled items, as the view is
+        now (it stays open while several are chosen)."""
+        for sync in list(self._display_syncs):
+            try:
+                sync()
+            except RuntimeError:     # an item of a menu since rebuilt
+                pass
 
     def _fill_display_menu(self) -> None:
         """How the map places the sensors, boxes, regions, names, contours,
         the colour map; then the 3-D view's style, parts, look and where it
-        looks from; then the participant's MRI."""
+        looks from; then the participant's MRI. Every item is read from the
+        view when clicked and ticked from it after, so the menu stays open
+        while several are chosen (GUI_LOOK_AND_FEEL 4.50)."""
         from ...combo_popup import menu_section
 
-        menu, view = self.display_menu, self.view
+        menu = self.display_menu
         menu.clear()
+        self._display_syncs = []
         kind = self.kind()
         both = kind == BOTH
-        boxes = kind is not None and self.boxes_on(kind)
+        style = lambda: self.style_2d(self.kind())  # noqa: E731 - read when synced
         menu_section(menu, "2-D map")
         for key, text, tip in OUTLINE_TITLES:
-            self._check(menu, text, view.outline == key,
+            self._check(menu, text, lambda k=key: self.view.outline == k,
                         lambda k=key: self._set_view(outline=k), tip)
-        field = "boxes_bare" if view.outline == "none" else "boxes_head"
-        self._check(menu, "Sensors as boxes", boxes,
-                    lambda f=field: self._set_view(**{f: not getattr(self.view, f)}),
-                    "Both MEG types are always shown as boxes: one field cannot mix two "
-                    "units." if both else
+        self._check(menu, "Sensors as boxes", lambda: style() == "boxes", self._toggle_boxes,
                     "Each sensor location a box, one cell per channel, each its own value "
-                    "(on by default with no head)", enabled=not both)
-        self._check(menu, "Brain regions", view.regions,
+                    "(on by default with no head). Off: " + (
+                        "each channel a dot in its own value's colour (both MEG types cannot "
+                        "share one field)" if both else "the values spread over the head"))
+        self._check(menu, "Brain regions", lambda: self.view.regions,
                     lambda: self._set_view(regions=not self.view.regions),
-                    "The boxes edged by brain region (frontal, central, temporal, parietal, "
-                    "occipital): Neuromag by MNE's Vectorview selections, CTF by its "
-                    "channel names, EEG by the 10-20 names, else by position",
-                    enabled=boxes)
-        self._check(menu, "Contour lines", view.contours,
+                    "The map divided into brain regions (frontal, central, temporal, "
+                    "parietal, occipital), each a translucent zone in its colour: Neuromag "
+                    "by MNE's Vectorview selections, CTF by its channel names, EEG by the "
+                    "10-20 names, else by position",
+                    enabled=lambda: style() != "field")
+        self._check(menu, "Contour lines", lambda: self.view.contours,
                     lambda: self._set_view(contours=not self.view.contours),
-                    enabled=not boxes)
+                    enabled=lambda: style() == "field")
         menu_section(menu, "Map and 3-D")
-        self._check(menu, "Channel names", view.names,
+        self._check(menu, "Channel names", lambda: self.view.names,
                     lambda: self._set_view(names=not self.view.names),
-                    "Each sensor's channel name (the shared prefix left out; where names "
-                    "would not fit or overlap some are left out, all are in the tooltips)")
-        colours = submenu(menu, "Colour map")
-        colours.setToolTipsVisible(True)
+                    "Each sensor's channel name (the shared prefix left out). Where a name "
+                    "does not fit its sensor, its location is named instead and the map's "
+                    "corner says how many: zoom in (wheel) to read them all; every name is "
+                    "in the tooltips")
+        colours = self._sub(menu, "Colour map")
         background = self.ctx.theme.plot_background
         for key, text in colormaps.SENSOR_MAPS:
             act = colours.addAction(swatch_icon(key, background), text,
                                     lambda k=key: self._set_view(colormap=k))
             act.setCheckable(True)
-            act.setChecked(view.colormap == key)
-            if view.colormap == key:
+
+            def sync(a=act, k=key) -> None:
                 # With an icon the style draws no tick: the current map is
                 # also in bold, so it reads as chosen.
-                bold = act.font()
-                bold.setBold(True)
-                act.setFont(bold)
+                on = self.view.colormap == k
+                a.setChecked(on)
+                bold = a.font()
+                bold.setBold(on)
+                a.setFont(bold)
+
+            sync()
+            self._display_syncs.append(sync)
         colours.addSeparator()
-        self._check(colours, "Reverse", view.reverse,
+        self._check(colours, "Reverse", lambda: self.view.reverse,
                     lambda: self._set_view(reverse=not self.view.reverse))
         if self.view3d is not None:
-            self._fill_3d_menu(menu, kind, boxes)
+            self._fill_3d_menu(menu, kind, style)
         if self.can_coregister():
             menu_section(menu, "Participant's MRI")
             if self.view3d is not None and self._mri_lookup() is not None:
@@ -527,63 +663,63 @@ class SensorMapPanel(QWidget):
             act = menu.addAction("Coregister with the T1w...", self.coregister)
             act.setToolTip("Fit the digitised fiducials and head points to the participant's "
                            "T1w, and save the fit as BIDS records it")
+        # The menu stays open while options are ticked: said, and closed here
+        # (or by a click outside, Esc, or the eye again).
+        menu.addSeparator()
+        done = menu.addAction("Done", menu.close)
+        done.setToolTip("Close this menu. It stays open while options are ticked, so several "
+                        "can be chosen in one visit; a click outside or Esc closes it too")
 
-    def _fill_3d_menu(self, menu, kind: Optional[str], boxes: bool) -> None:
+    def _fill_3d_menu(self, menu, kind: Optional[str], style) -> None:
         from ...combo_popup import menu_section
 
-        view = self.view
         menu_section(menu, "3-D view")
         scene = self._scene_now()
         meg = kind in ("mag", "grad", BOTH)
-        style = submenu(menu, "Coil style")
-        style.setToolTipsVisible(True)
+        coils = self._sub(menu, "Coil style")
         for key, text, tip in STYLE_TITLES:
-            self._check(style, text, view.style == key,
+            self._check(coils, text, lambda k=key: self.view.style == k,
                         lambda k=key: self._set_view(style=k), tip, enabled=meg)
-        shown = submenu(menu, "Show")
-        shown.setToolTipsVisible(True)
+        shown = self._sub(menu, "Show")
         for key, text, tip in SHOW_TITLES:
             if key == "helmet" and (scene is None or scene.helmet is None):
                 continue
             if key == "head" and (scene is None or scene.head is None):
                 continue
-            self._check(shown, text, getattr(view, key),
+            self._check(shown, text, lambda k=key: getattr(self.view, k),
                         lambda k=key: self._set_view(**{k: not getattr(self.view, k)}), tip)
         surface = "head" if kind == "eeg" else "helmet"
-        self._check(menu, f"Values on the {surface}", view.field,
+        self._check(menu, f"Values on the {surface}", lambda: self.view.field,
                     lambda: self._set_view(field=not self.view.field),
-                    "Boxes show each channel's own value: the field over the surface is "
-                    "for one type's map." if boxes else
-                    f"Paint the mapped values over the {surface} between the sensors, as "
-                    "the map spreads them", enabled=not boxes)
-        self._check(menu, "No transparency", view.opaque,
+                    f"Paint the mapped values over the {surface} between the sensors, as the "
+                    "map spreads them (for one type's field: boxes and dots show each "
+                    "channel's own value)", enabled=lambda: style() == "field")
+        self._check(menu, "No transparency", lambda: self.view.opaque,
                     lambda: self._set_view(opaque=not self.view.opaque),
                     "The helmet drawn solid: what is behind it is hidden, so the view cannot "
                     "flip in depth while it turns")
-        look = submenu(menu, "Look from")
+        look = self._sub(menu, "Look from")
         for key, text in (("front", "Front"), ("left", "Left"), ("right", "Right"),
                           ("back", "Back"), ("top", "Top")):
-            look.addAction(text, lambda k=key: self.view3d.view_preset(k))
+            act = look.addAction(text, lambda k=key: self.view3d.view_preset(k))
+            act.setProperty("keep_open", True)
 
     def _fill_mri_menu(self, menu) -> None:
         """The T1w's display: off, skin, brain or slices, and a cut."""
-        view = self.view
         why = _brain_unavailable()
         for key, text, tip in MRI_TITLES:
             enabled = True
             if key == "brain" and why:
                 enabled = False
                 tip = f"{tip} Not available here: {why}."
-            self._check(menu, text, view.mri == key,
+            self._check(menu, text, lambda k=key: self.view.mri == k,
                         lambda k=key: self._set_view(mri=k), tip, enabled=enabled)
-        cut = submenu(menu, "Cut away")
-        cut.setToolTipsVisible(True)
+        cut = self._sub(menu, "Cut away", enabled=lambda: self.view.mri in ("skin", "brain"))
         for key, text in CUT_TITLES:
-            self._check(cut, text, view.mri_cut == key,
+            self._check(cut, text, lambda k=key: self.view.mri_cut == k,
                         lambda k=key: self._set_view(mri_cut=k),
                         "Half of the T1w removed through the head's centre, to see inside "
-                        "it", enabled=view.mri in ("skin", "brain"))
-        cut.setEnabled(view.mri in ("skin", "brain"))
+                        "it", enabled=lambda: self.view.mri in ("skin", "brain"))
 
     def can_coregister(self) -> bool:
         """A recording placed in the head frame with its three fiducials."""
@@ -619,9 +755,17 @@ class SensorMapPanel(QWidget):
 
     # -- the map -------------------------------------------------------------
 
+    def both_side_by_side(self) -> bool:
+        """With both views shown, whether they sit side by side: as chosen,
+        or (automatic) when the panel is clearly wider than it is tall."""
+        arrange = self.view.arrange
+        if arrange != "auto":
+            return arrange == "side"
+        return self.split.width() > 1.3 * max(1, self.split.height())
+
     def _apply_layout(self) -> tuple[bool, bool]:
-        """The map, the 3-D view or both, as chosen and as possible: returns
-        which are shown."""
+        """The map, the 3-D view or both, as chosen and as possible, the two
+        above each other or side by side: returns which are shown."""
         layout = self.view.layout
         three_d_ok = bool(self.view3d is not None and not self.view3d.gl_error)
         want_map = layout in ("map", "both") or not three_d_ok
@@ -630,10 +774,18 @@ class SensorMapPanel(QWidget):
             self.canvas.setVisible(want_map)
         if self.view3d is not None and self.view3d.isHidden() == want_3d:
             self.view3d.setVisible(want_3d)
-        if want_map and want_3d and self._split_shape != "both":
-            half = max(1, self.split.height() // 2)
-            self.split.setSizes([half, half])
-        self._split_shape = "both" if (want_map and want_3d) else layout
+        shape = layout
+        if want_map and want_3d:
+            side = self.both_side_by_side()
+            shape = "side" if side else "stacked"
+            want = Qt.Orientation.Horizontal if side else Qt.Orientation.Vertical
+            if self.split.orientation() != want:
+                self.split.setOrientation(want)
+            if self._split_shape != shape:
+                total = self.split.width() if side else self.split.height()
+                half = max(1, total // 2)
+                self.split.setSizes([half, half])
+        self._split_shape = shape
         if self.layout_button is not None:
             shown = layout if three_d_ok else "map"
             icon = {"map": "sensor_map", "3d": "layout_3d", "both": "sensor_both"}[shown]
@@ -642,8 +794,8 @@ class SensorMapPanel(QWidget):
 
                 self.layout_button.setIcon(icons.icon(icon))
                 self.layout_button.setProperty("viz_icon", icon)
-            for key, act in self._layout_actions.items():
-                act.setChecked(key == shown)
+            for sync in self._layout_syncs:
+                sync()
         return want_map, want_3d
 
     def refresh(self) -> None:
@@ -664,6 +816,10 @@ class SensorMapPanel(QWidget):
             return
         layouts = self.layouts()
         entry = layouts.maps[kind]
+        if self._fit_key != (id(layouts), kind):
+            # Another recording, outline or type: the whole map again.
+            self._fit_key = (id(layouts), kind)
+            canvas.fit()
         self._fill_combos(kind)
         tr = self.ctx.scene.traces
         bads = set(tr.bads if tr.bads is not None else getattr(src, "bads", set()))
@@ -755,7 +911,8 @@ class SensorMapPanel(QWidget):
         assumed = " (positions assumed from the names)" if entry["assumed"] else ""
         label = type_title(kind) + assumed
         canvas._fmt = "{:.3g}"
-        if self.boxes_on(kind):
+        style = self.style_2d(kind)
+        if style != "field":
             scales = []
             for t in self.kinds_of(kind):
                 mine = [v for n, v in values.items() if self._layouts.kind_of.get(n) == t]
@@ -768,7 +925,8 @@ class SensorMapPanel(QWidget):
             outline = {} if self.view.outline == "none" else entry["outline"]
             canvas.set_boxes(self._layouts.boxes(kind), values, kinds, scales,
                              regions=regions, labels=self._layouts.cell_labels,
-                             outline=outline, caption=f"{label}: {words}, {how}")
+                             outline=outline, caption=f"{label}: {words}, {how}",
+                             style=style)
             return
         # A field: one value per location.
         location = []
@@ -820,7 +978,7 @@ class SensorMapPanel(QWidget):
         neutral."""
         canvas = self.canvas
         items = scene.items
-        if canvas.mode == "boxes":
+        if canvas.boxes:
             values = np.array([canvas.channel_values.get(n, np.nan) for n in items], float)
             scales = [canvas.scale_of(k) for k in scene.item_kinds]
         else:
@@ -844,6 +1002,7 @@ class SensorMapPanel(QWidget):
         """The 3-D view, when shown: the same sensors, coloured by the same
         values with the same colour map and scales."""
         if self.view3d is None or self.view3d.isHidden():
+            self.busy.set_text("")
             return
         scene = self._scene_now()
         view = self.view3d
@@ -884,6 +1043,7 @@ class SensorMapPanel(QWidget):
         view.set_colours(rgba)
         view.set_surface_colours(surface)
         self._sync_mri(src, scene)
+        self._sync_busy()
 
     def _mri_lookup(self) -> Optional[str]:
         """The coregistered T1w of this recording (its path), or None: its
@@ -943,6 +1103,27 @@ class SensorMapPanel(QWidget):
                         slice_point=mri["centre"])
         view.set_show(head=False)
 
+    def _sync_busy(self) -> None:
+        """The busy note over the 3-D view: the T1w being read, its brain
+        being found (up to a minute the first time), else nothing."""
+        mri, text = self._mri, ""
+        shown = self.view3d is not None and not self.view3d.isHidden() and self.isVisible()
+        if shown and self.view.mri != "off":
+            if mri.get("state") == "reading":
+                text = "Reading the T1w..."
+            elif self.view.mri == "brain" and mri.get("brain_state") == "reading":
+                text = "Finding the brain: up to a minute the first time..."
+        self.busy.set_text(text)
+        if text:
+            self._place_busy()
+
+    def _place_busy(self) -> None:
+        if self.view3d is None or not self.busy.isVisible():
+            return
+        at = self.view3d.mapTo(self, self.view3d.rect().topLeft())
+        self.busy.move(at.x() + fonts.px(8), at.y() + fonts.px(8))
+        self.busy.raise_()
+
     def _mri_ready(self, result) -> None:
         """The T1w read: placed in the head frame by the fit of the
         digitised fiducials to the T1w's recorded ones, or by the
@@ -963,18 +1144,30 @@ class SensorMapPanel(QWidget):
                          centre=centre, threshold=scalp.threshold)
 
     def _labels_3d(self, scene) -> list[str]:
-        """Each 3-D item's label, compact as the map's (once per scene)."""
+        """Each 3-D item's label, compact as the map's (once per scene).
+        Both MEG types: each location named once, by its number on its
+        magnetometer (three names on one spot would hide each other)."""
+        import os
+
         cache = self.__dict__.setdefault("_label_cache", {})
         if cache.get("scene") is not scene:
-            groups = [(n,) for n in scene.items]
-            cache.update(scene=scene,
-                         labels=topomap.compact_names(groups) if groups else [])
+            if scene.kind == BOTH and self._layouts is not None and BOTH in self._layouts.maps:
+                short = self._layouts.cell_labels
+                stems = {}
+                for group in self._layouts.maps[BOTH]["groups"]:
+                    texts = [short.get(n, n) for n in group]
+                    stems[group[-1]] = os.path.commonprefix(texts) or texts[-1]
+                labels = [stems.get(n, "") for n in scene.items]
+            else:
+                groups = [(n,) for n in scene.items]
+                labels = topomap.compact_names(groups) if groups else []
+            cache.update(scene=scene, labels=labels)
         return cache["labels"]
 
     def _describe_sensor(self, name: str) -> str:
         """A 3-D sensor's name and value, as the map says it."""
         canvas = self.canvas
-        if canvas.mode == "boxes":
+        if canvas.boxes:
             return canvas.describe_channel(name)
         for k, pair in enumerate(canvas.pairs):
             if name in pair:
@@ -1034,6 +1227,8 @@ class SensorMapPanel(QWidget):
     def _on_job_failed(self, tag: str, generation: int, message: str) -> None:
         if tag == "sensors.mri" and generation == self._mri_generation:
             self._mri["state"] = "none"
+            self._sync_busy()
+            self.presenter.viewer.status_message.emit(f"The T1w could not be read: {message}")
             return
         if tag == "sensors.brain" and generation == self._mri_generation:
             # Back to the skin, said in the status line; choosing the
@@ -1042,6 +1237,7 @@ class SensorMapPanel(QWidget):
             self.presenter.viewer.status_message.emit(f"The brain could not be shown: {message}")
             if self.view.mri == "brain":
                 self._set_view(mri="skin")
+            self._sync_busy()
             return
         if tag == "sensors" and generation == self._generation:
             self._wanted_key = None
@@ -1060,6 +1256,9 @@ class SensorMapPanel(QWidget):
         self.value_button.setMaximumWidth(cap)
         self._elide_value()
         super().resizeEvent(event)
+        if self.view.layout == "both" and self.view.arrange == "auto":
+            self._apply_layout()
+        self._place_busy()
 
     def _elide_value(self) -> None:
         """The value button's title, elided to the room it has (the whole

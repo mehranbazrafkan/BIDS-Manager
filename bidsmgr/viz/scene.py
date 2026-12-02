@@ -315,8 +315,11 @@ class SensorView(_Model):
     view or both; how the map places the sensors against the head; the one
     colour map every value uses; what the 3-D view shows."""
 
-    #: ``map`` (2-D), ``3d``, or ``both`` (the map above the 3-D view).
+    #: ``map`` (2-D), ``3d``, or ``both``.
     layout: Literal["map", "3d", "both"] = "map"
+    #: Both: ``auto`` (side by side when the panel is clearly wider than
+    #: tall, else the map above the 3-D view), ``stacked`` or ``side``.
+    arrange: Literal["auto", "stacked", "side"] = "auto"
     #: The 2-D map: sensors ``inside`` the head, ``around`` it as placed, or
     #: ``none`` (the system's layout, no head): ``viz.data.sensors.OUTLINES``.
     outline: Literal["inside", "around", "none"] = "inside"
@@ -329,12 +332,14 @@ class SensorView(_Model):
     reverse: bool = False
     #: The sensors as boxes (one cell per channel, each its own value)
     #: instead of a field interpolated between them: with no head (on by
-    #: default) and on a head (off by default). Both MEG types at once are
-    #: always boxes (one field cannot mix two units).
+    #: default) and on a head (off by default). Both MEG types at once
+    #: without boxes are dots, each its own value (one field cannot mix two
+    #: units).
     boxes_bare: bool = True
     boxes_head: bool = False
-    #: Boxes edged by brain region (frontal, central, temporal, parietal,
-    #: occipital), with a legend.
+    #: The map divided into brain regions (frontal, central, temporal,
+    #: parietal, occipital), each a translucent zone, with a legend (boxes
+    #: and dots).
     regions: bool = True
     #: 3-D: how MEG coils are drawn (``viz.meeg3d.STYLES``).
     style: Literal["tiles", "squares", "dots"] = "tiles"
@@ -362,6 +367,28 @@ class SensorView(_Model):
     mri: Literal["off", "skin", "brain", "slices"] = "skin"
     #: Half of the T1w cut away, to see inside it (skin and brain).
     mri_cut: Literal["none", "left", "right", "front", "top"] = "none"
+
+
+class DockNode(_Model):
+    """One part of the signal viewer's arrangement (``viz.dock``): a panel
+    (``panel``: ``traces``, ``qc``, ``sensors``), or a ``row`` (side by
+    side) or ``column`` (above each other) of parts, each with ``size``, its
+    share of its parent's length."""
+
+    panel: str = ""
+    split: Literal["", "row", "column"] = ""
+    items: list["DockNode"] = Field(default_factory=list)
+    size: float = 1.0
+
+
+def default_dock() -> DockNode:
+    """The sensor map down the whole right side, the QC plots under the
+    traces only (so they line up with the traces and nothing is cut under
+    the map): ``viz.dock.PRESETS``' first."""
+    return DockNode(split="row", items=[
+        DockNode(split="column", size=3.0, items=[DockNode(panel="traces", size=3.0),
+                                                  DockNode(panel="qc", size=2.0)]),
+        DockNode(panel="sensors", size=1.3)])
 
 
 #: Where the traces' events come from: chosen, or "auto" (the events table,
@@ -423,8 +450,11 @@ class TracesState(_Model):
     qc_order: list[str] = Field(default_factory=list)
     qc_hidden: list[str] = Field(default_factory=list)
     qc_scroll: bool = False
-    #: The QC plots to the right of the traces instead of under them.
-    qc_beside: bool = False
+    #: How the traces, the QC plots and the sensor map are arranged
+    #: (``viz.dock``: rows and columns, presets, drag and drop), and which
+    #: panels are folded to a bar with their name.
+    dock: DockNode = Field(default_factory=default_dock)
+    folded: list[str] = Field(default_factory=list)
     #: The sensor map beside the traces: shown, for which channel type
     #: ("" = the first the recording has), of which value ("signal" at the
     #: time cursor, or a QC measure: ``viz.compute.topomap`` MEASURES).
@@ -564,7 +594,8 @@ class Scene(_Model):
 
 
 __all__ = [
-    "Camera", "ClipPlane", "Cursor", "Display", "GraphState", "LabelTable", "MosaicBuild",
+    "Camera", "ClipPlane", "Cursor", "Display", "DockNode", "GraphState", "LabelTable",
+    "MosaicBuild", "default_dock",
     "Layer", "LayoutState", "Measurement", "PLANES", "PLANE_AXIS", "PLANE_HV", "Plane",
     "RenderState", "Scene", "SignalLayer", "SliceViewState", "SourceRef", "Span",
     "SpectrumLayer", "SpectrumState", "TracesState", "Vec3", "ViewMode",

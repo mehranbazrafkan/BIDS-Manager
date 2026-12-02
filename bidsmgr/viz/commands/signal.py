@@ -427,6 +427,24 @@ def annotate_add_many(store: "SceneStore", segments: list[tuple[float, float]],
     return {"traces.annotations"}
 
 
+@command("annotate.remove_many", "Unmark segments", category="Annotation", undoable=True)
+def annotate_remove_many(store: "SceneStore", segments: list[tuple[float, float]],
+                         label: str = "BAD_") -> set[str]:
+    """Undo :func:`annotate_add_many` for ``segments``: the bad segments
+    labelled ``label`` that overlap any of them are deleted (a segment the
+    user drew with another label stays)."""
+    label = bad_label(label)
+    windows = [(float(a), float(a) + float(b)) for a, b in segments]
+    spans = bad_spans(store)
+    kept = [sp for sp in spans if sp.label != label or not any(
+        sp.onset < hi and lo < sp.onset + sp.duration for lo, hi in windows)]
+    if len(kept) == len(spans):
+        return set()
+    _set_spans(store, kept)
+    store.scene.traces.selected_span = None
+    return {"traces.annotations"}
+
+
 def _span_index(store: "SceneStore", index: Optional[int]) -> int:
     spans = bad_spans(store)
     i = store.scene.traces.selected_span if index is None else int(index)
@@ -497,8 +515,7 @@ def channels_set_bad(store: "SceneStore", names: list[str], bad: bool = True) ->
 def traces_qc_view(store: "SceneStore", metrics: Optional[list[str]] = None,
                    types: Optional[list[str]] = None, order: Optional[list[str]] = None,
                    hidden: Optional[list[str]] = None,
-                   scroll: Optional[bool] = None,
-                   beside: Optional[bool] = None) -> set[str]:
+                   scroll: Optional[bool] = None) -> set[str]:
     """Which QC plots are shown under the traces, for which channel types, in
     what order, and how tall."""
     from ..compute.meeg_qc import METRIC_IDS
@@ -519,10 +536,42 @@ def traces_qc_view(store: "SceneStore", metrics: Optional[list[str]] = None,
     if scroll is not None and tr.qc_scroll != bool(scroll):
         tr.qc_scroll = bool(scroll)
         changed = True
-    if beside is not None and tr.qc_beside != bool(beside):
-        tr.qc_beside = bool(beside)
-        changed = True
     return {"traces.qc_view"} if changed else set()
+
+
+@command("traces.dock", "Arrange the panels", category="Channels")
+def traces_dock(store: "SceneStore", layout: Optional[dict] = None,
+                preset: Optional[str] = None, move: Optional[str] = None, target: str = "",
+                side: str = "", folded: Optional[list[str]] = None) -> set[str]:
+    """How the traces, the QC plots and the sensor map are arranged
+    (``viz.dock``): a whole ``layout`` (a tree of rows and columns), a
+    ``preset`` by its key, or one panel moved (``move`` onto ``side`` of the
+    panel ``target``, or of the whole viewer when ``target`` is empty); and
+    which panels are ``folded`` to a bar."""
+    from .. import dock as dk
+    from ..scene import DockNode
+
+    tr = store.scene.traces
+    tree = tr.dock
+    if layout is not None:
+        tree = dk.normalise(DockNode.model_validate(layout))
+    if preset is not None:
+        tree = dk.preset(preset)
+    if move is not None:
+        tree = dk.insert(tree, move, target, side)
+    changed = False
+    if not dk.same(tree, tr.dock):
+        tr.dock = tree
+        changed = True
+    if folded is not None:
+        wanted = [p for p in dict.fromkeys(str(f) for f in folded)]
+        unknown = [p for p in wanted if p not in dk.PANELS or p == "traces"]
+        if unknown:
+            raise ValueError(f"{unknown[0]!r} cannot be folded: one of qc, sensors")
+        if wanted != tr.folded:
+            tr.folded = wanted
+            changed = True
+    return {"traces.dock"} if changed else set()
 
 
 @command("traces.quality", "QC", category="Channels")

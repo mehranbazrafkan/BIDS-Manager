@@ -172,6 +172,13 @@ NAMES: dict[str, tuple[str, str]] = {
     "annotate":       ("mdi6.draw",                   "warning"),
     "zen":            ("mdi6.fullscreen",             "text"),
     "maximize":       ("mdi6.arrow-expand",           "text"),
+    # The viewer's dock area (gui/viz/dock_area.py): fold a panel, give the
+    # traces' room back after maximising, drag a panel by its grip, the
+    # layout presets.
+    "panel_fold":     ("mdi6.window-minimize",        "text"),
+    "unmaximize":     ("mdi6.arrow-collapse",         "text"),
+    "drag_grip":      ("mdi6.drag",                   "dim"),
+    "dock_layout":    ("mdi6.view-quilt-outline",     "text"),
     "camera":         ("mdi6.camera-outline",         "text"),
     "mosaic_figure":  ("mdi6.image-multiple-outline", "text"),
     "reattach":       ("mdi6.dock-window",            "text"),

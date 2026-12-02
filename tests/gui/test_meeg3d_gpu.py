@@ -387,3 +387,92 @@ def test_the_t1w_is_drawn_with_the_camera_inside_its_box(qtbot, gpu) -> None:
         drawn = _drawn(_pixels(view.grabFramebuffer()))
         h, w = drawn.shape
         assert drawn[h // 2, w // 2], f"the head ahead is drawn (mirrored={mirrored})"
+
+
+def _triplet_scene(style: str):
+    """18 Neuromag-like locations (a magnetometer and two gradiometers
+    each), both MEG types, in ``style``."""
+    from bidsmgr.viz.data.sensors import sensor_geometry
+    from bidsmgr.viz.meeg3d import build_scene
+
+    names, types, places = [], [], []
+    for k in range(18):
+        theta, phi = np.deg2rad(15 + 25 * (k % 3)), 2 * np.pi * k / 18
+        d = np.array([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
+        for j, kind in ((1, "mag"), (2, "grad"), (3, "grad")):
+            names.append(f"MEG{k + 1:02d}{j}")
+            types.append(kind)
+            places.append(d)
+    info = mne.create_info(names, 250.0, types, verbose=False)
+    with info._unlock():
+        for ch, d in zip(info["chs"], places):
+            ex = np.cross([0.0, 0.0, 1.0], d)
+            ex = ex / np.linalg.norm(ex) if np.linalg.norm(ex) > 1e-6 else np.array([1.0, 0, 0])
+            ch["loc"][:3] = 0.11 * d
+            ch["loc"][3:6] = ex
+            ch["loc"][6:9] = np.cross(d, ex)
+            ch["loc"][9:12] = d
+        info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
+    return build_scene(sensor_geometry(info), "meg", style=style)
+
+
+@pytest.mark.parametrize("style", ["tiles", "squares", "dots"])
+def test_both_meg_types_are_named_in_every_style(qtbot, gpu, style) -> None:
+    """Round 4, request 2: with both MEG types the coils were never named
+    in tiles or squares (only tiles of the scene's kind were, and "meg" is
+    neither); each location is named once, on its magnetometer."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(500, 500)
+    scene = _triplet_scene(style)
+    view.set_scene(scene)
+    view.labels = [n[3:5] if n.endswith("1") else "" for n in scene.items]
+    painted = []
+    real = view._paint_names
+
+    def counted(p, *args):
+        draw = p.drawText
+        p.drawText = lambda *a: (painted.append(a[-1]), draw(*a))
+        real(p, *args)
+
+    view._paint_names = counted
+    view.set_show(names=True)
+    view.grabFramebuffer()
+    assert painted, f"names in the {style} style"
+    assert set(painted) <= {label for label in view.labels if label}
+
+
+def test_a_bad_coil_is_crossed_over_its_own_colour(qtbot, gpu) -> None:
+    """Round 4, request 11: a bad channel keeps its value's colour (it is
+    never painted over in the error colour) and is crossed on top, as on
+    the map; one on the far side is not crossed through the head."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(500, 500)
+    scene = _scene(frames=True)
+    view.set_scene(scene)
+    n = len(scene.items)
+    view.set_colours(np.tile([0.1, 0.3, 1.0, 1.0], (n, 1)))
+    view.set_show(helmet=False, head=False, cube=False)
+    clean = _pixels(view.grabFramebuffer())
+
+    def red(pixels) -> int:
+        return int(((pixels[..., 0] > 200) & (pixels[..., 1] < 120)
+                    & (pixels[..., 2] < 120)).sum())
+
+    assert red(clean) == 0
+    view_m, _proj = view.matrices()
+    facing = view.facing_items(view_m)
+    front = [scene.items[k] for k in np.flatnonzero(facing)[:3]]
+    back = [scene.items[k] for k in np.flatnonzero(~facing)[:3]]
+    view.bad = set(back)
+    assert red(_pixels(view.grabFramebuffer())) == 0, "the far side: no cross"
+    view.bad = set(front)
+    assert view.bad_items() == [scene.items.index(n) for n in front]
+    assert np.allclose(view.item_colours()[:, :3], [0.1, 0.3, 1.0], atol=1e-6), \
+        "the coils keep their colours"
+    assert red(_pixels(view.grabFramebuffer())) > 30, "crossed"

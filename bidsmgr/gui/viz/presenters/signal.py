@@ -23,8 +23,8 @@ from typing import Any, Optional
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProxyStyle, QPushButton,
+    QScrollArea, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
 from ...dialog_chrome import run_modal
@@ -38,7 +38,6 @@ from ...widgets.primitives import ElidedLabel
 from ..context import ViewerContext
 from ..controls import NumberControl
 from ..menus import popup_menu
-from ...widgets.splitter import Splitter
 
 log = logging.getLogger(__name__)
 
@@ -54,13 +53,59 @@ _DECIMALS = 3
 TOOLBAR_ROWS = (
     ("widget:count", "widget:scale", "traces.reset", "|", "widget:preset", "|",
      "traces.quality", "traces.sensors", "annotate.toggle", "review.save", "|", "widget:psd",
-     "stretch",
+     "widget:layout", "stretch",
      "help.shortcuts", "signal.close"),
 )
 
 #: The width of a slider in the toolbar: enough to aim, not so much that
 #: three of them push the toggles onto another line.
 _TOOLBAR_SLIDER_PX = 84
+
+
+class _DiagramIcons(QProxyStyle):
+    """A menu's icons as large as the layout diagrams (a menu draws its
+    icons at the style's small-icon size, 16 px)."""
+
+    def __init__(self, owner) -> None:
+        super().__init__()
+        self.setParent(owner)          # kept alive by the menu
+
+    def pixelMetric(self, metric, option=None, widget=None):  # noqa: N802
+        if metric == QStyle.PixelMetric.PM_SmallIconSize:
+            from .. import fonts
+
+            return fonts.px(34)
+        return super().pixelMetric(metric, option, widget)
+
+
+def layout_icon(tree, theme):
+    """A preset as a small diagram: the traces in the dim ink, the QC plots
+    and the sensor map in two plot colours, as the panels lie."""
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+
+    from ....viz import dock
+    from ....viz.theme import parse_colour
+    from .. import fonts
+
+    w, h = fonts.px(34), fonts.px(22)
+    ratio = 2.0
+    pix = QPixmap(int(w * ratio), int(h * ratio))
+    pix.setDevicePixelRatio(ratio)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    colours = {"traces": theme.dim, "qc": theme.series(1), "sensors": theme.series(3)}
+    for panel, (x, y, pw, ph) in dock.rects(dock.normalise(tree), 1.0, 1.0, w - 2.0,
+                                            h - 2.0, gap=2.0).items():
+        ink = QColor(*parse_colour(colours.get(panel, theme.dim)))
+        fill = QColor(ink)
+        fill.setAlpha(110 if panel != "traces" else 60)
+        p.setPen(ink)
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(x, y, pw, ph).adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0)
+    p.end()
+    return QIcon(pix)
 
 
 def _read_meta(path) -> dict:
@@ -153,36 +198,40 @@ class SignalPresenter:
         v.setSpacing(0)
         self.annotation_bar = self._build_annotation_bar()
         v.addWidget(self.annotation_bar)
-        # The traces and, under them, the QC plots: a splitter, so the QC can
-        # be given room (or all of it: Maximise).
+        # The traces, the QC plots and the sensor map, arranged as the scene
+        # says (``viz.dock``): rows and columns the user changes by dragging
+        # a panel by its header, from the Layout menu, or by its handles.
+        from ..dock_area import DockArea
+        from ..panels.sensor_map import SensorMapPanel
 
-        self.qc_split = Splitter(Qt.Orientation.Vertical)
-        self.qc_split.setChildrenCollapsible(False)
-        self.qc_split.setHandleWidth(6)
+        self.dock = DockArea()
         holder = QWidget()
         holder.setObjectName("pane-dark")
         self._traces_slot = QVBoxLayout(holder)
         self._traces_slot.setContentsMargins(0, 0, 0, 0)
         self._traces_slot.setSpacing(0)
         self._traces_holder = holder
-        # The traces and, beside them, the sensor map (shown on request).
-        from ..panels.sensor_map import SensorMapPanel
-
-        self.map_split = Splitter(Qt.Orientation.Horizontal)
-        self.map_split.setChildrenCollapsible(False)
-        self.map_split.setHandleWidth(6)
-        self.map_split.addWidget(holder)
+        self.dock.add_panel("traces", holder)
+        # The sensor map holds the 3-D view's QOpenGLWidget: parented here,
+        # once, before the window is shown, and never moved again (the
+        # dock area places it by hand).
         self.sensor_panel = SensorMapPanel(self)
-        self.sensor_panel.setVisible(False)
-        self.map_split.addWidget(self.sensor_panel)
-        self.map_split.setStretchFactor(0, 3)
-        self.map_split.setStretchFactor(1, 1)
-        self.qc_split.addWidget(self.map_split)
+        self.dock.add_panel("sensors", self.sensor_panel, shown=False)
         self.quality_row = self._build_quality_row()
-        self.qc_split.addWidget(self.quality_row)
-        self.qc_split.setStretchFactor(0, 3)
-        self.qc_split.setStretchFactor(1, 2)
-        v.addWidget(self.qc_split, 1)
+        self.dock.add_panel("qc", self.quality_row, shown=False)
+        self.dock.decorate("qc", self.qc_header, self.qc_title, before=self.qc_close_button)
+        self.dock.decorate("sensors", self.sensor_panel.header, self.sensor_panel.title,
+                           before=self.sensor_panel.close_button)
+        self.dock.set_state(self.ctx.scene.traces.dock, self.ctx.scene.traces.folded)
+        self.dock.moved.connect(
+            lambda key, target, side: self._run_ui("traces.dock", move=key, target=target,
+                                                   side=side))
+        self.dock.resized.connect(
+            lambda tree: self._run_ui("traces.dock", layout=tree.model_dump()))
+        self.dock.folded_changed.connect(
+            lambda folded: self._run_ui("traces.dock", folded=list(folded)))
+        self.dock.on_change = lambda: self.qc_tracks.request_align()
+        v.addWidget(self.dock, 1)
         self.navigation = self._build_navigation()
         v.addWidget(self.navigation)
         self.traces_page = self._beside_controls(traces)
@@ -319,7 +368,7 @@ class SignalPresenter:
         measure and channel type (``canvases.tracks``)."""
         from ... import icons
         from ..canvases.tracks import TracksPanel
-        from ..menus import popup_menu
+        from ..menus import keep_open, popup_menu
 
         from ..panels.panel_header import PanelHeader, corner_button
 
@@ -338,6 +387,7 @@ class SignalPresenter:
         title = QLabel("QC")
         title.setObjectName("viewer-meta-section")
         bar.addWidget(title)
+        self.qc_title = title
 
         def menu_button(text: str, icon: str, tip: str):
             btn = QPushButton(text)
@@ -374,15 +424,18 @@ class SignalPresenter:
         self._qc_on_open.toggled.connect(self._set_qc_on_open)
         plots.aboutToShow.connect(
             lambda: self._qc_on_open.setChecked(self.ctx.settings.qc.on_open))
+        # Several plots are chosen in one visit: the menu stays open.
+        keep_open(plots)
         self.qc_types_button, self._qc_types_menu = menu_button(
             "Types", "channel_types",
             "Which channel types are plotted (QC never mixes types: each has its own plots)")
         self._qc_types_menu.aboutToShow.connect(self._fill_qc_types_menu)
+        keep_open(self._qc_types_menu, after=self._sync_qc_types_menu)
         self.qc_mark_button, self._qc_mark_menu = menu_button(
-            "Mark as bad", "mark_bad",
-            "Mark what QC found as bad: channels (all it suggests, or by reason) and "
-            "segments (all it flagged, or by why). Undoable; saved only with Save to "
-            "dataset.")
+            "Mark / unmark", "mark_bad",
+            "Mark what QC found as bad, or unmark it again: channels (all it suggests, or by "
+            "reason) and segments (all it flagged, or by why). Undoable; saved only with "
+            "Save to dataset.")
         self._qc_mark_menu.aboutToShow.connect(self._fill_qc_mark_menu)
         report = QPushButton("Report...")
         report.setObjectName("tb-btn")
@@ -402,15 +455,12 @@ class SignalPresenter:
             "scrolling column (off: they share the room)", checkable=True))
         self.qc_expand_button.toggled.connect(
             lambda on: self._run_ui("traces.qc_view", scroll=bool(on)))
-        self.qc_beside_button = header.add_corner(corner_button(
-            "dock_right", "Beside: the QC plots to the right of the traces instead of "
-            "under them", checkable=True))
-        self.qc_beside_button.toggled.connect(
-            lambda on: self._run_ui("traces.qc_view", beside=bool(on)))
-        self.qc_max_button = header.add_corner(corner_button(
-            "maximize", "Maximise: the QC plots take the traces' room too; again to bring "
-            "the traces back", checkable=True))
-        self.qc_max_button.toggled.connect(self._maximise_qc)
+        # Fold, maximise and the grip come from the dock area (decorate);
+        # close switches QC off, as the toolbar's QC button does.
+        self.qc_close_button = header.add_corner(corner_button(
+            "close", "Hide the QC plots: switch QC off (Q)"))
+        self.qc_close_button.clicked.connect(
+            lambda: self._run_ui("traces.quality", value=False))
         self.qc_header = header
         v.addWidget(header)
         self.qc_tracks = TracksPanel(self.ctx, left_axis_px=56)
@@ -482,22 +532,11 @@ class SignalPresenter:
             self.qc_expand_button.blockSignals(True)
             self.qc_expand_button.setChecked(tr.qc_scroll)
             self.qc_expand_button.blockSignals(False)
-        if self.qc_beside_button.isChecked() != tr.qc_beside:
-            self.qc_beside_button.blockSignals(True)
-            self.qc_beside_button.setChecked(tr.qc_beside)
-            self.qc_beside_button.blockSignals(False)
-        want = Qt.Orientation.Horizontal if tr.qc_beside else Qt.Orientation.Vertical
-        if self.qc_split.orientation() != want:
-            self.qc_split.setOrientation(want)
-            self._share_qc_room()
 
-    def _share_qc_room(self) -> None:
-        """The QC plots 40 % of the room, the traces the rest: when they
-        appear and when they move beside or under. Left to the splitter, they
-        opened at their minimum, one plot and a clipped second."""
-        beside = self.ctx.scene.traces.qc_beside
-        total = (self.qc_split.width() if beside else self.qc_split.height()) or 800
-        self.qc_split.setSizes([int(total * 0.6), int(total * 0.4)])
+    def _sync_dock(self) -> None:
+        """The panels where the scene arranges them."""
+        tr = self.ctx.scene.traces
+        self.dock.set_state(tr.dock, tr.folded)
         self.qc_tracks.request_align()
 
     def _set_qc_on_open(self, on: bool) -> None:
@@ -519,20 +558,31 @@ class SignalPresenter:
         menu = self._qc_types_menu
         menu.clear()
         res = self.quality_result()
-        tr = self.ctx.scene.traces
         present = list((res or {}).get("types", {}).items())
         every = menu.addAction("All types")
         every.setCheckable(True)
-        every.setChecked(not tr.qc_types)
+        every.setData("")
         every.triggered.connect(lambda: self._run_ui("traces.qc_view", types=[]))
         menu.addSeparator()
         for t, info in present:
             act = menu.addAction(info["label"])
             act.setCheckable(True)
-            act.setChecked(not tr.qc_types or t in tr.qc_types)
-            act.toggled.connect(lambda on, ty=t: self._toggle_qc_type(ty, on))
+            act.setData(t)
+            act.triggered.connect(lambda on, ty=t: self._toggle_qc_type(ty, on))
         if not present:
             menu.addAction("Switch QC on to list the types").setEnabled(False)
+        self._sync_qc_types_menu()
+
+    def _sync_qc_types_menu(self) -> None:
+        """The types menu's ticks as the scene says (it stays open while
+        types are switched)."""
+        tr = self.ctx.scene.traces
+        for act in self._qc_types_menu.actions():
+            t = act.data()
+            if not act.isCheckable() or t is None:
+                continue
+            act.setChecked(not tr.qc_types if t == "" else (not tr.qc_types
+                                                            or t in tr.qc_types))
 
     def _toggle_qc_type(self, ch_type: str, on: bool) -> None:
         res = self.quality_result() or {}
@@ -551,9 +601,6 @@ class SignalPresenter:
         tr = self.ctx.scene.traces
         self._run_ui("traces.qc_view", hidden=list(tr.qc_hidden) + [track_id])
 
-    def _maximise_qc(self, on: bool) -> None:
-        self.map_split.setVisible(not on)
-
     # -- the sensor map ----------------------------------------------------------
 
     def _sync_sensor_map(self, paths=()) -> None:
@@ -562,11 +609,9 @@ class SignalPresenter:
         tr = self.ctx.scene.traces
         panel = self.sensor_panel
         want = bool(tr.sensors and self.source is not None and panel.has_positions())
-        if want != panel.isVisibleTo(self.map_split):
-            panel.setVisible(want)
-            if want:
-                total = self.map_split.width() or 1000
-                self.map_split.setSizes([int(total * 0.7), int(total * 0.3)])
+        if want != self.dock.is_shown("sensors"):
+            # Shown: its showEvent draws it (unless it is folded).
+            self.dock.set_shown("sensors", want)
             return
         if want and (not paths or any(
                 p in ("traces.sensors", "traces.time", "cursor.time", "traces.filter",
@@ -615,21 +660,37 @@ class SignalPresenter:
         self.viewer.status_message.emit(
             f"{channel}, {start:.1f} to {end:.1f} s (outlined on the traces)")
 
+    def qc_lined_up(self) -> bool:
+        """Whether the QC plots sit right under (or over) the traces, as
+        wide as them: then their axes line up with the traces' as one
+        figure. Anywhere else (beside them, across the whole width under
+        the traces and the sensor map) the plots keep their own axes and use
+        all their width: nothing is cut under another panel."""
+        rects = self.dock._rects
+        t, q = rects.get("traces"), rects.get("qc")
+        if t is None or q is None or self.dock.maximised or "qc" in self.dock.folded:
+            return False
+        from .. import fonts
+
+        tol = fonts.px(24)
+        return abs(t.left() - q.left()) <= tol and abs(t.right() - q.right()) <= tol
+
     def _qc_area(self) -> Optional[tuple[int, int]]:
         """The QC plots' left and right edges: the traces' plot area, its
         right edge pulled in to where the plots can reach."""
         traces = self._traces
         reach = self.qc_tracks.reach()
+        lined_up = self.qc_lined_up()
         if (traces is None or reach is None or not traces.plot.isVisible()
-                or self.ctx.scene.traces.qc_beside):
-            # Beside the traces there is no edge to share: the plots keep
-            # their own axes.
+                or not lined_up):
+            # Not under the traces, there is no edge to share: the plots
+            # keep their own axes.
             if traces is not None and getattr(self, "_traces_right_margin", 0):
                 self._traces_right_margin = 0
                 pi = traces.plot.getPlotItem()
                 m = pi.layout.getContentsMargins()
                 pi.layout.setContentsMargins(m[0], m[1], 0, m[3])
-            if self.ctx.scene.traces.qc_beside:
+            if not lined_up:
                 for card in self.qc_tracks.cards():
                     card.align(card.plot.mapToGlobal(card.plot.rect().topLeft()).x() + 56,
                                card.plot.mapToGlobal(card.plot.rect().topRight()).x() - 6)
@@ -670,16 +731,11 @@ class SignalPresenter:
                                 settings=settings, line_freq=line_frequency(src),
                                 exclude=bad_channels(self.ctx.store))
         shown = on and self._quality is not None and self._quality_of == key
-        appeared = False
-        if self.quality_row.isHidden() == shown:
-            self.quality_row.setVisible(shown)
-            appeared = shown
-            if not shown and self.qc_max_button.isChecked():
-                self.qc_max_button.setChecked(False)
+        if self.dock.is_shown("qc") != shown:
+            self.dock.set_shown("qc", shown)
         if shown:
             self._sync_qc_tracks()
-            if appeared:
-                self._share_qc_room()
+            self.qc_tracks.request_align()
         if self._traces is not None:
             flags = self._quality_flags() if shown else {}
             if flags != getattr(self._traces, "quality_flags", {}):
@@ -733,9 +789,9 @@ class SignalPresenter:
     SEGMENT_LABELS = (("BAD_muscle", "Muscle"), ("BAD_jump", "Jumps"),
                       ("BAD_noise", "Noise"))
 
-    def _qc_channels(self, reasons=None) -> list[str]:
+    def _qc_channels(self, reasons=None, *, marked: bool = False) -> list[str]:
         """The channels QC found with any of ``reasons`` (default: the
-        suggested ones), not marked bad yet."""
+        suggested ones): not marked bad yet, or (``marked``) marked bad now."""
         from ....viz.commands.signal import bad_channels
 
         res = self.quality_result()
@@ -744,7 +800,7 @@ class SignalPresenter:
         wanted = set(reasons or self.SUGGESTED_REASONS)
         bads = bad_channels(self.ctx.store)
         return [c["name"] for c in res["channels"]
-                if wanted & set(c["reasons"]) and c["name"] not in bads]
+                if wanted & set(c["reasons"]) and (c["name"] in bads) == marked]
 
     def _qc_segments(self, label=None) -> dict[str, list]:
         """The flagged segments, ``(onset, duration)`` by the label each gets
@@ -776,6 +832,44 @@ class SignalPresenter:
             "dataset writes them into the run's _channels.tsv")
         return len(names)
 
+    def _qc_segments_marked(self, label=None) -> dict[str, list]:
+        """The flagged segments marked bad now, as QC marks them (a bad
+        segment with QC's label over one of its segments), by label."""
+        from ....viz.commands.signal import bad_spans
+
+        spans = bad_spans(self.ctx.store)
+        out: dict[str, list] = {}
+        for name, segments in self._qc_segments(label).items():
+            hits = [(t, d) for t, d in segments
+                    if any(sp.label == name and sp.onset < t + d and t < sp.onset + sp.duration
+                           for sp in spans)]
+            if hits:
+                out[name] = hits
+        return out
+
+    def unmark_channels(self, reasons=None) -> int:
+        """The channels QC found (suggested, or with any of ``reasons``)
+        that are marked bad, marked good again. One undoable step."""
+        names = self._qc_channels(reasons, marked=True)
+        if not names:
+            return 0
+        self._run_ui("channels.set_bad", names=names, bad=False)
+        self.viewer.status_message.emit(
+            f"{len(names)} channel{'s' if len(names) != 1 else ''} no longer marked bad")
+        return len(names)
+
+    def unmark_segments(self, label=None) -> int:
+        """The bad segments QC's marks made (all, or ``label``'s) deleted;
+        a segment drawn by hand with another label stays."""
+        n = 0
+        for name, segments in self._qc_segments_marked(label).items():
+            self._run_ui("annotate.remove_many", segments=segments, label=name)
+            n += len(segments)
+        if n:
+            self.viewer.status_message.emit(
+                f"{n} flagged segment{'s' if n != 1 else ''} no longer marked bad")
+        return n
+
     def mark_segments(self, label=None) -> int:
         """The flagged segments as bad segments, labelled by why
         (``BAD_muscle``, ``BAD_jump``, ``BAD_noise``), or only ``label``'s."""
@@ -789,9 +883,20 @@ class SignalPresenter:
                 "writes them into the run's events.tsv")
         return n
 
+    #: The reasons QC gives a channel, as the menus name them.
+    CHANNEL_REASONS = (
+        ("flat", "Flat", "No signal: disconnected, or saturated"),
+        ("noisy", "Noisy", "Far louder than the others of its type, and not following them"),
+        ("uncorrelated", "Uncorrelated", "At a normal level but not following the others of "
+                                         "its type"),
+        ("line noise", "Line noise", "Strong power at the mains frequency. Not suggested: it "
+                                     "is usually the room, which a notch filter removes"))
+
     def _fill_qc_mark_menu(self) -> None:
-        """The Mark as bad menu, counted for the QC on screen (a count of
-        zero is shown, disabled, so the menu never changes shape)."""
+        """Mark what QC found as bad, or unmark what it marked: the same
+        items in both halves, counted for the QC on screen (a count of zero
+        is shown, disabled, so the menu never changes shape)."""
+        from ...combo_popup import menu_section
         from ..menus import submenu
 
         menu = self._qc_mark_menu
@@ -803,23 +908,15 @@ class SignalPresenter:
             act.setEnabled(n > 0)
             act.triggered.connect(lambda _c=False: run())
 
+        menu_section(menu, "Mark as bad")
         item(menu, "Suggested channels", len(self._qc_channels()),
              "Every channel QC found flat, noisy or uncorrelated with the others of "
              "its type, not marked bad yet", self.mark_channels)
         by_reason = submenu(menu, "Channels by reason")
         by_reason.setToolTipsVisible(True)
-        for reason, text, tip in (
-                ("flat", "Flat", "No signal: disconnected, or saturated"),
-                ("noisy", "Noisy", "Far louder than the others of its type, and not "
-                                   "following them"),
-                ("uncorrelated", "Uncorrelated", "At a normal level but not following "
-                                                 "the others of its type"),
-                ("line noise", "Line noise", "Strong power at the mains frequency. Not "
-                                             "suggested: it is usually the room, which a "
-                                             "notch filter removes")):
+        for reason, text, tip in self.CHANNEL_REASONS:
             item(by_reason, text, len(self._qc_channels((reason,))), tip,
                  lambda r=reason: self.mark_channels((r,)))
-        menu.addSeparator()
         segments = self._qc_segments()
         item(menu, "Flagged segments", sum(len(v) for v in segments.values()),
              "Every segment QC flagged, each labelled by why", self.mark_segments)
@@ -829,6 +926,25 @@ class SignalPresenter:
             item(by_why, text, len(segments.get(label, [])),
                  f"The segments flagged for {text.lower()}, labelled {label}",
                  lambda lab=label: self.mark_segments(lab), after=f", as {label}")
+        menu_section(menu, "Unmark")
+        item(menu, "Suggested channels", len(self._qc_channels(marked=True)),
+             "The channels QC suggests that are marked bad now, marked good again "
+             "(however they were marked)", self.unmark_channels)
+        by_reason = submenu(menu, "Channels by reason")
+        by_reason.setToolTipsVisible(True)
+        for reason, text, tip in self.CHANNEL_REASONS:
+            item(by_reason, text, len(self._qc_channels((reason,), marked=True)), tip,
+                 lambda r=reason: self.unmark_channels((r,)))
+        marked = self._qc_segments_marked()
+        item(menu, "Flagged segments", sum(len(v) for v in marked.values()),
+             "The bad segments QC's marks made, deleted (one drawn by hand with another "
+             "label stays)", self.unmark_segments)
+        by_why = submenu(menu, "Segments by why")
+        by_why.setToolTipsVisible(True)
+        for label, text in self.SEGMENT_LABELS:
+            item(by_why, text, len(marked.get(label, [])),
+                 f"The segments marked {label} over what QC flagged for {text.lower()}",
+                 lambda lab=label: self.unmark_segments(lab))
 
     def show_quality_report(self):
         from ..panels.quality_report import QualityReport
@@ -892,6 +1008,7 @@ class SignalPresenter:
     def make_widget(self, name: str):
         return {
             "preset": self._widget_preset, "psd": self._widget_psd,
+            "layout": self._widget_layout,
             "scale": self._widget_scale, "count": self._widget_count,
         }.get(name, lambda: None)()
 
@@ -1078,6 +1195,59 @@ class SignalPresenter:
         btn.setMenu(menu)
         self.psd_button = btn
         return btn
+
+    def _widget_layout(self) -> QWidget:
+        """Where the traces, the QC plots and the sensor map go: the
+        presets, each drawn as its arrangement; dragging a panel by its
+        grip does the rest."""
+        from ... import icons
+
+        btn = QPushButton("Layout")
+        btn.setObjectName("tb-btn")
+        btn.setIcon(icons.icon("dock_layout"))
+        btn.setProperty("viz_icon", "dock_layout")
+        btn.setToolTip("Where the traces, the QC plots and the sensor map go: an "
+                       "arrangement from this menu, or drag a panel by the grip before its "
+                       "title onto a side of another panel or along an edge of the viewer")
+        menu = popup_menu(btn)
+        menu.setToolTipsVisible(True)
+        # The diagrams read at their own size, not the 16 px of a menu icon.
+        menu.setStyle(_DiagramIcons(menu))
+        menu.aboutToShow.connect(self._fill_layout_menu)
+        btn.setMenu(menu)
+        self.layout_button = btn
+        self._layout_menu = menu
+        return btn
+
+    def _fill_layout_menu(self) -> None:
+        """The presets, each with a diagram of where its panels go in the
+        theme's colours, the current one in bold; then how to place them by
+        hand and the folded panels to open."""
+        from ....viz import dock
+        from ...combo_popup import menu_section
+
+        menu = self._layout_menu
+        menu.clear()
+        tr = self.ctx.scene.traces
+        menu_section(menu, "Arrangements")
+        for key, title, tip, tree in dock.PRESETS:
+            act = menu.addAction(layout_icon(tree, self.ctx.theme), title,
+                                 lambda k=key: self._run_ui("traces.dock", preset=k))
+            act.setToolTip(tip)
+            act.setData(key)
+            if dock.same(dock.normalise(tree), tr.dock) or (
+                    dock.describe(dock.normalise(tree)) == dock.describe(tr.dock)):
+                bold = act.font()
+                bold.setBold(True)
+                act.setFont(bold)
+        if tr.folded:
+            menu_section(menu, "Folded")
+            for key in tr.folded:
+                menu.addAction(f"Open {dock.TITLES.get(key, key)}",
+                               lambda k=key: self.dock.set_folded(k, False))
+        menu.addSeparator()
+        hint = menu.addAction("Or drag a panel by the grip before its title")
+        hint.setEnabled(False)
 
     # ------------------------------------------------------------------
     # Loading
@@ -1418,6 +1588,8 @@ class SignalPresenter:
         if self.source is not None and any(
                 p.startswith("traces") and p not in ("traces.annotations",) for p in paths):
             self._memory_timer.start()
+        if any(p in ("traces.dock", "scene") or p == "traces" for p in paths):
+            self._sync_dock()
         self._sync_quality()
         self._sync_sensor_map(paths)
         self.sync_widgets()

@@ -1604,10 +1604,12 @@ class TestQcPlots:
         p._toggle_qc_metric("muscle", True)
         viewer.qstore.flush()
         assert "muscle:mag" in p.qc_tracks.track_ids(), "asking for it again brings it back"
-        p.qc_max_button.click()
-        assert p.map_split.isHidden(), "the traces (and the sensor map) give up their room"
-        p.qc_max_button.click()
-        assert not p.map_split.isHidden()
+        big = p.dock._buttons["qc"]["max"]
+        big.click()
+        assert p._traces_holder.isHidden(), "the traces (and the sensor map) give up their room"
+        assert p.quality_row.geometry() == p.dock.rect()
+        big.click()
+        assert not p._traces_holder.isHidden()
 
     def test_hover_reads_the_segment_and_a_click_goes_there(self, qtbot, mixed_rec):
         viewer, p = self._qc(qtbot, mixed_rec)
@@ -1646,16 +1648,21 @@ class TestQcPlots:
 
     def test_the_qc_plots_open_with_a_share_of_the_room(self, qtbot, mixed_rec):
         _viewer, p = self._qc(qtbot, mixed_rec)
-        traces, qc = p.qc_split.sizes()
+        traces = p._traces_holder.height()
+        qc = p.quality_row.height()
         assert qc >= 0.3 * (traces + qc), "not squeezed to one clipped plot"
+        assert p.qc_lined_up(), "under the traces only, by default: their axes line up"
 
     def test_the_panel_controls_sit_in_the_corner(self, qtbot, mixed_rec):
         _viewer, p = self._qc(qtbot, mixed_rec)
         corner = p.qc_header.corner_buttons()
-        assert corner == [p.qc_expand_button, p.qc_beside_button, p.qc_max_button]
+        dock = p.dock._buttons["qc"]
+        assert corner == [p.qc_expand_button, dock["fold"], dock["max"], p.qc_close_button], \
+            "the panel's own, then the panel as a panel, close last"
         assert all(b.text() == "" and b.toolTip() for b in corner)
         texts = [b.text() for b in p.qc_header.controls.findChildren(QPushButton)]
-        assert texts == ["Plots", "Types", "Mark as bad", "Report...", "Settings..."]
+        assert texts == ["Plots", "Types", "Mark / unmark", "Report...", "Settings..."]
+        assert p.qc_header.controls.widgets()[0] is dock["grip"], "the grip before the title"
         last = p.qc_plots_button.menu().actions()[-1]
         assert last.text() == "Run QC when a file opens", "as the image viewer's Plots menu"
         last.trigger()
@@ -1663,18 +1670,35 @@ class TestQcPlots:
         last.trigger()
         assert not SettingsHub.instance().settings.qc.on_open
 
-    def test_the_qc_plots_can_sit_beside_the_traces(self, qtbot, mixed_rec):
+    def test_the_qc_plots_can_go_anywhere(self, qtbot, mixed_rec):
+        """Round 4 of the sensor maps (requests 7 to 9): the QC plots are a
+        panel of the dock area: moved beside the traces (their own axes),
+        across the bottom, folded to a bar, closed."""
         from PyQt6.QtCore import Qt
 
+        from bidsmgr.viz import dock
+
         viewer, p = self._qc(qtbot, mixed_rec)
-        assert p.qc_split.orientation() == Qt.Orientation.Vertical
-        p.qc_beside_button.click()
+        assert dock.describe(viewer.scene.traces.dock) == "row(column(traces, qc), sensors)"
+        p.dock.moved.emit("qc", "traces", "right")
         viewer.qstore.flush()
-        assert viewer.scene.traces.qc_beside
-        assert p.qc_split.orientation() == Qt.Orientation.Horizontal
-        p.qc_beside_button.click()
+        assert dock.describe(viewer.scene.traces.dock) == "row(traces, qc, sensors)"
+        assert p.quality_row.geometry().left() > p._traces_holder.geometry().right()
+        assert not p.qc_lined_up(), "beside the traces: their own axes"
+        viewer.run("traces.dock", preset="qc-bottom")
         viewer.qstore.flush()
-        assert p.qc_split.orientation() == Qt.Orientation.Vertical
+        assert p.quality_row.width() >= p.dock.width() - 2, "across the whole width"
+        p.dock._buttons["qc"]["fold"].click()
+        viewer.qstore.flush()
+        assert viewer.scene.traces.folded == ["qc"]
+        assert p.quality_row.isHidden() and p.dock._tabs["qc"].isVisible()
+        assert p.dock._tabs["qc"].height() < 40, "a bar with its name"
+        qtbot.mouseClick(p.dock._tabs["qc"], Qt.MouseButton.LeftButton)
+        viewer.qstore.flush()
+        assert viewer.scene.traces.folded == [] and p.quality_row.isVisible()
+        p.qc_close_button.click()
+        viewer.qstore.flush()
+        assert not viewer.scene.traces.quality and p.quality_row.isHidden()
 
     def test_the_toolbar_names(self, qtbot, mixed_rec):
         viewer = _load_signal(qtbot, _open(qtbot, _viewer(qtbot), mixed_rec, mixed_rec.parent))

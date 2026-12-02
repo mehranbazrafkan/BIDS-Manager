@@ -154,7 +154,9 @@ def test_a_qc_measure(qtbot, placed):
     canvas = panel.canvas
     qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
     assert canvas.caption == "EEG: STD, robust z-score within the type" and canvas.signed
-    assert panel.value_button.text().startswith("STD, robust z-score")
+    assert panel._value_title.startswith("STD, robust z-score")
+    shown = panel.value_button.text()
+    assert panel._value_title.startswith(shown.rstrip("\u2026")), "the title, elided to its room"
     offered = [m.key for m in panel.available_measures("eeg")]
     assert offered[0] == "signal" and {"std", "ptp", "std_z", "ptp_z", "slope"} <= set(offered)
     assert "head_mm" not in offered, "no head distance for EEG"
@@ -283,10 +285,13 @@ def test_hidden_from_its_corner_and_with_the_traces(qtbot, placed):
     assert not viewer.scene.traces.sensors and not p.sensor_panel.isVisible()
     viewer.trigger("traces.sensors")
     viewer.qstore.flush()
-    p._maximise_qc(True)
-    assert not p.map_split.isVisible(), "QC maximised takes the map's room too"
-    p._maximise_qc(False)
     assert p.sensor_panel.isVisible()
+    big = p.dock._buttons["sensors"]["max"]
+    big.click()
+    assert p.sensor_panel.geometry() == p.dock.rect() and p._traces_holder.isHidden(), \
+        "maximised (round 4, request 6): the whole viewer's room"
+    big.click()
+    assert p._traces_holder.isVisible() and p.sensor_panel.width() < p.dock.width()
 
 
 def test_remembered_for_the_next_recording(qtbot, placed, tmp_path):
@@ -392,11 +397,13 @@ def triplets(tmp_path) -> Path:
     return path
 
 
-def test_both_meg_types_as_boxes_each_on_its_own_scale(qtbot, triplets):
-    """Round 3, request 3: one type list, and where a system has both MEG
-    types at shared locations, "Magnetometers and gradiometers": boxes of
-    three cells (an interpolated field cannot mix two units), each cell its
-    channel's value on its type's scale, two colour bars."""
+def test_both_meg_types_as_dots_or_boxes_each_on_its_own_scale(qtbot, triplets):
+    """Rounds 3 and 4: one type list, and where a system has both MEG types
+    at shared locations, "MEG mag and grad": never a field (one field cannot
+    mix two units) but each channel its own value on its type's scale, two
+    colour bars. On a head they are dots (round 4, request 1: the inside and
+    around outlines for both types), with no head boxes of three cells; the
+    display menu switches boxes on and off for both, as for one type."""
     viewer = _loaded(qtbot, triplets)
     panel = viewer.presenter.sensor_panel
     viewer.run("traces.sensors", value=True, ch_type="meg")
@@ -405,10 +412,10 @@ def test_both_meg_types_as_boxes_each_on_its_own_scale(qtbot, triplets):
     assert [combo.itemData(i) for i in range(combo.count())] == ["mag", "grad", "meg"]
     assert combo.itemText(2) == "MEG mag and grad"
     canvas = panel.canvas
-    qtbot.waitUntil(lambda: canvas.mode == "boxes" and len(canvas.scales) == 2,
+    qtbot.waitUntil(lambda: canvas.mode == "dots" and len(canvas.scales) == 2,
                     timeout=20_000)
-    assert viewer.scene.traces.sensor_view.outline == "inside", \
-        "boxes even on the head: both types never make a field"
+    assert viewer.scene.traces.sensor_view.outline == "inside"
+    assert canvas.outline, "on the head"
     assert [s.kind for s in canvas.scales] == ["mag", "grad"]
     assert canvas.scale_of("mag").unit == "fT" and canvas.scale_of("grad").unit == "fT/cm"
     assert len(canvas.boxes) == 18 and all(len(b.channels) == 3 for b in canvas.boxes)
@@ -416,10 +423,30 @@ def test_both_meg_types_as_boxes_each_on_its_own_scale(qtbot, triplets):
         "each location's gradiometers, then its magnetometer"
     assert len(canvas.channel_values) == 54
     assert canvas.describe_channel("MEG012").endswith("fT/cm")
+    canvas.resize(500, 500)
+    canvas.repaint()
+    box = canvas.boxes[0]
+    cell = canvas._rect(canvas._square, box.cells[2])
+    assert canvas.sensor_at(cell.center().x(), cell.center().y()) == box.channels[2], \
+        "a dot is hovered and clicked as its channel"
+    # Around the head as placed: dots too.
+    viewer.run("traces.sensor_view", outline="around")
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "dots" and len(canvas.scales) == 2, timeout=10_000)
+    # Boxes on the head, from the display menu (enabled for both types).
     panel._fill_display_menu()
     boxes = next(a for a in panel.display_menu.actions() if a.text() == "Sensors as boxes")
-    assert boxes.isChecked() and not boxes.isEnabled(), "fixed for both types, and said"
+    assert boxes.isEnabled() and not boxes.isChecked()
+    boxes.trigger()
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and len(canvas.scales) == 2, timeout=10_000)
+    assert viewer.scene.traces.sensor_view.boxes_head
+    # With no head, boxes by default.
+    viewer.run("traces.sensor_view", outline="none", boxes_head=False)
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and not canvas.outline, timeout=10_000)
     # One type again: its own map, one scale.
+    viewer.run("traces.sensor_view", outline="inside")
     viewer.run("traces.sensors", ch_type="grad")
     viewer.qstore.flush()
     qtbot.waitUntil(lambda: canvas.mode == "field" and canvas.scale is not None
