@@ -18,7 +18,7 @@ from PyQt6.QtTest import QTest  # noqa: E402
 
 from bidsmgr.viz import dock as dk  # noqa: E402
 
-from .test_sensor_map import NAMES, _loaded, _map_shown, placed, triplets  # noqa: E402,F401
+from .test_sensor_map import NAMES, _loaded, _map_shown, placed, triplets, earlier_defaults  # noqa: E402,F401
 
 
 def _drag(qtbot, area, widget, to: QPoint) -> None:
@@ -123,11 +123,14 @@ def test_the_layout_menu_offers_the_presets(qtbot, placed):
     viewer = _loaded(qtbot, placed)
     p = viewer.presenter
     p._fill_layout_menu()
-    acts = [a for a in p._layout_menu.actions() if a.data()]
-    assert [a.data() for a in acts] == list(dk.PRESET_KEYS)
-    assert all(not a.icon().isNull() and a.toolTip() for a in acts)
-    assert acts[0].font().bold(), "the current one in bold"
-    acts[1].trigger()
+    # Rows of diagrams since round 6 (the menu's icons stay 16 px).
+    from .test_viz_round6 import _rows
+
+    buttons = [b for row in _rows(p._layout_menu) for b in getattr(row, "buttons", {}).values()]
+    assert [b.choice.key for b in buttons] == list(dk.PRESET_KEYS)
+    assert all(b.toolTip() and b.choice.tree is not None for b in buttons)
+    assert buttons[0].isChecked(), "the current one ringed"
+    buttons[1].click()
     viewer.qstore.flush()
     assert dk.describe(viewer.scene.traces.dock) == "column(row(traces, sensors), qc)"
 
@@ -299,7 +302,8 @@ def test_what_qc_marked_is_unmarked(qtbot, placed):
     assert {name0, name1} <= set(viewer.scene.traces.bads)
     p._fill_qc_mark_menu()
     texts = [a.text() for a in p._qc_mark_menu.actions()]
-    assert texts.count("Suggested channels (0)") == 1 and "Suggested channels (2)" in texts
+    assert "Suggested channels (0)" in texts, "nothing left to mark"
+    assert "Everything QC marked (2)" in texts and "Channels (2)" in texts
     assert p.unmark_channels(("flat",)) == 1
     viewer.qstore.flush()
     assert name0 not in viewer.scene.traces.bads and name1 in viewer.scene.traces.bads
@@ -312,10 +316,11 @@ def test_what_qc_marked_is_unmarked(qtbot, placed):
         res["segment_kinds"][0] = ["muscle"]
     marked = p.mark_segments()
     viewer.qstore.flush()
-    assert marked and p._qc_segments_marked()
-    assert p.unmark_segments() == marked
+    added = len(p.qc_marked_segments())
+    assert marked and added, "touching flagged segments are merged into fewer bad ones"
+    assert p.unmark_segments() == added
     viewer.qstore.flush()
-    assert not p._qc_segments_marked()
+    assert not p.qc_marked_segments()
 
 
 def test_the_t1w_being_read_says_so_over_the_3d_view(qtbot, placed):

@@ -285,17 +285,35 @@ QUANTITY: dict[str, str] = {"mean": "signal (a.u.)", "sd": "SD (a.u.)",
                             "tsnr": "tSNR (mean / SD)"}
 
 
-def quality_overlay(src, which: Map, *, config=None, cancel=None, progress=None):
+def quality_overlay(src, which: Map, *, config=None, cache_root=None, cancel=None,
+                    progress=None):
     """The map as an :class:`~bidsmgr.viz.overlays.Overlay` over ``src``,
-    with the BOLD settings of ``config`` (a ``QcConfig``)."""
+    with the BOLD settings of ``config`` (a ``QcConfig``): read back when
+    kept in the dataset at ``cache_root`` (same file, read whole, same
+    configuration), else computed and kept (round 6, request 7)."""
+    from pathlib import Path
+
+    from ...qc.config import key as config_key
+    from .. import qc_cache
     from ..data.volume import array_volume
     from ..overlays import Overlay
 
-    bold = (config or DEFAULT).bold
-    skip = non_steady_state(src, z=bold.nonsteady_z, cancel=cancel) \
-        if bold.skip_nonsteady else 0
-    values, facts = quality_map(src, which, skip=skip, detrend=bold.detrend, cancel=cancel,
-                                progress=progress)
+    cfg = config or DEFAULT
+    bold = cfg.bold
+    recording = Path(str(src.path))
+    key = {"config": config_key(cfg), "frames": int(src.loaded_frames)}
+    full = bool(getattr(src, "fully_loaded", True))
+    kept = qc_cache.fetch(cache_root, recording, f"map-{which}", key) if full else None
+    if isinstance(kept, dict) and "values" in kept:
+        values, facts = kept["values"], dict(kept.get("facts") or {})
+    else:
+        skip = non_steady_state(src, z=bold.nonsteady_z, cancel=cancel) \
+            if bold.skip_nonsteady else 0
+        values, facts = quality_map(src, which, skip=skip, detrend=bold.detrend,
+                                    cancel=cancel, progress=progress)
+        if full:
+            qc_cache.store(cache_root, recording, f"map-{which}", key,
+                           {"values": values, "facts": facts})
     vol = array_volume(values, src.affine, path=src.path, name=TITLES[which])
     stats = summary(values, which, tsnr_low=bold.tsnr_low)
     display = display_for(which, values)

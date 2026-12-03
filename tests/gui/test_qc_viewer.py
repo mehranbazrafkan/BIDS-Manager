@@ -94,8 +94,10 @@ def test_check_quality_docks_the_panel_beside_the_views(qtbot, ds, no_gpu) -> No
     assert panel.result.kind == "anat" and panel.result.facts["air_measured"]
     # Docked, not a window: beside the views by default.
     assert panel.window() is viewer.window()
-    assert panel.parentWidget() is p.quality_right and p.quality_right.isVisible()
-    assert not p.quality_below.isVisible()
+    assert panel.parentWidget() is p.quality_host and p.quality_host.isVisible()
+    assert p.panel_side("quality") == "right", "beside the views (a report is a tall list)"
+    q, views = p.dock._rects["quality"], p.views.rects()
+    assert all(q.left() > r.right() for r in views.values())
     assert viewer.action("qc.check").isChecked()
     rows = _measures(panel)
     assert "SNR in white matter" in rows and "Entropy focus criterion" in rows
@@ -104,7 +106,7 @@ def test_check_quality_docks_the_panel_beside_the_views(qtbot, ds, no_gpu) -> No
     assert corner[-1] is panel.close_button and corner[-2] is panel.more_button
     # Check quality again closes it, as the time course's button does.
     viewer.trigger("qc.check")
-    assert not p.quality_right.isVisible() and not viewer.action("qc.check").isChecked()
+    assert not p.quality_host.isVisible() and not viewer.action("qc.check").isChecked()
 
 
 def test_measures_explain_themselves_and_groups_fold(qtbot, ds, no_gpu) -> None:
@@ -216,23 +218,26 @@ def test_the_panel_moves_below_maximises_and_detaches(qtbot, ds, no_gpu) -> None
     viewer.trigger("qc.below")
     viewer.qstore.flush()
     assert viewer.scene.layout.quality == "bottom"
-    assert panel.parentWidget() is p.quality_below and p.quality_below.isVisible()
-    assert not p.quality_right.isVisible() and viewer.action("qc.below").isChecked()
+    assert panel.parentWidget() is p.quality_host and p.quality_host.isVisible()
+    q = p.dock._rects["quality"]
+    assert all(q.top() > r.bottom() for r in p.views.rects().values()), "below the views"
+    assert viewer.action("qc.below").isChecked()
     viewer.trigger("qc.maximize")
-    assert not p.qsplit.isVisible() and panel.isVisible()
+    assert p.dock.maximised == "quality" and panel.isVisible()
+    assert not any(p.views.slice_canvas(t).isVisible() for t in ("axial", "coronal"))
     viewer.trigger("qc.maximize")
-    assert p.qsplit.isVisible()
+    assert p.dock.maximised == "" and p.views.slice_canvas("axial").isVisible()
     viewer.trigger("qc.detach")
     win = p._quality_window
     assert win is not None and panel.window() is win
-    assert not p.quality_below.isVisible() and not p.quality_right.isVisible()
+    assert not p.quality_host.isVisible() and not p.dock.is_shown("quality")
     assert not viewer.action("qc.maximize").isEnabled()
     win.close()
     assert p._quality_window is None and panel.window() is viewer.window()
-    assert p.quality_below.isVisible()
+    assert p.quality_host.isVisible()
     viewer.trigger("qc.below")
     viewer.qstore.flush()
-    assert viewer.scene.layout.quality == "right" and p.quality_right.isVisible()
+    assert viewer.scene.layout.quality == "right" and p.panel_side("quality") == "right"
 
 
 def test_the_open_panel_follows_the_next_file(qtbot, ds, no_gpu) -> None:
@@ -306,7 +311,7 @@ def test_a_diffusion_series_gets_its_plots_and_go_there(qtbot, ds, no_gpu) -> No
     assert "displacement" in shown and "slices" in shown
     # The plots stay under the time course, the panel beside both.
     p = viewer.presenter
-    assert p.graph_host.isVisible() and p.quality_right.isVisible()
+    assert p.graph_host.isVisible() and p.quality_host.isVisible()
     # The Plots menu offers the diffusion rows, not BOLD's.
     assert graph._qc_plot_actions["slices"].isVisible()
     assert not graph._qc_plot_actions["dvars"].isVisible()

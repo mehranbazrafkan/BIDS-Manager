@@ -301,3 +301,38 @@ def test_region_zones_tile_the_map() -> None:
     cut = clip_convex(square, np.array([[1, -1], [3, -1], [3, 3], [1, 3]], float))
     assert area(cut) == pytest.approx(2.0)
     assert not len(clip_convex(square, square + 5.0)), "apart: nothing"
+
+
+# -- round 5: names and regions ----------------------------------------------------
+
+
+def test_a_ctf_systems_number_is_left_off_its_names() -> None:
+    names = [("MLC11-4304",), ("MRF22-4304",), ("MZO01-4304",)]
+    assert compact_names(names) == ["MLC11", "MRF22", "MZO01"]
+    assert compact_names([("A-1",), ("B-2",)]) == ["A-1", "B-2"], "only a suffix all share"
+
+
+def test_neuromag_vertex_sensors_are_central() -> None:
+    """MNE's Vertex selection lies inside its parietal ones: the sensors
+    over the central sulcus were counted parietal."""
+    mne = pytest.importorskip("mne")
+    vertex = mne.read_vectorview_selection("Vertex")
+    names = sorted({n.replace(" ", "") for s in ("Left-parietal", "Right-parietal", "Vertex",
+                                                  "Left-frontal") for n in
+                    mne.read_vectorview_selection(s)})
+    info = mne.create_info(names, 1000.0, "mag")
+    regions = brain_regions(names, info=info)
+    central = {n for n, (_side, lobe) in regions.items() if lobe == "central"}
+    assert central == {n.replace(" ", "") for n in vertex}
+    sides = {regions[n][0] for n in central}
+    assert sides == {"left", "right"}, "each on its parietal selection's side"
+
+
+def test_a_bank_named_cap_is_placed_by_position() -> None:
+    """BioSemi's C bank is not the 10-20 C row: by position, not by name."""
+    names = [f"{b}{k}" for b in "ABCD" for k in range(1, 33)]
+    xy = np.zeros((len(names), 2))
+    xy[names.index("C3")] = [0.4, 0.6]                # right front on this cap
+    regions = brain_regions(names, xy)
+    assert regions["C3"] == ("right", "frontal")
+    assert brain_regions(["C3", "Cz", "C4"])["C3"] == ("left", "central"), "a 10-20 cap by name"

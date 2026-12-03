@@ -549,6 +549,94 @@ def anatomical_landmarks(trans: np.ndarray, head_fiducials: Mapping[str, np.ndar
     return {n: apply(trans, head_fiducials[n])[0] for n in FIDUCIALS if n in head_fiducials}
 
 
+# -- tools for the user (round 5) ------------------------------------------------
+
+#: The face a defaced T1w lacks, in the head frame: the front of the head
+#: (in front of the ears by this much, m) and below the nasion's level plus
+#: this (m, for the eyebrows the defacing takes too).
+FACE_FRONT = 0.02
+FACE_ABOVE_NASION = 0.015
+
+
+def face_points(points_head, landmarks: Optional[Mapping] = None) -> np.ndarray:
+    """Which digitised head points lie on the face (a mask): in the front of
+    the head and below the nasion's level (MNE's head frame: +y to the
+    nose, +z up). A defaced T1w has no face for them to fit to, and pulled
+    towards where it was they tip the head forwards."""
+    p = np.asarray(points_head, dtype=float).reshape(-1, 3)
+    nas = (landmarks or {}).get("NAS")
+    level = float(nas[2]) if nas is not None else 0.0
+    return (p[:, 1] > FACE_FRONT) & (p[:, 2] < level + FACE_ABOVE_NASION)
+
+
+def rigid(translation_mm=(0.0, 0.0, 0.0), rotation_deg=(0.0, 0.0, 0.0),
+          centre=(0.0, 0.0, 0.0)) -> np.ndarray:
+    """A rigid transform (metres): turned about ``centre`` by
+    ``rotation_deg`` (about x, then y, then z: right, front, up), then
+    moved by ``translation_mm``."""
+    rx, ry, rz = np.radians(np.asarray(rotation_deg, dtype=float))
+    cx, sx, cy, sy, cz, sz = np.cos(rx), np.sin(rx), np.cos(ry), np.sin(ry), np.cos(rz), \
+        np.sin(rz)
+    turn = (np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+            @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+            @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]))
+    c = np.asarray(centre, dtype=float)
+    m = np.eye(4)
+    m[:3, :3] = turn
+    m[:3, 3] = c - turn @ c + np.asarray(translation_mm, dtype=float) / 1000.0
+    return m
+
+
+def rotation_degrees(turn: np.ndarray) -> tuple[float, float, float]:
+    """The angles :func:`rigid` takes (about x, then y, then z, degrees)
+    of a rotation matrix."""
+    r = np.asarray(turn, dtype=float)[:3, :3]
+    ry = float(np.arcsin(np.clip(-r[2, 0], -1.0, 1.0)))
+    rx = float(np.arctan2(r[2, 1], r[2, 2]))
+    rz = float(np.arctan2(r[1, 0], r[0, 0]))
+    return float(np.degrees(rx)), float(np.degrees(ry)), float(np.degrees(rz))
+
+
+def rigid_turned(translation_mm, rotation_deg, axis: int, angle: float
+                 ) -> tuple[list[float], list[float]]:
+    """:func:`rigid`'s numbers after a further turn of ``angle`` radians
+    about the frame's ``axis`` through the moved centre (as a 3-D program's
+    ring turns an object where it is): the move stays, the angles change."""
+    from ..gizmo import rotation
+
+    before = rigid((0.0, 0.0, 0.0), rotation_deg)[:3, :3]
+    return [float(v) for v in translation_mm], \
+        list(rotation_degrees(rotation(axis, angle) @ before))
+
+
+#: Median distance of the head points to the scalp (mm): a fit within the
+#: first is good, within the second worth a look, beyond it poor. MNE's
+#: coregistration tutorial reads a few millimetres as good; a defaced or
+#: thick-haired head adds some.
+GOOD_MM, FAIR_MM = 3.0, 5.0
+
+
+def verdict(fit: Optional["Fit"], gaps_mm: Optional[Mapping[str, float]] = None
+            ) -> tuple[str, str]:
+    """How good a fit is: ``good``, ``fair``, ``poor`` or ``""`` (nothing to
+    judge), and why, in words."""
+    gaps = {k: v for k, v in (gaps_mm or {}).items() if np.isfinite(v)}
+    worst_gap = max(gaps.values()) if gaps else None
+    if fit is None or not fit.distances.size or not np.isfinite(fit.median_mm):
+        if worst_gap is None:
+            return "", "Not fitted yet."
+        level = "good" if worst_gap <= 5.0 else ("fair" if worst_gap <= 10.0 else "poor")
+        return level, (f"Fitted to the landmarks alone: the furthest pair {worst_gap:.1f} mm "
+                       "apart. Head points would measure it on the scalp.")
+    median = fit.median_mm
+    level = "good" if median <= GOOD_MM else ("fair" if median <= FAIR_MM else "poor")
+    words = {"good": "Good", "fair": "Worth a look", "poor": "Poor"}[level]
+    text = f"{words}: the head points lie {median:.1f} mm from the scalp (median)"
+    if worst_gap is not None:
+        text += f"; the landmarks within {worst_gap:.1f} mm of the T1w's"
+    return level, text + "."
+
+
 def bids_uri(root: Path, path: Path) -> str:
     """``bids::<path relative to the dataset>`` (POSIX)."""
     return "bids::" + Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
@@ -720,7 +808,9 @@ def save_plan(root: Path, recording: Path, t1w: Path, trans: np.ndarray,
     return out
 
 
-__all__ = ["DEVICE_HEAD_SPACES", "FIDUCIALS", "FIDUCIAL_WEIGHTS", "Fit", "HEAD_FRAME_SPACES",
+__all__ = ["DEVICE_HEAD_SPACES", "FACE_ABOVE_NASION", "FACE_FRONT", "FAIR_MM", "FIDUCIALS",
+           "FIDUCIAL_WEIGHTS", "Fit", "GOOD_MM", "HEAD_FRAME_SPACES", "face_points", "rigid",
+           "rigid_turned", "rotation_degrees", "verdict",
            "OUTLIER_DISTANCE", "Scalp", "VOLUME_MAX", "recorded_placement", "space_transform",
            "Volume", "march", "prepare_volume", "texture_matrix", "volume_corners",
            "anatomical_landmarks", "apply", "bids_uri", "coordsystem_for", "distances",

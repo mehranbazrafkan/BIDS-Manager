@@ -122,3 +122,81 @@ def test_one_command_arranges_the_panels() -> None:
         store.run("traces.dock", folded=["traces"])
     store.run("traces.dock", layout=dk.preset("columns").model_dump())
     assert dk.describe(store.scene.traces.dock) == "row(traces, qc, sensors)"
+
+
+# -- round 5: the image viewer's panels (request 10) ------------------------------------
+
+
+def test_the_image_viewers_arrangement_made_for_the_window() -> None:
+    planes = ["sagittal", "coronal", "axial"]
+
+    def shown(tree, keep):
+
+        return dk.describe(dk.only(tree, set(keep)))
+
+    keep = planes + ["graph", "quality"]
+    assert shown(dk.volume_tree(planes), keep) == \
+        "row(column(row(sagittal, coronal, axial), graph), quality)"
+    assert shown(dk.volume_tree(planes, arrangement="column", graph="right",
+                                quality="bottom"), keep) == \
+        "column(row(column(sagittal, coronal, axial), graph), quality)"
+    four = planes + ["render"]
+    assert shown(dk.volume_tree(four, arrangement="grid"), four) == \
+        "column(row(sagittal, coronal), row(axial, render))"
+    assert shown(dk.volume_tree(["axial", "sagittal", "coronal"], hero=True,
+                                hero_fraction=0.7), ["axial", "sagittal", "coronal"]) == \
+        "row(axial, column(sagittal, coronal))"
+    hero = dk.views_block(["axial", "sagittal", "coronal"], hero=True, hero_fraction=0.7)
+    assert hero.items[0].size == pytest.approx(0.7) and hero.items[1].size == \
+        pytest.approx(0.3)
+    tree = dk.volume_tree(planes)
+    assert sorted(dk.leaves(tree)) == sorted(dk.VOLUME_PANELS), "every panel has a place"
+
+
+def test_a_panel_put_back_takes_no_room_from_its_neighbour() -> None:
+    """A panel missing from a tree (the mosaic, the 3-D) goes beside the
+    views at their size: hidden, it took half a view's room."""
+    tree = dk.normalise(dk.split("row", dk.leaf("axial"), dk.leaf("coronal")), dk.VOLUME)
+    def parts(node):
+        yield node
+        for child in node.items:
+            yield from parts(child)
+
+    row = next(n for n in parts(tree) if n.split == "row" and any(
+        c.panel == "coronal" for c in n.items))
+    sizes = {c.panel: c.size for c in row.items if not c.split}
+    assert sizes["axial"] == sizes["coronal"] == 1.0
+    assert set(dk.leaves(tree)) == set(dk.VOLUME_PANELS)
+
+
+def test_the_image_viewers_panels_moved_like_the_signal_viewers() -> None:
+    tree = dk.volume_tree(["sagittal", "coronal", "axial"])
+    moved = dk.insert(tree, "graph", "sagittal", "right", spec=dk.VOLUME)
+
+    assert dk.describe(dk.only(moved, {"sagittal", "coronal", "axial", "graph"})) == \
+        "row(sagittal, graph, coronal, axial)"
+    with pytest.raises(ValueError):
+        dk.insert(tree, "traces", "", "left", spec=dk.VOLUME)
+    assert dk.SIGNAL.fixed == frozenset({"traces"}) and not dk.VOLUME.fixed
+
+
+def test_one_command_keeps_the_users_own_arrangement() -> None:
+    from bidsmgr.viz.store import SceneStore
+
+    store = SceneStore()
+    tree = dk.insert(dk.volume_tree(["axial"]), "graph", "axial", "right", spec=dk.VOLUME)
+    assert store.run("layout.dock", layout=tree.model_dump()) == {"layout"}
+    assert store.scene.layout.dock is not None
+    store.run("layout.dock", folded=["coronal", "coronal"])
+    assert store.scene.layout.folded == ["coronal"]
+    with pytest.raises(ValueError):
+        store.run("layout.dock", folded=["traces"])
+    store.run("layout.set", planes=["axial", "sagittal"])
+    assert store.scene.layout.dock is not None, "which planes are shown keeps it"
+    store.run("layout.set", arrangement="column")
+    assert store.scene.layout.dock is None, "an arrangement chosen: made for the window"
+    store.run("layout.dock", layout=tree.model_dump())
+    store.run("layout.dock", auto=True)
+    assert store.scene.layout.dock is None
+    store.undo()
+    assert store.scene.layout.dock is not None

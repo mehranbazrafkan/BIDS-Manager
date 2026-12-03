@@ -345,25 +345,28 @@ class TestThePanel:
     go to a window of its own."""
 
     def test_beside_and_below(self, qtbot, run):
-        from PyQt6.QtCore import Qt
-
         v, _g = _graph(qtbot, run, _bold(run))
+        p = v.presenter
         v.trigger("graph.beside")
         v.qstore.flush()
         assert v.scene.layout.graph == "right"
-        assert v.presenter.vsplit.orientation() == Qt.Orientation.Horizontal
+        g = p.dock._rects["graph"]
+        assert all(g.left() > r.right() for r in p.views.rects().values()), "beside"
         assert v.action("graph.beside").isChecked()
         v.trigger("graph.beside")
         v.qstore.flush()
-        assert v.presenter.vsplit.orientation() == Qt.Orientation.Vertical
+        g = p.dock._rects["graph"]
+        assert all(g.top() > r.bottom() for r in p.views.rects().values()), "below"
 
     def test_maximised_it_has_the_viewer(self, qtbot, run):
         v, g = _graph(qtbot, run, _bold(run))
+        p = v.presenter
         v.trigger("graph.maximize")
-        assert v.presenter.pages.isHidden() and g.isVisible()
+        assert p.dock.maximised == "graph" and g.isVisible()
+        assert not p.views.slice_canvas("axial").isVisible(), "the views out of the way"
         assert v.action("graph.maximize").isChecked()
         v.trigger("graph.maximize")
-        assert not v.presenter.pages.isHidden()
+        assert p.dock.maximised == "" and p.views.slice_canvas("axial").isVisible()
 
     def test_its_own_window_and_back(self, qtbot, run):
         v, g = _graph(qtbot, run, _bold(run))

@@ -19,17 +19,21 @@ from ....viz import reproduce
 class CommandLineDialog(QDialog):
     """Three tabs of read-only text and a Copy button."""
 
-    def __init__(self, store, parent=None) -> None:
+    def __init__(self, store, parent=None, *, texts: dict | None = None,
+                 note: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle("Command line of this view")
         self.resize(720, 360)
         lay = QVBoxLayout(self)
-        text = ("The same files, looks and crosshair, from a terminal or a script. "
-                "Render writes the 2-D planes to a PNG with no window.")
-        skipped = reproduce.plan(store)["skipped"]
-        if skipped:
-            text += (f" Not reproduced: {', '.join(skipped)} (computed in the viewer, "
-                     "there is no file to open).")
+        if texts is None:
+            text = ("The same files, looks and crosshair, from a terminal or a script. "
+                    "Render writes the 2-D planes to a PNG with no window.")
+            skipped = reproduce.plan(store)["skipped"]
+            if skipped:
+                text += (f" Not reproduced: {', '.join(skipped)} (computed in the viewer, "
+                         "there is no file to open).")
+        else:
+            text = note
         note = QLabel(text)
         note.setObjectName("sidecar-footer-summary")
         note.setWordWrap(True)
@@ -38,7 +42,7 @@ class CommandLineDialog(QDialog):
         from .. import fonts
 
         mono = fonts.font(12, mono=True)   # at the app's font size
-        self.texts: dict[str, str] = {
+        self.texts: dict[str, str] = texts if texts is not None else {
             "Open": reproduce.shell(store),
             "Render": reproduce.shell(store, render="figure.png"),
             "Python": reproduce.python(store),

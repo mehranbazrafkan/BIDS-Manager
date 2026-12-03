@@ -42,13 +42,33 @@ class _StayOpen(QObject):
     def __init__(self, menu: QMenu, after: Optional[Callable[[], None]]) -> None:
         super().__init__(menu)
         self._after = after
+        #: The item a press inside the menu started on (None: no press yet).
+        self._pressed = None
 
     def eventFilter(self, menu, event) -> bool:  # noqa: N802 - Qt naming
         kind = event.type()
+        if kind in (QEvent.Type.Show, QEvent.Type.Hide):
+            self._pressed = None
+            return False
+        if kind == QEvent.Type.MouseButtonPress:
+            # A click is a press AND a release on the same item, both in the
+            # menu. The release of the click that OPENED the menu lands on
+            # whatever item is under the pointer, with no press here: it
+            # used to trigger that item (round 6: the layout menu put a
+            # three-plane view back to axial, the display menu the map back
+            # inside the head, just by being opened).
+            self._pressed = (menu.actionAt(event.position().toPoint())
+                             if event.button() == Qt.MouseButton.LeftButton else None)
+            return False
         if kind == QEvent.Type.MouseButtonRelease:
             if event.button() != Qt.MouseButton.LeftButton:
                 return False
             action = menu.actionAt(event.position().toPoint())
+            pressed, self._pressed = self._pressed, None
+            if action is None or action is not pressed:
+                # Not a click on it: swallowed when the item would have
+                # stayed open, so Qt does not trigger it either.
+                return stays_open(action)
         elif kind == QEvent.Type.KeyPress and event.key() in (
                 Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             action = menu.activeAction()

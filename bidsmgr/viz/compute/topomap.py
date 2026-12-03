@@ -306,12 +306,22 @@ def measure_values(channels, names, key: str, factor: float = 1.0) -> np.ndarray
 
 def compact_names(groups) -> list[str]:
     """Short labels for sensors drawn on a map: the prefix every name shares
-    left out when it is letters (``MEG``, ``EEG ``), and a gradiometer pair
-    written once (``0122/3``). ``groups``: per location, its channel names."""
+    left out when it is letters (``MEG``, ``EEG ``), a suffix every name
+    shares left out when it is a CTF system's number (``-4304``), and a
+    gradiometer pair written once (``0122/3``). ``groups``: per location, its
+    channel names."""
     import os
     import re
 
     flat = [n for g in groups for n in g]
+    # A CTF system writes its serial number after every name
+    # ("MLC11-4304"): the same for all, so it says nothing on a map.
+    suffix = ""
+    ends = {m.group(0) for m in (re.search(r"-\d+$", n) for n in flat) if m}
+    if len(ends) == 1 and flat and all(n.endswith(next(iter(ends))) for n in flat):
+        suffix = next(iter(ends))
+        flat = [n[:-len(suffix)] for n in flat]
+        groups = [tuple(n[:-len(suffix)] for n in g) for g in groups]
     prefix = os.path.commonprefix(flat) if len(flat) > 1 else ""
     prefix = re.match(r"[A-Za-z _-]*", prefix).group(0) if prefix else ""
     # Never the whole of a name ("Cz" and "C3" share "C"), never one letter
@@ -472,23 +482,32 @@ def _by_position(x: float, y: float) -> tuple[str, str]:
 
 def brain_regions(names, xy=None, info=None) -> dict[str, tuple[str, str]]:
     """Each channel's brain region as ``(side, lobe)``: a Neuromag channel by
-    MNE's Vectorview selections, a CTF channel by its name (``MLF`` left
-    frontal, ``MZC`` midline central), an EEG electrode by its 10-20 name,
-    anything else by its position (``xy``)."""
+    MNE's Vectorview selections (its "Vertex" sensors central), a CTF channel
+    by its name (``MLF`` left frontal, ``MZC`` midline central), an EEG
+    electrode by its 10-20 name, anything else by its position (``xy``)."""
     names = list(names)
     out: dict[str, tuple[str, str]] = {}
     if info is not None:
         try:
             import mne
 
+            # MNE's "Vertex" selection is a subset of the parietal ones: the
+            # sensors over the central sulcus, central on every other
+            # system (CTF's MLC/MRC, EEG's C row), so central here too, on
+            # the side its parietal selection says.
+            vertex = set(mne.read_vectorview_selection("Vertex", info=info))
             for selection, region in _VECTORVIEW.items():
                 for n in mne.read_vectorview_selection(selection, info=info):
                     if n in names and n not in out:
-                        out[n] = region
+                        out[n] = (region[0], "central") if n in vertex else region
         except Exception:  # noqa: BLE001 - not a Vectorview/TRIUX recording
             pass
     import re
 
+    # A cap named in banks (BioSemi's A1..D32, A1..H32) shares names with
+    # the 10-20 system by accident: its C bank is not the central row. Such
+    # a cap's regions come from where its electrodes are.
+    banked = sum(1 for n in names if re.fullmatch(r"[ABDEGH]\d{1,2}", n.strip()))
     for k, n in enumerate(names):
         if n in out:
             continue
@@ -496,7 +515,9 @@ def brain_regions(names, xy=None, info=None) -> dict[str, tuple[str, str]]:
         if ctf:
             out[n] = (_CTF_SIDE[ctf.group(1)], _CTF_LOBE[ctf.group(2)])
             continue
-        ten = _ten_twenty(n.split()[-1] if n.split() else n)
+        word = n.split()[-1] if n.split() else n
+        ten = None if (banked >= 8 and re.fullmatch(r"[A-H]\d{1,2}", word)) \
+            else _ten_twenty(word)
         if ten is not None:
             out[n] = ten
         elif xy is not None and k < len(xy):

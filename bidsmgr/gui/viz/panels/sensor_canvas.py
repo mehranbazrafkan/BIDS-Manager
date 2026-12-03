@@ -149,6 +149,80 @@ def lobe_colour(theme, lobe: str) -> str:
     return theme.series(topomap.LOBES.index(lobe) if lobe in topomap.LOBES else 5)
 
 
+#: One row of the region legend, and the gap between its entries.
+LEGEND_ROW_PX = 18
+LEGEND_GAP_PX = 24
+
+
+def legend_rows(lobes, width: float, metrics) -> list[list[str]]:
+    """The legend's entries in rows that fit ``width`` (a narrow panel cut
+    the last ones off: round 5)."""
+    rows: list[list[str]] = [[]]
+    used = 0.0
+    room = max(1.0, width - fonts.px(16))
+    for lobe in lobes:
+        w = fonts.px(16) + metrics.horizontalAdvance(lobe.capitalize())
+        if rows[-1] and used + fonts.px(LEGEND_GAP_PX) - fonts.px(8) + w > room:
+            rows.append([])
+            used = 0.0
+        if rows[-1]:
+            used += fonts.px(LEGEND_GAP_PX) - fonts.px(8)
+        rows[-1].append(lobe)
+        used += w
+    return rows if rows[0] else []
+
+
+def legend_height(lobes, width: float) -> int:
+    """The height the region legend takes in ``width``."""
+    from PyQt6.QtGui import QFontMetrics
+
+    if not lobes:
+        return 0
+    metrics = QFontMetrics(fonts.font(fonts.SMALL_PX))
+    return len(legend_rows(lobes, width, metrics)) * fonts.px(LEGEND_ROW_PX) + fonts.px(4)
+
+
+def paint_region_legend(p: QPainter, theme, lobes, rect: QRectF,
+                        chosen=None) -> list[tuple[QRectF, str]]:
+    """The brain regions, rows centred in ``rect`` (wrapped where they do
+    not fit), each swatch filled as its zone is; with regions ``chosen``
+    (shown alone in the traces), the others dimmed. Returns where each entry
+    is (a click on one shows its channels)."""
+    fill_alpha, edge_alpha = ZONE_ALPHA[bool(theme.dark)]
+    p.setFont(fonts.font(fonts.SMALL_PX))
+    metrics = p.fontMetrics()
+    gap = fonts.px(LEGEND_GAP_PX)
+    chosen = set(chosen or [])
+    hits: list[tuple[QRectF, str]] = []
+    y = rect.top()
+    for row in legend_rows(lobes, rect.width(), metrics):
+        total = sum(metrics.horizontalAdvance(lobe.capitalize()) + gap for lobe in row) - \
+            fonts.px(8)
+        x = max(rect.left() + fonts.px(8), rect.center().x() - total / 2.0)
+        for lobe in row:
+            dim = bool(chosen) and lobe not in chosen
+            colour = lobe_colour(theme, lobe)
+            text = lobe.capitalize()
+            swatch = QRectF(x, y + fonts.px(2), fonts.px(12), fonts.px(11))
+            pen = QPen(_qcolor(colour, edge_alpha // (3 if dim else 1)))
+            pen.setWidthF(1.0)
+            p.setPen(pen)
+            # Twice the zone's opacity: a small swatch reads paler.
+            p.setBrush(_qcolor(colour, min(255, fill_alpha * 2) // (3 if dim else 1)))
+            p.drawRoundedRect(swatch, 2, 2)
+            p.setFont(fonts.font(fonts.SMALL_PX, bold=lobe in chosen))
+            p.setPen(_qcolor(theme.dim if lobe not in chosen else theme.plot_foreground,
+                             110 if dim else 255))
+            p.drawText(QPointF(x + fonts.px(16), y + fonts.px(3) + metrics.ascent() - 1),
+                       text)
+            width = fonts.px(16) + metrics.horizontalAdvance(text)
+            hits.append((QRectF(x - fonts.px(3), y - fonts.px(2), width + fonts.px(6),
+                                fonts.px(LEGEND_ROW_PX)), lobe))
+            x += metrics.horizontalAdvance(text) + gap
+        y += fonts.px(LEGEND_ROW_PX)
+    return hits
+
+
 def paint_cross(p: QPainter, rect: QRectF, theme, width: float) -> None:
     """A bad channel's cross over ``rect``: the error colour on a dark halo,
     so it reads over any value's colour (red on a red cell did not)."""
@@ -188,6 +262,9 @@ class TopomapCanvas(QWidget):
 
     #: A sensor was clicked: its channel names (a gradiometer pair: two).
     clicked = pyqtSignal(tuple)
+    #: A region of the legend was clicked: its lobe (round 5: its channels
+    #: alone in the traces).
+    region_clicked = pyqtSignal(str)
 
     def __init__(self, ctx, parent=None) -> None:
         super().__init__(parent)
@@ -207,7 +284,14 @@ class TopomapCanvas(QWidget):
         self.box_labels: dict[str, str] = {}
         self.channel_values: dict[str, float] = {}
         self.channel_kind: dict[str, str] = {}
+        #: Each channel's sensor in words (``viz.data.sensors.sensor_words``):
+        #: said when it is hovered.
+        self.sensor_words: dict[str, str] = {}
         self.regions: Optional[dict] = None
+        #: The lobes shown alone in the traces (the legend marks them), and
+        #: where the legend's entries were painted.
+        self.chosen_regions: list[str] = []
+        self._legend_hits: list = []
         # Either.
         self.scales: list[Scale] = []
         self.caption = ""
@@ -417,10 +501,17 @@ class TopomapCanvas(QWidget):
             reach = max(reach, 1.12)
         return reach * 1.03
 
-    def _legend_height(self) -> int:
+    def _legend_lobes(self) -> list[str]:
+        """The regions the boxes shown lie in, front to back."""
         if not (self.boxes and self.regions):
-            return 0
-        return fonts.px(22)
+            return []
+        shown = {n for box in self.boxes for n in box.channels}
+        present = {lobe for name, (_side, lobe) in self.regions.items() if name in shown}
+        return [lobe for lobe in topomap.LOBES if lobe in present]
+
+    def _legend_height(self) -> int:
+        lobes = self._legend_lobes()
+        return legend_height(lobes, self.width()) + fonts.px(2) if lobes else 0
 
     def _layout_rects(self) -> tuple[QRectF, QRectF, QRectF]:
         """The map's area (what a zoomed map may fill), its fitted square,
@@ -924,32 +1015,12 @@ class TopomapCanvas(QWidget):
 
     def _paint_legend(self, p: QPainter) -> None:
         """The brain regions shown, left to right, each swatch filled as its
-        zone is."""
-        theme = self.ctx.theme
-        fill_alpha, edge_alpha = ZONE_ALPHA[bool(theme.dark)]
-        shown = {n for box in self.boxes for n in box.channels}
-        present = {lobe for name, (_side, lobe) in (self.regions or {}).items()
-                   if name in shown}
-        lobes = [lobe for lobe in topomap.LOBES if lobe in present]
-        p.setFont(fonts.font(fonts.SMALL_PX))
-        metrics = p.fontMetrics()
+        zone is (a click on one shows its channels alone in the traces)."""
+        lobes = self._legend_lobes()
         y = self.height() - self._caption_height() - self._legend_height() + fonts.px(4)
-        total = sum(metrics.horizontalAdvance(lobe.capitalize()) + fonts.px(24)
-                    for lobe in lobes)
-        x = max(fonts.px(8), (self.width() - total) / 2.0)
-        for lobe in lobes:
-            colour = lobe_colour(theme, lobe)
-            swatch = QRectF(x, y + fonts.px(2), fonts.px(12), fonts.px(11))
-            pen = QPen(_qcolor(colour, edge_alpha))
-            pen.setWidthF(1.0)
-            p.setPen(pen)
-            # Twice the zone's opacity: a small swatch reads paler.
-            p.setBrush(_qcolor(colour, min(255, fill_alpha * 2)))
-            p.drawRoundedRect(swatch, 2, 2)
-            p.setPen(_qcolor(theme.dim))
-            p.drawText(QPointF(x + fonts.px(16), y + fonts.px(3) + metrics.ascent() - 1),
-                       lobe.capitalize())
-            x += metrics.horizontalAdvance(lobe.capitalize()) + fonts.px(24)
+        self._legend_hits = paint_region_legend(
+            p, self.ctx.theme, lobes, QRectF(0, y, self.width(), self._legend_height()),
+            chosen=self.chosen_regions)
 
     # -- pointer -------------------------------------------------------------
 
@@ -978,23 +1049,40 @@ class TopomapCanvas(QWidget):
         k = int(np.argmin(d))
         return k if d[k] <= fonts.px(10) else None
 
+    def _named(self, names) -> str:
+        """Channels named with what each sensor is (``MEG1012, planar
+        gradiometer``; a location's pair once: ``MEG1012 / MEG1013, planar
+        gradiometers``) and their region (round 6, request 9c)."""
+        names = list(names)
+        words = [self.sensor_words.get(n, "") for n in names]
+        text = " / ".join(names)
+        kinds = list(dict.fromkeys(w for w in words if w))
+        if len(kinds) == 1:
+            text += f", {kinds[0]}" + ("s" if len(names) > 1 else "")
+        elif kinds:
+            text = " / ".join(f"{n} ({w})" if w else n for n, w in zip(names, words))
+        region = next(((self.regions or {}).get(n) for n in names
+                       if (self.regions or {}).get(n)), None)
+        if region:
+            text += f" ({topomap.region_title(*region)})"
+        return text
+
     def describe_channel(self, name: str) -> str:
         value = self.channel_values.get(name, np.nan)
         scale = self.scale_of(self.channel_kind.get(name))
-        region = (self.regions or {}).get(name)
-        where = f" ({topomap.region_title(*region)})" if region else ""
+        text = self._named([name])
         if not np.isfinite(value) or scale is None:
-            return name + where
-        return f"{name}{where}: {self._fmt.format(value)} {scale.unit}".rstrip()
+            return text
+        return f"{text}: {self._fmt.format(value)} {scale.unit}".rstrip()
 
     def describe(self, k) -> str:
         if isinstance(k, str):
             return self.describe_channel(k)
-        name = " / ".join(self.pairs[k])
+        text = self._named(self.pairs[k])
         value = self.values[k] if k < self.values.size else np.nan
         if not np.isfinite(value):
-            return name
-        return f"{name}: {self._fmt.format(value)} {self.unit}".rstrip()
+            return text
+        return f"{text}: {self._fmt.format(value)} {self.unit}".rstrip()
 
     def zoom_at(self, x: float, y: float, factor: float) -> None:
         """Zoom by ``factor`` keeping the head point under ``(x, y)`` where
@@ -1074,6 +1162,11 @@ class TopomapCanvas(QWidget):
                 self.unsetCursor()
             else:
                 pos = event.position()
+                for rect, lobe in self._legend_hits:
+                    if rect.contains(pos):
+                        self.region_clicked.emit(lobe)
+                        event.accept()
+                        return
                 k = self.sensor_at(pos.x(), pos.y())
                 if k is not None:
                     self.clicked.emit((k,) if isinstance(k, str) else tuple(self.pairs[k]))
@@ -1084,4 +1177,5 @@ class TopomapCanvas(QWidget):
 
 __all__ = ["CONTOURS", "MARKER_EDGE", "MARKER_FILL", "Scale", "TopomapCanvas", "ZOOM_MAX",
            "bar_width", "lobe_colour", "make_scale", "paint_colour_bar", "paint_cross",
-           "paint_note", "swatch_icon"]
+           "legend_height", "legend_rows", "paint_note", "paint_region_legend",
+           "swatch_icon"]

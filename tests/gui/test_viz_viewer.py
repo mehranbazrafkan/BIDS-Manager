@@ -826,19 +826,28 @@ def test_each_kind_remembers_the_layout_you_gave_it(qtbot, ds, no_gpu) -> None:
     assert state["mri.func"]["mode"] == "single" and state["mri.anat"]["mode"] == "hero"
 
 
-def test_the_graph_height_is_remembered(qtbot, ds, no_gpu) -> None:
+def test_the_arrangement_is_remembered_for_its_kind(qtbot, ds, no_gpu) -> None:
+    """Round 5, request 10: the time course's room (a handle dragged, a
+    panel moved) is the user's arrangement, kept for the next BOLD."""
+    from bidsmgr.viz import dock as dk
+
     viewer, _graph = _with_graph(qtbot, ds)
-    split = viewer.presenter.vsplit
-    total = sum(split.sizes())
-    split.setSizes([int(total * 0.5), total - int(total * 0.5)])
-    viewer.presenter.remember_sizes("volume.graph", split)
-    qtbot.waitUntil(lambda: "volume.graph" in SettingsHub.instance().settings.layout_sizes,
-                    timeout=3000)
+    tree = dk.volume_tree(viewer.presenter.views.tiles)
+    column = tree.items[0]
+    column.items[0].size, column.items[1].size = 1.0, 1.0      # the time course: half
+    viewer.run("layout.dock", layout=tree.model_dump())
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: (SettingsHub.instance().settings.layout_state.get("mri.func", {})
+                             .get("layout", {}).get("dock") is not None), timeout=3000)
     fresh = _open(qtbot, _viewer(qtbot), _bold(ds), ds)
     fresh.qstore.flush()
     qtbot.waitUntil(lambda: bool(fresh.canvases("graph")), timeout=5000)
-    a, b = fresh.presenter.vsplit.sizes()
-    assert a / (a + b) == pytest.approx(0.5, abs=0.05)
+    p = fresh.presenter
+    assert p.ctx.scene.layout.dock is not None
+    g = p.dock._rects["graph"]
+    views = p.views.rects()
+    top = min(r.top() for r in views.values())
+    assert g.height() / (g.bottom() - top) == pytest.approx(0.5, abs=0.05)
 
 
 def test_a_saved_view_applies_to_another_image(qtbot, ds, no_gpu) -> None:
@@ -1527,12 +1536,14 @@ class TestRestoringDefaults:
         viewer.run("view.flag", flag="radiological")
         viewer.qstore.flush()
         insp = viewer.presenter.inspector
-        assert insp.section("layout").header.resettable
+        assert insp.section("view").header.resettable
         assert not insp.section("layers").header.resettable, "the layers are content"
-        insp.section("layout").header.reset_clicked.emit()
-        assert viewer.scene.layout == LayoutState()
-        assert viewer.scene.display.radiological, "the other sections untouched"
-        viewer.store.undo()
+        with pytest.raises(KeyError):
+            insp.section("layout")                  # the arrangement is the Layout menu's
+        insp.section("view").header.reset_clicked.emit()
+        viewer.qstore.flush()
+        assert not viewer.scene.display.radiological
+        assert viewer.scene.layout != LayoutState(), "the other sections untouched"
         assert viewer.scene.layout.arrangement == "grid"
 
     def test_the_layer_display_goes_back_to_how_it_opened(self, qtbot, ds, no_gpu):
@@ -1562,8 +1573,18 @@ class TestToolbarByPurpose:
     def test_one_layout_menu_holds_planes_and_layouts(self, qtbot, ds, no_gpu):
         viewer = _open(qtbot, _viewer(qtbot), _t1(ds), ds)
         texts = [a.text() for a in viewer.presenter.layout_button.menu().actions() if a.text()]
-        assert texts[:3] == ["Axial view", "Coronal view", "Sagittal view"]
+        start = texts.index("Axial view")
+        assert texts[start:start + 3] == ["Axial view", "Coronal view", "Sagittal view"]
         assert "Mosaic of many slices (lightbox)" in texts
+        # The arrangements: a row of diagrams under the multi-view (round 6).
+        from .test_viz_round6 import _button
+
+        viewer.run("view.mode", mode="multi")
+        viewer.qstore.flush()
+        menu = viewer.presenter.layout_button.menu()
+        viewer.presenter._fill_layout_menu(menu)
+        assert _button(menu, "grid").text() == "Grid"
+        assert _button(menu, "auto").text() == "Adaptive"
         assert viewer.button("view.axial") is None, "no separate plane buttons"
 
     def test_the_side_tab_opens_and_closes_the_controls(self, qtbot, ds, no_gpu):

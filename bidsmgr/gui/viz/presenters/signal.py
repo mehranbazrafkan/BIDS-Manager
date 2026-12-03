@@ -20,11 +20,12 @@ import logging
 from pathlib import Path
 from typing import Any, Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6 import sip
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProxyStyle, QPushButton,
-    QScrollArea, QStackedWidget, QStyle, QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton,
+    QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ...dialog_chrome import run_modal
@@ -37,7 +38,7 @@ from ....viz.scene import Scene, SignalLayer, SourceRef, TracesState
 from ...widgets.primitives import ElidedLabel
 from ..context import ViewerContext
 from ..controls import NumberControl
-from ..menus import popup_menu
+from ..menus import keep_open, popup_menu
 
 log = logging.getLogger(__name__)
 
@@ -51,61 +52,16 @@ _DECIMALS = 3
 #: spectrum; then leaving it. Everything else is in the controls column
 #: (``panels.signal_controls``), grouped the same way.
 TOOLBAR_ROWS = (
-    ("widget:count", "widget:scale", "traces.reset", "|", "widget:preset", "|",
+    ("widget:count", "widget:regions", "widget:scale", "traces.reset", "|", "widget:preset",
+     "|",
      "traces.quality", "traces.sensors", "annotate.toggle", "review.save", "|", "widget:psd",
-     "widget:layout", "stretch",
+     "widget:layout", "widget:save", "stretch",
      "help.shortcuts", "signal.close"),
 )
 
 #: The width of a slider in the toolbar: enough to aim, not so much that
 #: three of them push the toggles onto another line.
 _TOOLBAR_SLIDER_PX = 84
-
-
-class _DiagramIcons(QProxyStyle):
-    """A menu's icons as large as the layout diagrams (a menu draws its
-    icons at the style's small-icon size, 16 px)."""
-
-    def __init__(self, owner) -> None:
-        super().__init__()
-        self.setParent(owner)          # kept alive by the menu
-
-    def pixelMetric(self, metric, option=None, widget=None):  # noqa: N802
-        if metric == QStyle.PixelMetric.PM_SmallIconSize:
-            from .. import fonts
-
-            return fonts.px(34)
-        return super().pixelMetric(metric, option, widget)
-
-
-def layout_icon(tree, theme):
-    """A preset as a small diagram: the traces in the dim ink, the QC plots
-    and the sensor map in two plot colours, as the panels lie."""
-    from PyQt6.QtCore import QRectF
-    from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
-
-    from ....viz import dock
-    from ....viz.theme import parse_colour
-    from .. import fonts
-
-    w, h = fonts.px(34), fonts.px(22)
-    ratio = 2.0
-    pix = QPixmap(int(w * ratio), int(h * ratio))
-    pix.setDevicePixelRatio(ratio)
-    pix.fill(QColor(0, 0, 0, 0))
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    colours = {"traces": theme.dim, "qc": theme.series(1), "sensors": theme.series(3)}
-    for panel, (x, y, pw, ph) in dock.rects(dock.normalise(tree), 1.0, 1.0, w - 2.0,
-                                            h - 2.0, gap=2.0).items():
-        ink = QColor(*parse_colour(colours.get(panel, theme.dim)))
-        fill = QColor(ink)
-        fill.setAlpha(110 if panel != "traces" else 60)
-        p.setPen(ink)
-        p.setBrush(fill)
-        p.drawRoundedRect(QRectF(x, y, pw, ph).adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0)
-    p.end()
-    return QIcon(pix)
 
 
 def _read_meta(path) -> dict:
@@ -161,6 +117,8 @@ class SignalPresenter:
         #: browsed). A host whose user already asked to SEE it (the
         #: Converter's preview) sets this: the signal follows the card.
         self.load_on_open = False
+        #: A saved scene being opened: applied once its recording is read.
+        self._pending_scene: Optional[dict] = None
         from PyQt6.QtCore import QTimer
 
         self._memory_timer = QTimer(viewer)
@@ -437,6 +395,12 @@ class SignalPresenter:
             "reason) and segments (all it flagged, or by why). Undoable; saved only with "
             "Save to dataset.")
         self._qc_mark_menu.aboutToShow.connect(self._fill_qc_mark_menu)
+        self.qc_runs_button, self._qc_runs_menu = menu_button(
+            "Runs", "history",
+            "Every QC run of this recording, kept with the dataset: open one again (its "
+            "parameters, what it found, what was marked from it) or delete runs. A new run "
+            "first takes back what the previous one marked.")
+        self._qc_runs_menu.aboutToShow.connect(self._fill_qc_runs_menu)
         report = QPushButton("Report...")
         report.setObjectName("tb-btn")
         report.setToolTip("Every channel and every flagged segment, with the reasons, and "
@@ -477,6 +441,15 @@ class SignalPresenter:
         self._quality: Optional[dict] = None
         #: (recording, parameters) the QC on screen was computed for.
         self._quality_of: Optional[tuple] = None
+        #: The QC run on screen (an id in the recording's runs), runs kept in
+        #: memory where the dataset cannot be written (view only), and the
+        #: marks of a run being opened again, put back once it is computed.
+        self._qc_run_id: Optional[str] = None
+        self._qc_runs_memory: dict[str, list] = {}
+        #: Results of runs that could not be kept in a dataset, this session.
+        self._qc_results_memory: dict[tuple, dict] = {}
+        self._qc_inputs: dict = {}
+        self._pending_run_marks: Optional[dict] = None
         return row
 
     # -- the QC plots ----------------------------------------------------------
@@ -615,7 +588,8 @@ class SignalPresenter:
             return
         if want and (not paths or any(
                 p in ("traces.sensors", "traces.time", "cursor.time", "traces.filter",
-                      "traces.look", "traces.quality", "scene") or p.startswith("sources")
+                      "traces.look", "traces.quality", "traces.channels", "scene")
+                or p.startswith("sources")
                 for p in paths)):
             panel.refresh()
 
@@ -724,12 +698,32 @@ class SignalPresenter:
             from ....viz.compute.meeg_qc import quality
             from ....viz.data.signal import line_frequency
 
+            # Every run is its own: what the previous run marked is taken
+            # back first (one undoable step), so a channel it marked is
+            # checked again and can be unmarked (round 5: it stayed grey,
+            # left out of the new check and out of reach of Unmark).
             self._quality_of = key
             self._quality = None
+            self._qc_run_id = None
+            marks = tr.qc_marks
+            if marks.channels or marks.segments:
+                # Directly, not through _run_ui: a sync must not skip it.
+                self.ctx.run("qc.unmark")
+            line_freq = line_frequency(src)
+            exclude = bad_channels(self.ctx.store)
+            self._qc_inputs = self._quality_inputs(src, line_freq, exclude)
+            # Kept from an earlier run with these parameters on this
+            # recording: read back, not computed again (round 6, request 7).
+            kept = self._kept_quality(settings)
+            if kept is not None:
+                run, result = kept
+                if not self._pending_run_marks:
+                    self._pending_run_marks = dict(run.get("marks") or {})
+                self._quality_ready(result, kept=True)
+                return
             self.viewer.loading_changed.emit(True, "Running QC on the recording")
             self.ctx.jobs.start("quality", self._generation, quality, src,
-                                settings=settings, line_freq=line_frequency(src),
-                                exclude=bad_channels(self.ctx.store))
+                                settings=settings, line_freq=line_freq, exclude=exclude)
         shown = on and self._quality is not None and self._quality_of == key
         if self.dock.is_shown("qc") != shown:
             self.dock.set_shown("qc", shown)
@@ -740,6 +734,55 @@ class SignalPresenter:
             flags = self._quality_flags() if shown else {}
             if flags != getattr(self._traces, "quality_flags", {}):
                 self._traces.set_quality_flags(flags)
+
+    @staticmethod
+    def _quality_inputs(src, line_freq, exclude) -> dict:
+        """What a QC result depends on besides its parameters and the file
+        (``qc_cache`` checks the file): the sampling rate and length (a
+        resampled recording is another), the channels left out, the mains
+        frequency."""
+        return {"sfreq": float(src.sfreq), "n_times": int(src.n_times),
+                "exclude": sorted(exclude),
+                "line_freq": None if line_freq is None else float(line_freq)}
+
+    def _kept_quality(self, settings) -> Optional[tuple[dict, dict]]:
+        """The run with ``settings`` on this recording's inputs and its kept
+        result, when both are there and still hold; else None."""
+        from ....viz import qc_runs
+
+        src = self.source
+        if src is None:
+            return None
+        run = qc_runs.find_run(self.qc_runs(), settings.model_dump(mode="json"),
+                               self._qc_inputs)
+        if run is None:
+            return None
+        root = self._qc_runs_root()
+        if root is None:
+            result = self._qc_results_memory.get((str(src.path), run.get("id")))
+        else:
+            result = qc_runs.kept_result(root, src.path, run)
+        return (run, result) if result is not None else None
+
+    def _quality_ready(self, result: dict, *, kept: bool = False) -> None:
+        """A QC result on screen: computed now, or (``kept``) read back."""
+        self.viewer.loading_changed.emit(False, "")
+        self._quality = result
+        if self.source is not None:
+            from ....viz.compute.meeg_qc import qc_events
+
+            # The beats and blinks become an event source (Events menu,
+            # and Show events for a recording with none of its own).
+            self.source.events_qc = qc_events(result)
+            self.sync_widgets()
+            self.viewer.refresh_actions()
+        self._record_qc_run(result, kept=kept)
+        self._sync_quality()
+        self._sync_sensor_map(("traces.quality",))
+        self.controls.sync()
+        how = "read back from the last run with these parameters" if kept else ""
+        self.viewer.status_message.emit(f"QC: {result['summary']}"
+                                        + (f" ({how})" if how else ""))
 
     def _quality_flags(self) -> dict:
         tokens = {"noisy": "warning", "flat": "accent", "uncorrelated": "warning",
@@ -820,63 +863,80 @@ class SignalPresenter:
                 by_label.setdefault(name, []).append((float(t), step))
         return by_label
 
-    def mark_channels(self, reasons=None) -> int:
+    def mark_channels(self, reasons=None, names=None) -> int:
         """The channels QC found marked bad: the suggested ones (flat, noisy,
-        uncorrelated), or those with any of ``reasons``. One undoable step."""
-        names = self._qc_channels(reasons)
+        uncorrelated), or those with any of ``reasons`` (or ``names`` from
+        the report). One undoable step; QC's own marks, so a new run or
+        Unmark takes them back."""
+        names = list(names) if names is not None else self._qc_channels(reasons)
         if not names:
             return 0
-        self._run_ui("channels.set_bad", names=names)
+        self._run_ui("qc.mark", channels=names)
         self.viewer.status_message.emit(
             f"{len(names)} channel{'s' if len(names) != 1 else ''} marked bad; Save to "
             "dataset writes them into the run's _channels.tsv")
         return len(names)
 
-    def _qc_segments_marked(self, label=None) -> dict[str, list]:
-        """The flagged segments marked bad now, as QC marks them (a bad
-        segment with QC's label over one of its segments), by label."""
+    def qc_marked_channels(self, reasons=None) -> list[str]:
+        """The channels QC marked that are bad now: all of them, or those the
+        run on screen found with any of ``reasons``."""
+        from ....viz.commands.signal import bad_channels
+
+        marked = set(self.ctx.scene.traces.qc_marks.channels) & bad_channels(self.ctx.store)
+        if reasons is None:
+            return sorted(marked)
+        found = set(self._qc_channels(reasons, marked=True))
+        return sorted(marked & found)
+
+    def qc_marked_segments(self, label=None) -> list:
+        """The bad segments QC added that are there now (all, or ``label``'s)."""
         from ....viz.commands.signal import bad_spans
 
         spans = bad_spans(self.ctx.store)
-        out: dict[str, list] = {}
-        for name, segments in self._qc_segments(label).items():
-            hits = [(t, d) for t, d in segments
-                    if any(sp.label == name and sp.onset < t + d and t < sp.onset + sp.duration
-                           for sp in spans)]
-            if hits:
-                out[name] = hits
-        return out
+        return [sp for sp in self.ctx.scene.traces.qc_marks.segments
+                if sp in spans and (label is None or sp.label == label)]
 
     def unmark_channels(self, reasons=None) -> int:
-        """The channels QC found (suggested, or with any of ``reasons``)
-        that are marked bad, marked good again. One undoable step."""
-        names = self._qc_channels(reasons, marked=True)
+        """The channels QC marked (all of them, or those the run on screen
+        found with any of ``reasons``) marked good again; one marked by hand
+        stays bad. One undoable step."""
+        names = self.qc_marked_channels(reasons)
         if not names:
             return 0
-        self._run_ui("channels.set_bad", names=names, bad=False)
+        self._run_ui("qc.unmark", channels=names, segments=False)
         self.viewer.status_message.emit(
             f"{len(names)} channel{'s' if len(names) != 1 else ''} no longer marked bad")
         return len(names)
 
     def unmark_segments(self, label=None) -> int:
-        """The bad segments QC's marks made (all, or ``label``'s) deleted;
-        a segment drawn by hand with another label stays."""
-        n = 0
-        for name, segments in self._qc_segments_marked(label).items():
-            self._run_ui("annotate.remove_many", segments=segments, label=name)
-            n += len(segments)
+        """The bad segments QC added (all, or ``label``'s) deleted; a segment
+        drawn by hand stays."""
+        n = len(self.qc_marked_segments(label))
+        if not n:
+            return 0
+        self._run_ui("qc.unmark", channels=[], labels=[label] if label else None)
+        self.viewer.status_message.emit(
+            f"{n} flagged segment{'s' if n != 1 else ''} no longer marked bad")
+        return n
+
+    def unmark_all(self) -> int:
+        """Everything QC marked, taken back in one undoable step."""
+        n = len(self.qc_marked_channels()) + len(self.qc_marked_segments())
         if n:
+            self._run_ui("qc.unmark")
             self.viewer.status_message.emit(
-                f"{n} flagged segment{'s' if n != 1 else ''} no longer marked bad")
+                f"Everything QC marked is no longer marked bad ({n})")
         return n
 
     def mark_segments(self, label=None) -> int:
         """The flagged segments as bad segments, labelled by why
-        (``BAD_muscle``, ``BAD_jump``, ``BAD_noise``), or only ``label``'s."""
-        n = 0
-        for name, segments in self._qc_segments(label).items():
-            self._run_ui("annotate.add_many", segments=segments, label=name)
-            n += len(segments)
+        (``BAD_muscle``, ``BAD_jump``, ``BAD_noise``), or only ``label``'s;
+        QC's own marks, one undoable step."""
+        found = self._qc_segments(label)
+        segments = [(t, d, name) for name, pairs in found.items() for t, d in pairs]
+        n = len(segments)
+        if n:
+            self._run_ui("qc.mark", segments=segments)
         if n:
             self.viewer.status_message.emit(
                 f"{n} flagged segment{'s' if n != 1 else ''} marked bad; Save to dataset "
@@ -926,25 +986,514 @@ class SignalPresenter:
             item(by_why, text, len(segments.get(label, [])),
                  f"The segments flagged for {text.lower()}, labelled {label}",
                  lambda lab=label: self.mark_segments(lab), after=f", as {label}")
-        menu_section(menu, "Unmark")
-        item(menu, "Suggested channels", len(self._qc_channels(marked=True)),
-             "The channels QC suggests that are marked bad now, marked good again "
-             "(however they were marked)", self.unmark_channels)
+        menu_section(menu, "Unmark what QC marked")
+        everything = len(self.qc_marked_channels()) + len(self.qc_marked_segments())
+        item(menu, "Everything QC marked", everything,
+             "Every channel and segment marked from QC, marked good again (whatever "
+             "run marked them; those marked by hand stay)", self.unmark_all)
+        item(menu, "Channels", len(self.qc_marked_channels()),
+             "The channels marked from QC, marked good again", self.unmark_channels)
         by_reason = submenu(menu, "Channels by reason")
         by_reason.setToolTipsVisible(True)
         for reason, text, tip in self.CHANNEL_REASONS:
-            item(by_reason, text, len(self._qc_channels((reason,), marked=True)), tip,
+            item(by_reason, text, len(self.qc_marked_channels((reason,))),
+                 tip + " (as the QC on screen found them)",
                  lambda r=reason: self.unmark_channels((r,)))
-        marked = self._qc_segments_marked()
-        item(menu, "Flagged segments", sum(len(v) for v in marked.values()),
-             "The bad segments QC's marks made, deleted (one drawn by hand with another "
-             "label stays)", self.unmark_segments)
+        item(menu, "Segments", len(self.qc_marked_segments()),
+             "The bad segments QC added, deleted (one drawn by hand stays)",
+             self.unmark_segments)
         by_why = submenu(menu, "Segments by why")
         by_why.setToolTipsVisible(True)
         for label, text in self.SEGMENT_LABELS:
-            item(by_why, text, len(marked.get(label, [])),
-                 f"The segments marked {label} over what QC flagged for {text.lower()}",
-                 lambda lab=label: self.unmark_segments(lab))
+            item(by_why, text, len(self.qc_marked_segments(label)),
+                 f"The segments QC marked {label}", lambda lab=label: self.unmark_segments(lab))
+        menu_section(menu, "When QC finishes")
+        auto = menu.addAction("Mark what it finds at once")
+        auto.setCheckable(True)
+        auto.setChecked(bool(self.ctx.settings.qc.mark_found))
+        auto.setToolTip(type(self.ctx.settings.qc).model_fields["mark_found"].description)
+        auto.triggered.connect(lambda on: self.ctx.settings_hub.update(
+            lambda st: setattr(st.qc, "mark_found", bool(on))))
+
+    # -- QC runs ---------------------------------------------------------------
+
+    def _qc_runs_root(self) -> Optional[Path]:
+        """The dataset the recording's runs are kept in, or None (a folder
+        open view only, or a recording outside a dataset: kept in memory)."""
+        return self.dataset_root()
+
+    def dataset_root(self) -> Optional[Path]:
+        """The BIDS dataset holding the recording, when it can be written
+        (QC runs and scenes are kept there), else None."""
+        from ....viz.bids import dataset_root
+
+        if self.source is None or getattr(self.viewer, "read_only", False):
+            return None
+        # Only into a BIDS dataset (the one holding the recording): a raw
+        # folder previewed from the Converter is never written into.
+        for root in (dataset_root(self.source.path), self.viewer.current_root()):
+            if root is not None and (Path(root) / "dataset_description.json").is_file():
+                return Path(root)
+        return None
+
+    def qc_runs(self) -> list[dict]:
+        """This recording's QC runs, the newest first."""
+        from ....viz import qc_runs
+
+        if self.source is None:
+            return []
+        root = self._qc_runs_root()
+        if root is None:
+            return list(self._qc_runs_memory.get(str(self.source.path), []))
+        return qc_runs.load_runs(root, self.source.path)
+
+    def _write_qc_runs(self, runs: list[dict]) -> None:
+        from ....viz import qc_runs
+
+        root = self._qc_runs_root()
+        if root is not None:
+            try:
+                qc_runs.save_runs(root, self.source.path, runs)
+                return
+            except OSError as exc:
+                self.viewer.status_message.emit(
+                    f"The QC runs could not be kept in the dataset ({exc}): kept for this "
+                    "session")
+        self._qc_runs_memory[str(self.source.path)] = list(runs)
+
+    def _record_qc_run(self, result: dict, *, kept: bool = False) -> None:
+        """Keep the run on screen: a run with the same parameters on the same
+        recording is the same run (its marks kept), its whole result kept
+        with it (unless it was just read back, ``kept``). Then its marks:
+        a run opened again gets them back; a run computed afresh marks what
+        it found when Settings say so (round 6, request 8)."""
+        from ....viz import qc_runs
+
+        if self.source is None:
+            return
+        settings = self.ctx.settings.meeg_qc.model_dump(mode="json")
+        inputs = dict(getattr(self, "_qc_inputs", None) or {})
+        runs = self.qc_runs()
+        same = qc_runs.find_run(runs, settings, inputs)
+        if same is not None:
+            run = dict(same)
+            run["found"] = qc_runs.summarise(result)
+            runs = [run] + [r for r in runs if r.get("id") != same.get("id")]
+        else:
+            run = qc_runs.make_run(settings, result, inputs=inputs)
+            runs = qc_runs.add_run(runs, run)
+        self._qc_run_id = run["id"]
+        pending, self._pending_run_marks = self._pending_run_marks, None
+        if not pending and not kept:
+            # A run computed afresh starts with nothing marked from it.
+            runs = qc_runs.with_marks(runs, run["id"], {})
+        self._write_qc_runs(runs)
+        if not kept:
+            self._keep_quality_result(run, result)
+        if pending:
+            channels = list(pending.get("channels") or [])
+            segments = [tuple(sp) for sp in pending.get("segments") or [] if len(sp) == 3]
+            if channels or segments:
+                self.ctx.run("qc.mark", channels=channels, segments=segments)
+        elif not kept and self.ctx.settings.qc.mark_found:
+            self._mark_found()
+
+    def _keep_quality_result(self, run: dict, result: dict) -> None:
+        from ....viz import qc_runs
+
+        root = self._qc_runs_root()
+        if root is None or qc_runs.keep_result(root, self.source.path, run, result) is None:
+            # A folder open view only (or a dataset that cannot be written):
+            # kept for the session.
+            self._qc_results_memory[(str(self.source.path), run["id"])] = result
+
+    def _mark_found(self) -> int:
+        """What QC found, marked bad at once as its own marks (one undoable
+        step): the suggested channels and the flagged segments."""
+        channels = self._qc_channels()
+        segments = [(t, d, name) for name, pairs in self._qc_segments().items()
+                    for t, d in pairs]
+        if not channels and not segments:
+            return 0
+        self.ctx.run("qc.mark", channels=channels, segments=segments)
+        n_c, n_s = len(channels), len(segments)
+        self.viewer.status_message.emit(
+            f"QC marked {n_c} channel{'s' if n_c != 1 else ''} and {n_s} segment"
+            f"{'s' if n_s != 1 else ''} bad (Unmark in the QC menu, or Undo)")
+        return n_c + n_s
+
+    def _remember_run_marks(self) -> None:
+        """The run on screen keeps what is marked from it now."""
+        from ....viz import qc_runs
+
+        if self._qc_run_id is None or self.source is None:
+            return
+        marks = self.ctx.scene.traces.qc_marks
+        wanted = {"channels": list(marks.channels),
+                  "segments": [[sp.onset, sp.duration, sp.label] for sp in marks.segments]}
+        runs = self.qc_runs()
+        run = next((r for r in runs if r.get("id") == self._qc_run_id), None)
+        if run is None or (run.get("marks") or {}) == wanted:
+            return
+        self._write_qc_runs(qc_runs.with_marks(runs, self._qc_run_id, wanted))
+
+    def open_qc_run(self, run_id: str) -> bool:
+        """Open a run again: its parameters become the check's, its result
+        is read back (computed again only when the recording changed since;
+        what the run on screen marked is taken back first) and what was
+        marked from it is marked again."""
+        from ....viz.settings import MeegQcSettings
+
+        run = next((r for r in self.qc_runs() if r.get("id") == run_id), None)
+        if run is None:
+            return False
+        try:
+            settings = MeegQcSettings.model_validate(run.get("settings") or {})
+        except ValueError as exc:
+            self.viewer.status_message.emit(f"That run cannot be opened again: {exc}")
+            return False
+        self._pending_run_marks = dict(run.get("marks") or {})
+        if settings != self.ctx.settings.meeg_qc:
+            self.ctx.settings_hub.update(lambda s: setattr(s, "meeg_qc", settings))
+        self.recheck_quality()
+        return True
+
+    def delete_qc_runs(self, run_id: Optional[str] = None) -> int:
+        """Delete one run (``run_id``) or every run of this recording. What
+        is on screen and what is marked stay: only the record goes."""
+        from ....viz import qc_runs
+
+        runs = self.qc_runs()
+        left = qc_runs.without(runs, run_id)
+        if len(left) == len(runs):
+            return 0
+        self._write_qc_runs(left)
+        if run_id is None or run_id == self._qc_run_id:
+            self._qc_run_id = None
+        return len(runs) - len(left)
+
+    def _fill_qc_runs_menu(self) -> None:
+        """Every run of this recording: open one again, delete runs."""
+        from PyQt6.QtGui import QFont
+
+        from ....viz import qc_runs
+        from ...combo_popup import menu_section
+        from ..menus import submenu
+
+        menu = self._qc_runs_menu
+        menu.clear()
+        runs = self.qc_runs()
+        menu_section(menu, "QC runs of this recording")
+        if not runs:
+            none = menu.addAction("None yet: each run is kept when it finishes")
+            none.setEnabled(False)
+        for run in runs:
+            title, detail = qc_runs.describe(run)
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            current = run.get("id") == self._qc_run_id
+            act.setChecked(current)
+            act.setToolTip(detail + ("\n(On screen.)" if current else
+                                     "\nOpen it again: its result read back (computed "
+                                     "again only if the recording changed), with what "
+                                     "was marked from it."))
+            if current:
+                font = QFont(act.font())
+                font.setBold(True)
+                act.setFont(font)
+            act.triggered.connect(lambda _c=False, rid=run.get("id"), on=current:
+                                  None if on else self.open_qc_run(rid))
+        if runs:
+            menu.addSeparator()
+            delete = submenu(menu, "Delete a run")
+            for run in runs:
+                title, _detail = qc_runs.describe(run)
+                d = delete.addAction(title)
+                d.triggered.connect(lambda _c=False, rid=run.get("id"):
+                                    self.delete_qc_runs(rid))
+            every = menu.addAction(f"Delete every run ({len(runs)})")
+            every.triggered.connect(lambda _c=False: self._confirm_delete_qc_runs())
+        menu.addSeparator()
+        where = (f"Kept in the dataset, {qc_runs.RUNS.as_posix()}"
+                 if self._qc_runs_root() is not None
+                 else "Kept for this session (not in a dataset that can be written)")
+        note = menu.addAction(where)
+        note.setEnabled(False)
+
+    def _confirm_delete_qc_runs(self) -> None:
+        n = len(self.qc_runs())
+        answer = QMessageBox.question(
+            self.viewer, "Delete every QC run",
+            f"Delete the {n} QC run{'s' if n != 1 else ''} kept for this recording? What is "
+            "on screen and what is marked bad stay.")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.delete_qc_runs()
+
+    # -- saving (round 5, request 11) -------------------------------------------
+
+    def _widget_save(self) -> QWidget:
+        """What can be KEPT, as the image viewer's Save menu: a picture of
+        the whole arrangement or of one panel, the look as a preset, a scene
+        of this recording in the dataset, the command line of the view."""
+        from ... import icons
+
+        btn = QPushButton("Save")
+        btn.setObjectName("tb-btn-toggle")
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setIcon(icons.icon("save"))
+        btn.setIconSize(QSize(16, 16))
+        self.viewer.action_manager.track_icon(btn, "save")
+        btn.setToolTip("Save a picture (the whole view or one panel), a preset of how the "
+                       "viewer looks, a scene of this recording in the dataset, or the "
+                       "command line of this view")
+        menu = popup_menu(btn)
+        menu.setToolTipsVisible(True)
+        menu.aboutToShow.connect(lambda m=menu: self._fill_save_menu(m))
+        self._fill_save_menu(menu)
+        btn.setMenu(menu)
+        self.save_button = btn
+        return btn
+
+    #: The panels a figure is made of: key, title.
+    FIGURES = (("traces", "The traces"), ("qc", "The QC plots"),
+               ("map", "The sensor map (2-D)"), ("3d", "The sensor map (3-D)"))
+
+    def figure_panel(self, key: str) -> Optional[QWidget]:
+        """The widget a panel figure is made of, when it is on screen."""
+        panel = self.sensor_panel
+        widget = {"traces": self._traces, "qc": self.qc_tracks, "map": panel.canvas,
+                  "3d": panel.view3d}.get(key)
+        return widget if widget is not None and widget.isVisible() else None
+
+    def _fill_save_menu(self, menu: QMenu) -> None:
+        from ....viz import scenes
+        from ...combo_popup import menu_section
+        from ..menus import submenu
+
+        menu.clear()
+        loaded = self.source is not None and self._traces is not None
+        menu_section(menu, "Pictures")
+        menu.addAction(self.viewer.action("export.screenshot"))
+        figures = submenu(menu, "Save a figure of a panel")
+        figures.setToolTipsVisible(True)
+        for key, title in self.FIGURES:
+            act = figures.addAction(f"{title}...",
+                                    lambda k=key: self.save_panel_figure(k))
+            act.setEnabled(loaded and self.figure_panel(key) is not None)
+            act.setToolTip("At screen, print or poster resolution" if key != "3d" else
+                           "As drawn on screen (a GL view is not drawn again larger)")
+        menu_section(menu, "The look")
+        look = menu.addAction("Save the look as a preset...", self._ask_look_name)
+        look.setToolTip("How the viewer shows a recording (channels on screen, scale, "
+                        "filters, QC plots, the sensor map, the arrangement) under a name, "
+                        "to apply to any recording. Without saving, the viewer already "
+                        "keeps the look you leave it in")
+        look.setEnabled(loaded)
+        names = sorted(self.ctx.settings.signal_presets, key=str.lower)
+        if names:
+            apply = submenu(menu, "Apply a preset")
+            for name in names:
+                act = apply.addAction(name, lambda n=name: self.apply_look(n))
+                act.setEnabled(loaded)
+            delete = submenu(menu, "Delete a preset")
+            for name in names:
+                delete.addAction(name, lambda n=name: self.delete_look(n))
+        menu_section(menu, "This dataset")
+        root = self.dataset_root()
+        scene = menu.addAction("Save a scene in this dataset...", self._ask_scene_name)
+        scene.setToolTip("This recording, its look, the stretch shown and the channels or "
+                         "regions chosen, saved in the dataset (.bidsmgr/viz/scenes) to "
+                         "open again or share with someone who has the dataset")
+        scene.setEnabled(loaded and root is not None)
+        found = scenes.list_scenes(root, kind="signal")
+        if found:
+            sub = submenu(menu, "Open a scene of this dataset")
+            for name, path in found:
+                sub.addAction(name, lambda p=path: self.open_scene(p))
+        menu.addSeparator()
+        line = menu.addAction("Show the command line...", self.show_command_line)
+        line.setToolTip("The bidsmgr-view call that opens this recording as it is shown "
+                        "(or writes it to a PNG)")
+        line.setEnabled(loaded)
+        menu.addSeparator()
+        menu.addAction(self.viewer.action("view.restore_defaults"))
+
+    def save_panel_figure(self, key: str, path: Optional[Path] = None, *,
+                          scale: Optional[float] = None,
+                          transparent: Optional[bool] = None) -> Optional[Path]:
+        """One panel as a PNG (asked where, and at what resolution)."""
+        widget = self.figure_panel(key)
+        if widget is None:
+            return None
+        if scale is None or transparent is None:
+            from ..panels.figure_dialog import FigureDialog
+
+            title = dict(self.FIGURES)[key]
+            dlg = FigureDialog(f"Save {title[0].lower()}{title[1:]}", parent=self.viewer)
+            if run_modal(dlg) != QDialog.DialogCode.Accepted:
+                return None
+            scale, transparent = dlg.values()
+        if path is None:
+            from PyQt6.QtWidgets import QFileDialog
+
+            base = self.source.path.name.split(".")[0] if self.source is not None else "signal"
+            chosen, _ = QFileDialog.getSaveFileName(self.viewer, "Save the figure",
+                                                    f"{base}_{key}.png", "PNG image (*.png)")
+            if not chosen:
+                return None
+            path = Path(chosen)
+        image = self.viewer.render_widget(widget, scale=scale, transparent=transparent)
+        image.save(str(path), "PNG")
+        self.viewer.status_message.emit(f"Saved {Path(path).name}")
+        return Path(path)
+
+    def _ask_look_name(self) -> None:
+        from PyQt6.QtWidgets import QInputDialog
+
+        name, ok = QInputDialog.getText(self.viewer, "Save the look as a preset",
+                                        "Name for this look:")
+        if not ok or not name.strip():
+            return
+        if name.strip() in self.ctx.settings.signal_presets:
+            answer = QMessageBox.question(
+                self.viewer, "Replace the preset",
+                f"A preset called {name.strip()!r} exists. Replace it?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.save_look(name)
+
+    def save_look(self, name: str) -> None:
+        from ....viz.commands.signal import LOOK_KEYS
+
+        name = name.strip()
+        if not name:
+            return
+        state = self.ctx.scene.traces.model_dump(mode="json", include=set(LOOK_KEYS))
+        # The QC parameters too (round 6, 9g): QC on opens the same check,
+        # read back when it was kept.
+        state["qc_settings"] = self.ctx.settings.meeg_qc.model_dump(mode="json")
+        self.ctx.settings_hub.update(lambda st: st.signal_presets.__setitem__(name, state))
+        self.viewer.status_message.emit(f"Saved the look {name!r}")
+
+    def apply_look(self, name: str) -> bool:
+        state = self.ctx.settings.signal_presets.get(name)
+        if state is None or self.source is None:
+            return False
+        state = dict(state)
+        self._apply_qc_settings(state.pop("qc_settings", None))
+        self._run_ui("traces.look_apply", state=state)
+        self.ctx.qstore.flush()
+        self.viewer.status_message.emit(f"Applied the look {name!r}")
+        return True
+
+    def _apply_qc_settings(self, values) -> None:
+        """A look's or scene's QC parameters made the check's (only when they
+        differ)."""
+        from ....viz.settings import MeegQcSettings
+
+        if not isinstance(values, dict):
+            return
+        try:
+            wanted = MeegQcSettings.model_validate(values)
+        except ValueError:
+            return
+        if wanted != self.ctx.settings.meeg_qc:
+            self.ctx.settings_hub.update(lambda st: setattr(st, "meeg_qc", wanted))
+
+    def delete_look(self, name: str) -> None:
+        if name in self.ctx.settings.signal_presets:
+            self.ctx.settings_hub.update(lambda st: st.signal_presets.pop(name, None))
+
+    def _ask_scene_name(self) -> None:
+        from PyQt6.QtWidgets import QInputDialog
+
+        from ....viz import scenes
+
+        root = self.dataset_root()
+        if root is None or self.source is None:
+            self.viewer.status_message.emit(
+                "A scene is saved in a dataset: open a recording from one first.")
+            return
+        name, ok = QInputDialog.getText(self.viewer, "Save as a scene of this dataset",
+                                        "Name for this scene:")
+        if not ok or not name.strip():
+            return
+        if scenes.scene_path(root, name.strip()).is_file():
+            answer = QMessageBox.question(
+                self.viewer, "Replace the scene",
+                f"This dataset has a scene called {name.strip()!r}. Replace it?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.save_scene(name)
+
+    def save_scene(self, name: str) -> Optional[Path]:
+        """What is on screen, as a scene of the dataset."""
+        from ....viz import scenes
+
+        name = name.strip()
+        root = self.dataset_root()
+        if not name or root is None or self.source is None:
+            return None
+        data = scenes.signal_snapshot(self.ctx.scene, self.source.path, root, name)
+        data["qc_settings"] = self.ctx.settings.meeg_qc.model_dump(mode="json")
+        path = scenes.save(root, data)
+        self.viewer.status_message.emit(
+            f"Saved the scene {name!r} in the dataset ({scenes.SCENES.as_posix()})")
+        return path
+
+    def open_scene(self, path: Path) -> bool:
+        """Open a saved scene: its recording, read at once, in its look,
+        at its stretch, with its channels or regions."""
+        from ....viz import scenes
+        from ....viz.bids import dataset_root
+
+        try:
+            data = scenes.load(Path(path))
+        except (OSError, ValueError) as exc:
+            self.viewer.status_message.emit(f"Could not open the scene: {exc}")
+            return False
+        root = self.dataset_root() or dataset_root(Path(path)) or Path(path).parents[3]
+        base = scenes.from_rel(root, data["base"])
+        if not base.exists():
+            self.viewer.status_message.emit(f"The scene's recording is gone: {data['base']}")
+            return False
+        if self.source is not None and Path(self.source.path).resolve() == base.resolve():
+            self._apply_scene(data)
+            self.ctx.qstore.flush()
+            return True
+        self.viewer.navigate(base, root)
+        # Set AFTER navigating: opening a file clears what was pending.
+        self._pending_scene = data
+        return True
+
+    def _apply_scene(self, data: dict) -> None:
+        self._apply_qc_settings(data.get("qc_settings"))
+        self._run_ui("traces.look_apply", state=dict(data.get("look") or {}))
+        if data.get("t0"):
+            self._run_ui("time.set", t0=float(data["t0"]))
+        if data.get("regions"):
+            self._run_ui("traces.regions", regions=list(data["regions"]))
+        elif data.get("picks") is not None:
+            self._run_ui("traces.pick", names=list(data["picks"]))
+        if data.get("cursor") is not None:
+            self._run_ui("cursor.time", t=float(data["cursor"]))
+        self.viewer.status_message.emit(f"Opened the scene {data.get('name', '')!r}")
+
+    def show_command_line(self):
+        """The view on screen as a command line (``viz.reproduce``)."""
+        from ....viz import reproduce
+        from ..panels.command_line import CommandLineDialog
+
+        if self.source is None:
+            return None
+        texts = {"Open": reproduce.signal_shell(self.ctx.store),
+                 "Screenshot": reproduce.signal_shell(self.ctx.store, screenshot="figure.png")}
+        note = ("The same recording, look, stretch and channels, from a terminal. "
+                "Screenshot writes the view to a PNG and quits.")
+        dlg = CommandLineDialog(self.ctx.store, parent=self.viewer, texts=texts, note=note)
+        self.command_line_dialog = dlg
+        dlg.show()
+        return dlg
 
     def show_quality_report(self):
         from ..panels.quality_report import QualityReport
@@ -955,7 +1504,7 @@ class SignalPresenter:
         dlg.go_to.connect(lambda t: self._run_ui(
             "time.set", t0=max(0.0, t - self.source.start_time
                                - 0.4 * self.ctx.scene.traces.width)))
-        dlg.mark_channels.connect(lambda names: self._run_ui("channels.set_bad", names=names))
+        dlg.mark_channels.connect(lambda names: self.mark_channels(names=names))
         dlg.mark_segments.connect(self.mark_segments)
         self.quality_report = dlg
         dlg.show()
@@ -1010,7 +1559,131 @@ class SignalPresenter:
             "preset": self._widget_preset, "psd": self._widget_psd,
             "layout": self._widget_layout,
             "scale": self._widget_scale, "count": self._widget_count,
+            "regions": self._widget_regions, "save": self._widget_save,
         }.get(name, lambda: None)()
+
+    # -- brain regions (round 5, request 7) --------------------------------------
+
+    def _widget_regions(self) -> QWidget:
+        """Show only the channels of chosen brain regions: lobes and a side,
+        in a menu that stays open while several are ticked."""
+        from ... import icons
+
+        btn = QPushButton("Regions")
+        btn.setObjectName("tb-btn")
+        btn.setIcon(icons.icon("brain_regions"))
+        btn.setProperty("viz_icon", "brain_regions")
+        btn.setToolTip("Show only the channels of chosen brain regions (frontal, central, "
+                       "temporal, parietal, occipital; left, right or both), as the sensor "
+                       "map divides them. A click on a region in the map's legend does the "
+                       "same.")
+        menu = popup_menu(btn)
+        menu.setToolTipsVisible(True)
+        menu.aboutToShow.connect(lambda m=menu: self._fill_regions_menu(m))
+        keep_open(menu, after=lambda m=menu: self._fill_regions_menu(m))
+        btn.setMenu(menu)
+        self._region_buttons = getattr(self, "_region_buttons", []) + [btn]
+        return btn
+
+    def region_counts(self) -> dict[str, dict[str, int]]:
+        """Per lobe, per side, how many channels of the type on screen."""
+        from ....viz.commands.signal import region_map
+
+        src = self.source
+        if src is None:
+            return {}
+        tr = self.ctx.scene.traces
+        shown = {src.ch_names[i] for i in src.picks_for(tr.ch_type)}
+        out: dict[str, dict[str, int]] = {}
+        for name, (side, lobe) in region_map(src).items():
+            if name in shown:
+                out.setdefault(lobe, {}).setdefault(side, 0)
+                out[lobe][side] += 1
+        return out
+
+    def region_side(self) -> str:
+        """``both``, ``left`` or ``right``: the side the chosen regions are on."""
+        sides = {r.split(" ")[0] for r in self.ctx.scene.traces.regions}
+        if sides == {"left"}:
+            return "left"
+        if sides == {"right"}:
+            return "right"
+        return "both"
+
+    def region_lobes(self) -> list[str]:
+        from ....viz.compute.topomap import LOBES
+
+        chosen = {r.split(" ", 1)[1] for r in self.ctx.scene.traces.regions}
+        return [lobe for lobe in LOBES if lobe in chosen]
+
+    def show_regions(self, lobes, side: Optional[str] = None) -> None:
+        """Show the channels of ``lobes`` on ``side`` (both by default)."""
+        side = side or self.region_side()
+        counts = self.region_counts()
+        sides = ("left", "midline", "right") if side == "both" else (side,)
+        regions = [f"{s} {lobe}" for lobe in lobes for s in sides
+                   if counts.get(lobe, {}).get(s)]
+        self._run_ui("traces.regions", regions=regions)
+
+    def toggle_region_lobe(self, lobe: str) -> None:
+        """A lobe in or out of the regions shown (the legend's click)."""
+        lobes = self.region_lobes()
+        lobes = [x for x in lobes if x != lobe] if lobe in lobes else lobes + [lobe]
+        self.show_regions(lobes)
+
+    def _fill_regions_menu(self, menu: QMenu) -> None:
+        from ....viz.compute.topomap import LOBES
+        from ...combo_popup import menu_section
+
+        menu.clear()
+        counts = self.region_counts()
+        lobes = self.region_lobes()
+        side = self.region_side()
+        menu_section(menu, "Show the channels of")
+        every = menu.addAction("Every region (no filter)",
+                               lambda: self._run_ui("traces.regions", regions=[]))
+        every.setCheckable(True)
+        every.setChecked(not lobes)
+        every.setProperty("keep_open", True)
+        if not counts:
+            none = menu.addAction("No sensor positions: no regions")
+            none.setEnabled(False)
+            return
+        for lobe in LOBES:
+            n = sum(counts.get(lobe, {}).values())
+            act = menu.addAction(f"{lobe.capitalize()} ({n})")
+            act.setCheckable(True)
+            act.setChecked(lobe in lobes)
+            act.setEnabled(n > 0)
+            act.setToolTip(f"The {lobe} channels of the type on screen, on the side chosen "
+                           "below")
+            act.triggered.connect(lambda _c=False, lb=lobe: self.toggle_region_lobe(lb))
+        menu_section(menu, "Side")
+        for key, text in (("both", "Both sides and the midline"), ("left", "Left"),
+                          ("right", "Right")):
+            act = menu.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(key == side)
+            act.setEnabled(bool(lobes))
+            act.triggered.connect(lambda _c=False, k=key: self.show_regions(
+                self.region_lobes(), k))
+        self._sync_region_buttons()
+
+    def _sync_region_buttons(self) -> None:
+        """The Regions buttons say which regions are shown."""
+        lobes = self.region_lobes()
+        if not lobes:
+            text = "Regions"
+        elif len(lobes) <= 2:
+            text = "Regions: " + ", ".join(x.capitalize() for x in lobes)
+        else:
+            text = f"Regions: {len(lobes)}"
+        side = self.region_side()
+        if lobes and side != "both":
+            text += f" ({side})"
+        for btn in getattr(self, "_region_buttons", []):
+            if btn.text() != text:
+                btn.setText(text)
 
     def _label(self, text: str) -> QLabel:
         lbl = QLabel(text)
@@ -1198,8 +1871,9 @@ class SignalPresenter:
 
     def _widget_layout(self) -> QWidget:
         """Where the traces, the QC plots and the sensor map go: the
-        presets, each drawn as its arrangement; dragging a panel by its
-        grip does the rest."""
+        presets, each drawn as its arrangement in a row of diagrams; the
+        user's own arrangement, kept; dragging a panel by its grip does the
+        rest."""
         from ... import icons
 
         btn = QPushButton("Layout")
@@ -1211,43 +1885,73 @@ class SignalPresenter:
                        "title onto a side of another panel or along an edge of the viewer")
         menu = popup_menu(btn)
         menu.setToolTipsVisible(True)
-        # The diagrams read at their own size, not the 16 px of a menu icon.
-        menu.setStyle(_DiagramIcons(menu))
         menu.aboutToShow.connect(self._fill_layout_menu)
+        keep_open(menu, after=self._fill_layout_menu)
         btn.setMenu(menu)
         self.layout_button = btn
         self._layout_menu = menu
         return btn
 
+    def _dock_colours(self) -> dict:
+        """The panels in a layout diagram: the traces in the dim ink, the QC
+        plots and the sensor map in two plot colours."""
+        theme = self.ctx.theme
+        return {"qc": theme.series(1), "sensors": theme.series(3)}
+
     def _fill_layout_menu(self) -> None:
-        """The presets, each with a diagram of where its panels go in the
-        theme's colours, the current one in bold; then how to place them by
-        hand and the folded panels to open."""
+        """The presets as rows of diagrams (the one in use ringed), the
+        user's own arrangement, the folded panels to open, a legend of the
+        diagrams' colours."""
         from ....viz import dock
         from ...combo_popup import menu_section
+        from .. import layout_menu as lm
 
         menu = self._layout_menu
+        if menu is None or sip.isdeleted(menu):
+            return
         menu.clear()
         tr = self.ctx.scene.traces
+        theme = self.ctx.theme
+        colours = self._dock_colours()
+        current = dock.preset_of(tr.dock)
+
+        def refill() -> None:
+            if not sip.isdeleted(menu) and menu.isVisible():
+                self._fill_layout_menu()
+
         menu_section(menu, "Arrangements")
-        for key, title, tip, tree in dock.PRESETS:
-            act = menu.addAction(layout_icon(tree, self.ctx.theme), title,
-                                 lambda k=key: self._run_ui("traces.dock", preset=k))
-            act.setToolTip(tip)
-            act.setData(key)
-            if dock.same(dock.normalise(tree), tr.dock) or (
-                    dock.describe(dock.normalise(tree)) == dock.describe(tr.dock)):
-                bold = act.font()
-                bold.setBold(True)
-                act.setFont(bold)
+        choices = [lm.Choice(key, dock.PRESET_CAPTIONS.get(key, title), tree,
+                             key == current, tip=f"{title}: {tip}",
+                             run=lambda k=key: self._run_ui("traces.dock", preset=k))
+                   for key, title, tip, tree in dock.PRESETS]
+        width = lm.button_width([c.caption for c in choices])
+        for first in range(0, len(choices), 3):
+            lm.diagram_row(menu, "", choices[first:first + 3], theme, spec=dock.SIGNAL,
+                           colours=colours, indent=0, width=width, after=refill)
+        menu_section(menu, "Your arrangement")
+        if tr.dock_custom is not None:
+            lm.diagram_row(menu, "", [lm.Choice(
+                "own", "As you dragged", tr.dock_custom, not current,
+                tip="The panels where you dragged them (kept for the next recording); a "
+                    "preset above replaces it on screen, not here",
+                run=lambda: self._run_ui("traces.dock", own=True))],
+                theme, spec=dock.SIGNAL, colours=colours, indent=0, after=refill)
+            forget = menu.addAction("Forget your arrangement",
+                                    lambda: self._run_ui("traces.dock", forget=True))
+            forget.setProperty("keep_open", True)
+            forget.setToolTip("Drop the arrangement you made by dragging; drag a panel to "
+                              "make another")
+        else:
+            hint = menu.addAction("Drag a panel by the grip before its title")
+            hint.setEnabled(False)
         if tr.folded:
             menu_section(menu, "Folded")
             for key in tr.folded:
                 menu.addAction(f"Open {dock.TITLES.get(key, key)}",
                                lambda k=key: self.dock.set_folded(k, False))
         menu.addSeparator()
-        hint = menu.addAction("Or drag a panel by the grip before its title")
-        hint.setEnabled(False)
+        lm.legend_row(menu, [("Traces", theme.dim), ("QC plots", colours["qc"]),
+                             ("Sensor map", colours["sensors"])])
 
     # ------------------------------------------------------------------
     # Loading
@@ -1326,7 +2030,7 @@ class SignalPresenter:
             self.viewer.status_message.emit(
                 f"{result.get('name', '')}: {result.get('n_channels', 0)} ch, "
                 f"{result.get('sfreq', 0):.0f} Hz, {result.get('duration', 0):.1f} s")
-            if self.load_on_open:
+            if self.load_on_open or self._pending_scene is not None:
                 self.load_signal()
         elif tag == "signal":
             self._adopt(result)
@@ -1337,20 +2041,7 @@ class SignalPresenter:
             self.viewer.status_message.emit(
                 f"Resampled to {result.sfreq:.0f} Hz ({result.n_times:,} samples)")
         elif tag == "quality":
-            self.viewer.loading_changed.emit(False, "")
-            self._quality = result
-            if self.source is not None:
-                from ....viz.compute.meeg_qc import qc_events
-
-                # The beats and blinks become an event source (Events menu,
-                # and Show events for a recording with none of its own).
-                self.source.events_qc = qc_events(result)
-                self.sync_widgets()
-                self.viewer.refresh_actions()
-            self._sync_quality()
-            self._sync_sensor_map(("traces.quality",))
-            self.controls.sync()
-            self.viewer.status_message.emit(f"QC: {result['summary']}")
+            self._quality_ready(result)
         elif tag == "psd":
             self.viewer.loading_changed.emit(False, "")
             self.psd_button.setEnabled(True)
@@ -1427,6 +2118,9 @@ class SignalPresenter:
             self.viewer.status_message.emit(
                 f"Loaded {len(src.ch_names)} channels, {src.duration:.1f} s at "
                 f"{src.sfreq:.0f} Hz | Types: {types}")
+        if self._pending_scene is not None and not keep_view:
+            data, self._pending_scene = self._pending_scene, None
+            self._apply_scene(data)
         self.ctx.qstore.flush()
 
     # ------------------------------------------------------------------
@@ -1591,6 +2285,8 @@ class SignalPresenter:
         if any(p in ("traces.dock", "scene") or p == "traces" for p in paths):
             self._sync_dock()
         self._sync_quality()
+        if any(p in ("traces.qc_marks", "scene") for p in paths):
+            self._remember_run_marks()
         self._sync_sensor_map(paths)
         self.sync_widgets()
         self.viewer.update_footer()
@@ -1598,6 +2294,7 @@ class SignalPresenter:
     def sync_widgets(self) -> None:
         src = self.source
         tr = self.ctx.scene.traces
+        self._sync_region_buttons()
         self._syncing = True
         try:
             if not hasattr(self, "type_combo"):
@@ -1743,8 +2440,10 @@ class SignalPresenter:
         return []
 
     def figure_widget(self) -> QWidget:
+        """What a screenshot shows: the traces with the QC plots and the
+        sensor map, as they are arranged (round 5: the traces alone)."""
         if self._traces is not None and self.pages.currentWidget() is self.traces_page:
-            return self._traces
+            return self.dock
         return self.pages
 
     # ------------------------------------------------------------------

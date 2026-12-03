@@ -53,6 +53,16 @@ class ViewerContext(QObject):
         self.transparent = False
         #: Set by the viewer: run an action id (canvases' context menus).
         self.run_action: Optional[Callable[[str], None]] = None
+        #: The folder is open view only: nothing is written into it (no
+        #: kept QC result either). Mirrors ``Viewer.read_only``.
+        self.read_only = False
+
+    def cache_root(self, root) -> "Optional[object]":
+        """``root`` when computed results may be kept there (a dataset not
+        open view only: ``viz.qc_cache.writable_root``), else None."""
+        from ...viz.qc_cache import writable_root
+
+        return writable_root(root, self.read_only)
 
     @property
     def store(self):

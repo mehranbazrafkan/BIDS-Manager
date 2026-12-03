@@ -162,9 +162,64 @@ def traces_pick(store: "SceneStore", names: Optional[list[str]] = None) -> set[s
         names = [n for n in names if n in known]
         if len(set(names)) == len(src.ch_names):
             names = None
-    if names == tr.picks:
+    if names == tr.picks and not tr.regions:
         return set()
     tr.picks = names
+    # Picked by name: no longer "the channels of these regions".
+    tr.regions = []
+    tr.offset = 0
+    return {"traces.channels"}
+
+
+#: The sides of a brain region, and its lobes (``compute.topomap.LOBES``).
+REGION_SIDES = ("left", "midline", "right")
+
+
+def region_map(src) -> dict:
+    """Each placed channel's ``(side, lobe)`` for the source on screen,
+    worked out once per recording."""
+    if src is None:
+        return {}
+    cached = getattr(src, "_regions", None)
+    if cached is None:
+        from ..data.sensors import channel_regions
+
+        try:
+            cached = channel_regions(src.raw.info)
+        except Exception:  # noqa: BLE001 - no positions: no regions
+            cached = {}
+        src._regions = cached
+    return cached
+
+
+@command("traces.regions", "Show the channels of brain regions", category="Channels",
+         undoable=True)
+def traces_regions(store: "SceneStore", regions: Optional[list[str]] = None) -> set[str]:
+    """Show only the channels of ``regions`` (``"left frontal"``,
+    ``"midline central"``, ...); none: every channel again. Channels with no
+    place on the head (EOG, ECG, triggers) belong to no region."""
+    from ..compute.topomap import LOBES
+
+    tr = store.scene.traces
+    wanted = sorted(set(regions or []))
+    for key in wanted:
+        side, _space, lobe = key.partition(" ")
+        if side not in REGION_SIDES or lobe not in LOBES:
+            raise ValueError(f"no brain region called {key!r}: a side ({', '.join(REGION_SIDES)}) "
+                             f"and a lobe ({', '.join(LOBES)})")
+    picks = None
+    if wanted:
+        src = source(store)
+        mapping = region_map(src)
+        names = [n for n in (src.ch_names if src is not None else [])
+                 if n in mapping and f"{mapping[n][0]} {mapping[n][1]}" in wanted]
+        if not names:
+            raise ValueError("no channel lies in those regions")
+        picks = names
+    if wanted == tr.regions and picks == tr.picks:
+        return set()
+    tr.regions = wanted
+    tr.picks = picks
     tr.offset = 0
     return {"traces.channels"}
 
@@ -511,6 +566,75 @@ def channels_set_bad(store: "SceneStore", names: list[str], bad: bool = True) ->
     return {"traces.look"}
 
 
+@command("qc.mark", "Mark what QC found", category="Channels", undoable=True)
+def qc_mark(store: "SceneStore", channels: Optional[list[str]] = None,
+            segments: Optional[list] = None) -> set[str]:
+    """Mark what QC found bad, as QC's own marks (one undoable step):
+    ``channels`` by name, ``segments`` as ``(onset, duration, label)``.
+    Only what was not bad already is QC's: a channel marked by hand stays the
+    user's, and a later Unmark leaves it alone."""
+    tr = store.scene.traces
+    marks = tr.qc_marks.model_copy(deep=True)
+    changed: set[str] = set()
+    if channels:
+        src = source(store)
+        known = set(src.ch_names) if src is not None else set(channels)
+        bads = bad_channels(store)
+        new = [n for n in channels if n in known and n not in bads]
+        if new:
+            tr.bads = sorted(bads | set(new))
+            marks.channels = sorted(set(marks.channels) | set(new))
+            changed.add("traces.look")
+    if segments:
+        by_label: dict[str, list] = {}
+        for onset, duration, label in segments:
+            by_label.setdefault(bad_label(label), []).append((float(onset), float(duration)))
+        for label, pairs in by_label.items():
+            before = bad_spans(store)
+            if annotate_add_many(store, pairs, label):
+                after = bad_spans(store)
+                added = [sp for sp in after if sp not in before]
+                marks.segments = marks.segments + added
+                changed.add("traces.annotations")
+    if changed:
+        tr.qc_marks = marks
+        changed.add("traces.qc_marks")
+    return changed
+
+
+@command("qc.unmark", "Unmark what QC marked", category="Channels", undoable=True)
+def qc_unmark(store: "SceneStore", channels: Optional[list[str]] = None,
+              labels: Optional[list[str]] = None, segments: bool = True) -> set[str]:
+    """Take back QC's marks (one undoable step): every channel it marked, or
+    those in ``channels``; every segment it added (``segments``), or those
+    labelled one of ``labels``. A channel or segment marked by hand stays."""
+    tr = store.scene.traces
+    marks = tr.qc_marks.model_copy(deep=True)
+    changed: set[str] = set()
+    wanted = set(marks.channels) if channels is None else set(channels) & set(marks.channels)
+    if wanted:
+        bads = bad_channels(store)
+        if bads & wanted:
+            tr.bads = sorted(bads - wanted)
+            changed.add("traces.look")
+        marks.channels = [n for n in marks.channels if n not in wanted]
+    if segments:
+        chosen = {bad_label(x) for x in labels} if labels else None
+        going = [sp for sp in marks.segments if chosen is None or sp.label in chosen]
+        if going:
+            spans = bad_spans(store)
+            kept = [sp for sp in spans if sp not in going]
+            if len(kept) != len(spans):
+                _set_spans(store, kept)
+                tr.selected_span = None
+                changed.add("traces.annotations")
+            marks.segments = [sp for sp in marks.segments if sp not in going]
+    if marks != tr.qc_marks:
+        tr.qc_marks = marks
+        changed.add("traces.qc_marks")
+    return changed
+
+
 @command("traces.qc_view", "QC plots", category="Channels")
 def traces_qc_view(store: "SceneStore", metrics: Optional[list[str]] = None,
                    types: Optional[list[str]] = None, order: Optional[list[str]] = None,
@@ -542,24 +666,40 @@ def traces_qc_view(store: "SceneStore", metrics: Optional[list[str]] = None,
 @command("traces.dock", "Arrange the panels", category="Channels")
 def traces_dock(store: "SceneStore", layout: Optional[dict] = None,
                 preset: Optional[str] = None, move: Optional[str] = None, target: str = "",
-                side: str = "", folded: Optional[list[str]] = None) -> set[str]:
+                side: str = "", folded: Optional[list[str]] = None, own: bool = False,
+                forget: bool = False) -> set[str]:
     """How the traces, the QC plots and the sensor map are arranged
     (``viz.dock``): a whole ``layout`` (a tree of rows and columns), a
-    ``preset`` by its key, or one panel moved (``move`` onto ``side`` of the
-    panel ``target``, or of the whole viewer when ``target`` is empty); and
-    which panels are ``folded`` to a bar."""
+    ``preset`` by its key, one panel moved (``move`` onto ``side`` of the
+    panel ``target``, or of the whole viewer when ``target`` is empty), the
+    user's own arrangement taken up again (``own``) or forgotten
+    (``forget``); and which panels are ``folded`` to a bar. An arrangement
+    that is no preset is the user's own, kept when a preset is chosen."""
     from .. import dock as dk
     from ..scene import DockNode
 
     tr = store.scene.traces
+    before_custom = tr.dock_custom
     tree = tr.dock
+    if forget:
+        tr.dock_custom = None
+    if own:
+        if tr.dock_custom is None:
+            raise ValueError("no arrangement of your own yet: drag a panel by its grip")
+        tree = dk.normalise(tr.dock_custom)
     if layout is not None:
         tree = dk.normalise(DockNode.model_validate(layout))
     if preset is not None:
+        if not dk.preset_of(tr.dock):
+            tr.dock_custom = tr.dock
         tree = dk.preset(preset)
     if move is not None:
         tree = dk.insert(tree, move, target, side)
-    changed = False
+    if (layout is not None or move is not None) and not dk.preset_of(tree):
+        tr.dock_custom = tree
+    changed = before_custom is not tr.dock_custom and not (
+        before_custom is not None and tr.dock_custom is not None
+        and dk.same(before_custom, tr.dock_custom))
     if not dk.same(tree, tr.dock):
         tr.dock = tree
         changed = True
@@ -619,6 +759,38 @@ def traces_sensor_view(store: "SceneStore", **changes) -> set[str]:
         return set()
     tr.sensor_view = new
     return {"traces.sensors"}
+
+
+#: What a look of the signal viewer is (a preset, a scene's view, the
+#: command line): how it shows a recording, never which stretch, which
+#: channels or what was marked (round 5, request 11).
+LOOK_KEYS = ("ch_type", "count", "scale", "width", "normalize", "page_scale", "remove_dc",
+             "clip", "butterfly", "events", "event_source", "hp", "lp", "notch", "quality",
+             "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "dock", "folded",
+             "sensors", "sensors_type", "sensors_value", "sensor_view")
+
+
+@command("traces.look_apply", "Apply a look", category="Channels", undoable=True)
+def traces_look_apply(store: "SceneStore", state: dict) -> set[str]:
+    """Apply a look (:data:`LOOK_KEYS`; a preset, a saved scene): what this
+    recording cannot take (a type it lacks, a filter above its Nyquist
+    frequency) is left as it is. One undoable step."""
+    from ..memory import restore_traces
+    from ..scene import TracesState
+
+    tr = store.scene.traces
+    src = source(store)
+    look = {k: v for k, v in dict(state).items() if k in LOOK_KEYS}
+    current = tr.model_dump(mode="json")
+    merged = restore_traces(current, look, src, qc_on_open=True) if src is not None else \
+        {**current, **look}
+    new = TracesState.model_validate({**current, **{k: merged[k] for k in LOOK_KEYS
+                                                    if k in merged}})
+    if new == tr:
+        return set()
+    store.scene.traces = new
+    return {"traces", "traces.look", "traces.time", "traces.channels", "traces.filter",
+            "traces.sensors", "traces.dock", "traces.quality"}
 
 
 @command("traces.normalize", "Normalise each channel", category="Channels")

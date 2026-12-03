@@ -122,3 +122,29 @@ def test_a_saved_scene_opens_from_the_dataset(qapp, image, tmp_path, capsys) -> 
 def test_an_unknown_scene_is_refused(qapp, image, capsys) -> None:
     assert cli.main([str(image.parents[2]), "--scene", "nope"]) == 2
     assert "no scene 'nope'" in capsys.readouterr().err
+
+
+def test_a_recording_opens_in_the_signal_viewer_and_is_drawn(qapp, tmp_path, capsys) -> None:
+    """Round 5, request 11: the signal viewer's command line runs. A
+    recording opens read, takes its look and stretch from --run, and the
+    screenshot waits for its sensor map."""
+    mne = pytest.importorskip("mne")
+    from PyQt6.QtGui import QImage
+
+    root = tmp_path / "ds"
+    (root / "sub-01" / "eeg").mkdir(parents=True)
+    (root / "dataset_description.json").write_text(json.dumps({"Name": "t"}))
+    names = ["Fp1", "Fp2", "Fz", "C3", "Cz", "C4", "P3", "Pz", "P4", "O1", "O2"]
+    info = mne.create_info(names, 200.0, "eeg", verbose=False)
+    info.set_montage("standard_1020")
+    rec = root / "sub-01" / "eeg" / "sub-01_task-x_eeg.fif"
+    mne.io.RawArray(np.random.default_rng(0).normal(0, 1e-5, (len(names), 4000)), info,
+                    verbose=False).save(str(rec), verbose=False)
+    out = tmp_path / "eeg.png"
+    code = cli.main([str(rec), "--run", "traces.look_apply",
+                     'state={"count":4,"sensors":true}', "--run", "time.set", "t0=5",
+                     "--screenshot", str(out), "--size", "900", "600"])
+    assert code == 0 and out.is_file()
+    assert QImage(str(out)).width() > 400
+    assert cli.main([str(rec), "--layout", "mosaic"]) == 2
+    assert "draw images" in capsys.readouterr().err

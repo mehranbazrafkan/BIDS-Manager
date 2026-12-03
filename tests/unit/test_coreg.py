@@ -367,3 +367,39 @@ def test_how_a_coregistration_is_recorded(tmp_path) -> None:
     assert (found, how) == (space, "space")
     np.testing.assert_allclose(trans, np.eye(4))
 
+
+
+# -- round 5 ---------------------------------------------------------------------------
+
+
+def test_the_face_a_defaced_t1w_lacks() -> None:
+    nas = {"NAS": np.array([0.0, 0.1, -0.01])}
+    points = np.array([[0.0, 0.09, -0.03],      # the nose: front, below the nasion
+                       [0.0, 0.09, 0.03],       # the forehead: above it
+                       [0.0, -0.08, -0.03],     # the back of the head, low
+                       [0.07, 0.0, -0.02]])     # by an ear: not in front
+    assert coreg.face_points(points, nas).tolist() == [True, False, False, False]
+    assert coreg.face_points(points).tolist() == [True, False, False, False], \
+        "without a nasion: its usual level"
+
+
+def test_a_hand_adjustment_turns_about_the_centre() -> None:
+    centre = np.array([0.01, 0.02, 0.03])
+    m = coreg.rigid((1.0, 2.0, 3.0), (0.0, 0.0, 90.0), centre)
+    assert np.allclose(coreg.apply(m, centre)[0], centre + [0.001, 0.002, 0.003])
+    assert np.allclose(m[:3, :3] @ [1, 0, 0], [0, 1, 0], atol=1e-12), "about up: x to y"
+    assert np.allclose(coreg.rigid(), np.eye(4))
+
+
+def test_a_fit_judged_in_words() -> None:
+    def fit(mm):
+        d = np.full(10, mm / 1000.0)
+        return coreg.Fit(np.eye(4), d, np.zeros(10, dtype=bool))
+
+    assert coreg.verdict(None) == ("", "Not fitted yet.")
+    assert coreg.verdict(fit(1.2), {"NAS": 2.0})[0] == "good"
+    level, words = coreg.verdict(fit(4.0))
+    assert level == "fair" and words.startswith("Worth a look")
+    assert coreg.verdict(fit(8.0))[0] == "poor"
+    assert coreg.verdict(None, {"NAS": 3.0, "LPA": 4.0})[1].startswith(
+        "Fitted to the landmarks alone: the furthest pair 4.0 mm")

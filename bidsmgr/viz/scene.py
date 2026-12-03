@@ -229,12 +229,26 @@ class LayoutState(_Model):
     hero: str = ""
     #: Share of the window the large view takes.
     hero_fraction: float = 0.62
-    hero_side: Literal["left", "top"] = "left"
-    #: Where the time-course graph sits.
-    graph: Literal["bottom", "right"] = "bottom"
+    #: Where the large view sits: the others beside it on the other side.
+    hero_side: Literal["left", "right", "top", "bottom"] = "left"
+    #: Where the time-course graph sits, along which edge of the views.
+    graph: Literal["bottom", "top", "left", "right"] = "bottom"
     #: Where the quality panel sits: beside the views and the time course (a
-    #: report is a tall list) or below them.
-    quality: Literal["right", "bottom"] = "right"
+    #: report is a tall list), or along another edge.
+    quality: Literal["right", "left", "bottom", "top"] = "right"
+    #: The user's own arrangement of the panels IN USE (each plane, the 3-D
+    #: view, the mosaic, the time course, the quality panel:
+    #: ``viz.dock.VOLUME``), made by dragging them; None: the arrangement the
+    #: choices above make for the window (round 5 of the sensor maps,
+    #: request 10).
+    dock: Optional["DockNode"] = None
+    #: The user's own arrangement, KEPT when another is chosen, so it can be
+    #: taken up again (round 6, request 3: it used to vanish from the menu
+    #: as soon as a row or a column was chosen). None: never made, or
+    #: forgotten.
+    custom: Optional["DockNode"] = None
+    #: The panels folded to a bar with their name.
+    folded: list[str] = Field(default_factory=list)
 
 
 class Camera(_Model):
@@ -301,6 +315,16 @@ class Span(_Model):
     label: str = "BAD_"
 
 
+class QcMarks(_Model):
+    """What QC marked bad in this session (round 5 of the sensor maps): the
+    channels it marked (not those marked by hand) and the segments it added.
+    A new QC run takes them back first, so runs never mix; Unmark offers
+    them whatever the run on screen found."""
+
+    channels: list[str] = Field(default_factory=list)
+    segments: list[Span] = Field(default_factory=list)
+
+
 class TraceFocus(_Model):
     """One channel over one stretch, outlined on the traces: where a click
     on a QC channel map took you. Seconds of RUN time, as a span's."""
@@ -321,8 +345,9 @@ class SensorView(_Model):
     #: tall, else the map above the 3-D view), ``stacked`` or ``side``.
     arrange: Literal["auto", "stacked", "side"] = "auto"
     #: The 2-D map: sensors ``inside`` the head, ``around`` it as placed, or
-    #: ``none`` (the system's layout, no head): ``viz.data.sensors.OUTLINES``.
-    outline: Literal["inside", "around", "none"] = "inside"
+    #: ``none`` (the system's layout, no head; the default since round 6,
+    #: with the sensors as boxes): ``viz.data.sensors.OUTLINES``.
+    outline: Literal["inside", "around", "none"] = "none"
     #: Channel names beside the sensors, in 2-D and 3-D.
     names: bool = False
     #: Contour lines on the 2-D map.
@@ -341,13 +366,15 @@ class SensorView(_Model):
     #: parietal, occipital), each a translucent zone, with a legend (boxes
     #: and dots).
     regions: bool = True
-    #: 3-D: how MEG coils are drawn (``viz.meeg3d.STYLES``).
-    style: Literal["tiles", "squares", "dots"] = "tiles"
+    #: 3-D: how MEG coils are drawn (``viz.meeg3d.STYLES``); each coil its
+    #: own square by default (round 6).
+    style: Literal["tiles", "squares", "dots"] = "squares"
     #: 3-D: what is drawn.
     sensors: bool = True
     helmet: bool = True
-    #: The head: fitted to the digitised points (MEG), or the surface the
-    #: EEG electrodes sit on.
+    #: The head: the participant's T1w when it is placed (``mri`` says
+    #: how), else a head fitted to the digitised points (MEG) or the
+    #: surface the EEG electrodes sit on.
     head: bool = True
     head_points: bool = True
     fiducials: bool = True
@@ -358,15 +385,20 @@ class SensorView(_Model):
     field: bool = True
     #: Helmet and head drawn solid instead of as glass.
     opaque: bool = False
-    #: The participant's T1w in place of the fitted head, once the
-    #: recording is coregistered (the T1w's sidecar holds its fiducials):
-    #: ``off`` (the head fitted to the digitised points), ``skin`` (the
-    #: T1w's own surface, ray cast: the true face), ``brain`` (the T1w
-    #: inside brainchop's brain mask), ``slices`` (three planes through
-    #: the head's centre).
-    mri: Literal["off", "skin", "brain", "slices"] = "skin"
+    #: How the participant's T1w is drawn as the head, once the recording
+    #: is coregistered (the T1w's sidecar holds its fiducials): ``skin``
+    #: (its own surface, ray cast: the true face), ``surface`` (the smoothed
+    #: scalp the coregistration fits the head points to), ``brain`` (the
+    #: T1w inside brainchop's brain mask), ``slices`` (three planes through
+    #: the head's centre). With a T1w placed, the head fitted to the
+    #: digitised points is never drawn (round 6, 9d); ``head`` shows or
+    #: hides whichever head there is.
+    mri: Literal["skin", "surface", "brain", "slices"] = "skin"
     #: Half of the T1w cut away, to see inside it (skin and brain).
     mri_cut: Literal["none", "left", "right", "front", "top"] = "none"
+    #: 3-D: the helmet (EEG: the head) painted by brain region, translucent,
+    #: in the 2-D zones' colours, instead of the values (round 5).
+    regions_3d: bool = False
 
 
 class DockNode(_Model):
@@ -379,6 +411,9 @@ class DockNode(_Model):
     split: Literal["", "row", "column"] = ""
     items: list["DockNode"] = Field(default_factory=list)
     size: float = 1.0
+
+
+LayoutState.model_rebuild()
 
 
 def default_dock() -> DockNode:
@@ -406,6 +441,10 @@ class TracesState(_Model):
     ch_type: str = "all"
     #: Channel names to show (None: every channel of ``ch_type``).
     picks: Optional[list[str]] = None
+    #: The brain regions whose channels are shown (``"left frontal"``,
+    #: ``"midline central"``; empty: no region filter): ``traces.regions``
+    #: sets the picks from them; a pick by name clears them.
+    regions: list[str] = Field(default_factory=list)
     #: Traces on screen at once, and the first of them.
     count: int = 20
     offset: int = 0
@@ -441,6 +480,8 @@ class TracesState(_Model):
     selected_span: Optional[int] = None
     #: QC shown (computed when first switched on).
     quality: bool = False
+    #: What QC marked bad (never remembered from one file to the next).
+    qc_marks: QcMarks = Field(default_factory=QcMarks)
     #: The QC plots under the traces: which measures (``meeg_qc.METRICS``),
     #: for which channel types (empty: every type checked), in the user's
     #: order (track ids), which the user hid, and whether they scroll at a
@@ -455,6 +496,9 @@ class TracesState(_Model):
     #: panels are folded to a bar with their name.
     dock: DockNode = Field(default_factory=default_dock)
     folded: list[str] = Field(default_factory=list)
+    #: The user's own arrangement (dragged, matching no preset), KEPT when a
+    #: preset is chosen so it can be taken up again (round 6, request 3).
+    dock_custom: Optional[DockNode] = None
     #: The sensor map beside the traces: shown, for which channel type
     #: ("" = the first the recording has), of which value ("signal" at the
     #: time cursor, or a QC measure: ``viz.compute.topomap`` MEASURES).
@@ -595,7 +639,7 @@ class Scene(_Model):
 
 __all__ = [
     "Camera", "ClipPlane", "Cursor", "Display", "DockNode", "GraphState", "LabelTable",
-    "MosaicBuild", "default_dock",
+    "MosaicBuild", "QcMarks", "default_dock",
     "Layer", "LayoutState", "Measurement", "PLANES", "PLANE_AXIS", "PLANE_HV", "Plane",
     "RenderState", "Scene", "SignalLayer", "SliceViewState", "SourceRef", "Span",
     "SpectrumLayer", "SpectrumState", "TracesState", "Vec3", "ViewMode",

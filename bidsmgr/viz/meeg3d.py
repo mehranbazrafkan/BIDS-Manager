@@ -13,7 +13,10 @@ What is drawn:
   plane of its coil, a planar gradiometer a bar along the direction of its
   gradient, raised a little off the tile. At a Neuromag/TRIUX location
   the magnetometer and its two gradiometers make the familiar triplet: a
-  square crossed by two bars at right angles. Each tile is picked on its own
+  square crossed by two bars at right angles. A ROUND coil (the axial
+  gradiometers of CTF, KIT and 4D, their magnetometers) is a disc: MNE gives
+  such a coil an arbitrary frame in its plane, so squares came out turned
+  every which way (round 5). Each tile is picked on its own
   (:func:`pick_tiles`: the ray against the tile's plane).
 - **EEG electrodes** (and MEG sensors without a coil frame) as spheres.
 - **The helmet** MNE ships for the system, and **the head**: a smooth
@@ -74,9 +77,42 @@ class Tiles:
     w: np.ndarray                              # (n, 3)
     names: tuple[str, ...] = ()
     kinds: tuple[str, ...] = ()                # "mag" | "grad"
+    #: Per tile, ``box`` or ``disc`` (a round coil); empty: every one a box.
+    shapes: tuple[str, ...] = ()
 
     def __len__(self) -> int:
         return len(self.names)
+
+    def is_disc(self) -> np.ndarray:
+        """Which tiles are discs, as a mask."""
+        if len(self.shapes) != len(self.names):
+            return np.zeros(len(self.names), dtype=bool)
+        return np.asarray([s == "disc" for s in self.shapes], dtype=bool)
+
+
+#: MNE coil types whose coil is round: 4D/Magnes (4001-4005), CTF (5001-5004),
+#: KIT/Yokogawa (6001-6002), BabyMEG and Artemis (7001-7999). Neuromag and
+#: TRIUX coils (3xxx) are square; an OPM (8xxx and up) is a small cell.
+ROUND_COILS = range(4001, 8000)
+
+
+def is_round(coil_type: int) -> bool:
+    """Whether a coil of this MNE type is round. MNE keeps a CTF channel's
+    gradient compensation grade in the upper 16 bits (``5001 | 3 << 16``)."""
+    return (int(coil_type) & 0xFFFF) in ROUND_COILS
+
+
+def meridian_frame(position, middle) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A frame at ``position`` on a dome about ``middle`` that does not
+    depend on how a file wrote the coil: ``e1`` along the circle of
+    latitude, ``e2`` towards the top, ``n`` outwards."""
+    n = np.asarray(position, dtype=float) - np.asarray(middle, dtype=float)
+    n = n / (np.linalg.norm(n) or 1.0)
+    e1 = np.cross([0.0, 0.0, 1.0], n)
+    if np.linalg.norm(e1) < 1e-9:
+        e1 = np.array([1.0, 0.0, 0.0])
+    e1 = e1 / np.linalg.norm(e1)
+    return e1, np.cross(n, e1), n
 
 
 def _no_tiles() -> Tiles:
@@ -149,6 +185,9 @@ GRAD_HALF_LENGTH = 0.30
 GRAD_HALF_WIDTH = 0.05
 HALF_THICKNESS = 0.04
 GRAD_RAISE = 0.08
+#: A round coil's radius, as a share of the spacing (a CTF coil is 18 mm
+#: across with 29 mm between neighbours).
+DISC_RADIUS = 0.36
 
 
 def location_spacing(positions) -> float:
@@ -265,7 +304,8 @@ def _frame(sensors, middle) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     framed coil's), else any frame about the outward direction; the normal
     points away from the head."""
     p = np.mean([s.position for s in sensors], axis=0)
-    framed = sorted((s for s in sensors if np.any(s.ex) and np.any(s.ey)),
+    framed = sorted((s for s in sensors if np.any(s.ex) and np.any(s.ey)
+                     and not is_round(s.coil_type)),
                     key=lambda s: s.kind != "mag")
     if framed:
         e1, e2 = np.asarray(framed[0].ex, float), np.asarray(framed[0].ey, float)
@@ -320,7 +360,7 @@ def _coil_tiles(sensors, spacing: float, middle) -> Tiles:
     """The coils of ``sensors`` (each with a coil frame) as tiles. Coils
     sharing a location stack outwards: the magnetometer on the helmet side,
     then each gradiometer a little higher, so all of them show."""
-    centres, us, vs, ws, names, kinds = [], [], [], [], [], []
+    centres, us, vs, ws, names, kinds, shapes = [], [], [], [], [], [], []
     raised: dict[int, int] = {}
     d = float(spacing)
     for s in sensors:
@@ -330,6 +370,22 @@ def _coil_tiles(sensors, spacing: float, middle) -> Tiles:
         if np.dot(n, p - middle) < 0:
             n = -n
         w = n * HALF_THICKNESS * d
+        if is_round(s.coil_type):
+            # A disc in the coil's plane; its in-plane axes along the
+            # helmet's meridians (the file's are arbitrary).
+            e1 = np.cross([0.0, 0.0, 1.0], n)
+            if np.linalg.norm(e1) < 1e-9:
+                e1 = np.array([1.0, 0.0, 0.0])
+            e1 = e1 / np.linalg.norm(e1)
+            e2 = np.cross(n, e1)
+            centres.append(p)
+            us.append(e1 * DISC_RADIUS * d)
+            vs.append(e2 * DISC_RADIUS * d)
+            ws.append(w)
+            names.append(s.name)
+            kinds.append(s.kind)
+            shapes.append("disc")
+            continue
         if s.kind == "grad":
             k = raised.get(s.group, 0)
             raised[s.group] = k + 1
@@ -346,10 +402,11 @@ def _coil_tiles(sensors, spacing: float, middle) -> Tiles:
         ws.append(w)
         names.append(s.name)
         kinds.append(s.kind)
+        shapes.append("box")
     if not names:
         return _no_tiles()
     return Tiles(np.asarray(centres), np.asarray(us), np.asarray(vs), np.asarray(ws),
-                 tuple(names), tuple(kinds))
+                 tuple(names), tuple(kinds), tuple(shapes))
 
 
 #: Sensors each surface vertex takes its value from.
@@ -575,12 +632,43 @@ def perspective(fov: float, aspect: float, near: float, far: float) -> np.ndarra
 
 @dataclass
 class Camera:
-    """An orbit camera around the scene's centre."""
+    """An orbit camera around the scene's centre, moved off it by ``pan``."""
 
     azimuth: float = 30.0
     elevation: float = 20.0
     #: The scene's extent fills the view at zoom 1.
     zoom: float = 1.0
+    #: Where the camera looks, from the scene's centre (m, in the scene's
+    #: frame): a pan (round 5).
+    pan: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def target(self, scene: "Scene3D") -> np.ndarray:
+        return np.asarray(scene.centre, dtype=float) + np.asarray(self.pan, dtype=float)
+
+    def pan_pixels(self, dx: float, dy: float, scene: "Scene3D", width: int,
+                   height: int) -> None:
+        """A pan of ``dx``, ``dy`` pixels (right, down): the scene moves with
+        the hand, at the depth of what the camera looks at."""
+        aspect = width / max(height, 1)
+        distance = self.distance(scene, aspect)
+        view = look_at(eye_position(self.target(scene), distance, self.azimuth,
+                                    self.elevation), self.target(scene))
+        right, up = view[0, :3], view[1, :3]
+        per_pixel = 2.0 * distance * np.tan(np.radians(FOV) / 2.0) / max(height, 1)
+        shift = (-right * dx + up * dy) * per_pixel
+        # Never so far that the scene leaves the view for good.
+        new = np.asarray(self.pan, dtype=float) + shift
+        reach = 1.5 * float(scene.extent)
+        length = float(np.linalg.norm(new))
+        if length > reach:
+            new *= reach / length
+        self.pan = tuple(float(v) for v in new)
+
+    def reset(self) -> None:
+        """Turn, zoom and pan back to where a view starts."""
+        fresh = Camera()
+        self.azimuth, self.elevation, self.zoom, self.pan = (
+            fresh.azimuth, fresh.elevation, fresh.zoom, fresh.pan)
 
     def preset(self, name: str) -> None:
         self.azimuth, self.elevation = PRESETS[name]
@@ -610,8 +698,9 @@ class Camera:
         (width over height). The scene fits the narrower direction: fitted
         to the height alone, a tall narrow panel cut it at both sides."""
         distance = self.distance(scene, aspect)
-        eye = eye_position(scene.centre, distance, self.azimuth, self.elevation)
-        view = look_at(eye, scene.centre)
+        target = self.target(scene)
+        eye = eye_position(target, distance, self.azimuth, self.elevation)
+        view = look_at(eye, target)
         near = max(distance - 2.0 * scene.extent, distance * 0.05)
         far = distance + 2.0 * scene.extent
         return view, perspective(FOV, aspect, near, far)
@@ -680,7 +769,11 @@ def pick_tiles(tiles: Tiles, view, projection, width: int, height: int, x: float
     lv = np.linalg.norm(v, axis=1)
     a = np.abs(np.einsum("ij,ij->i", rel, u)) / np.maximum(lu, 1e-12)
     b = np.abs(np.einsum("ij,ij->i", rel, v)) / np.maximum(lv, 1e-12)
-    hit = np.isfinite(t) & (t > 0) & (a <= lu + slack) & (b <= lv + slack)
+    inside = (a <= lu + slack) & (b <= lv + slack)
+    disc = tiles.is_disc()
+    if disc.any():
+        inside[disc] = (np.hypot(a[disc], b[disc]) <= lu[disc] + slack)
+    hit = np.isfinite(t) & (t > 0) & inside
     if not hit.any():
         return None, float("inf")
     k = int(np.flatnonzero(hit)[np.argmin(t[hit])])
@@ -730,8 +823,8 @@ def pick_surface(mesh: Mesh, view, projection, width: int, height: int, x: float
     return origin + t[k] * direction
 
 
-__all__ = ["Camera", "DRAG_DEGREES", "FOV", "FieldSpread", "MIN_FIT_POINTS", "Mesh", "PRESETS",
-           "Points", "STYLES",
+__all__ = ["Camera", "DISC_RADIUS", "DRAG_DEGREES", "FOV", "FieldSpread", "MIN_FIT_POINTS",
+           "Mesh", "PRESETS", "Points", "ROUND_COILS", "STYLES", "is_round", "meridian_frame",
            "Scene3D", "Tiles", "build_scene", "cap_directions", "cap_mesh", "cap_triangles",
            "eye_position", "fit_head_surface", "head_surface", "location_spacing", "look_at",
            "perspective", "pick", "pick_item", "pick_surface", "pick_tiles", "project", "ray",

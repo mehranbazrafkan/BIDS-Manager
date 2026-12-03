@@ -1,5 +1,8 @@
-"""The signal viewer's panels, arranged as the user likes (round 4 of the
-sensor maps): the traces, the QC plots and the sensor map.
+"""A viewer's panels, arranged as the user likes: the signal viewer's
+traces, QC plots and sensor map (round 4 of the sensor maps), the image
+viewer's planes, 3-D view, mosaic, time course and quality panel (round 5).
+Which panels, their names and where a missing one goes are the viewer's
+``viz.dock.DockSpec``.
 
 Where each panel goes is DATA (``viz.dock``, ``TracesState.dock``): rows and
 columns of parts, each with its share. This widget only places the panels
@@ -19,7 +22,8 @@ What a panel offers in its header (``decorate``):
   opens it again;
 * MAXIMISE: the panel takes the whole area; again to give it back.
 
-The traces have no header: they stay where the others are put around them.
+A panel the spec keeps FIXED (the signal viewer's traces) has no grip and
+never folds: the others are put around it.
 """
 
 from __future__ import annotations
@@ -35,18 +39,14 @@ from ...viz.scene import DockNode
 from ...viz.theme import parse_colour
 from . import fonts
 
-#: A handle's thickness, a folded panel's, and the smallest a panel is
-#: made (at scale 1.0; a panel's own minimum wins when larger).
+#: A handle's thickness and a folded panel's (at scale 1.0); the smallest a
+#: panel is made is the viewer's (``DockSpec.min_px``).
 HANDLE_PX = 6
 FOLD_PX = 26
-MIN_PX = 90
 #: How near the viewer's edge a drop means "along the whole edge".
 EDGE_PX = 28
-#: The icon a folded panel shows beside its name.
-ICONS = {"qc": "plots", "sensors": "sensor_map", "traces": "plots"}
 #: How a drop is said while dragging.
 SIDE_WORDS = {"left": "left of", "right": "right of", "top": "above", "bottom": "below"}
-NOUNS = {"traces": "the traces", "qc": "the QC plots", "sensors": "the sensor map"}
 
 
 def _qcolor(value: str, alpha: Optional[int] = None) -> QColor:
@@ -161,7 +161,7 @@ class FoldTab(QWidget):
         self.area, self.key = area, key
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setToolTip(f"Open the {dk.TITLES.get(key, key)} panel again")
+        self.setToolTip(f"Open the {area.spec.titles.get(key, key)} panel again")
         self.setVisible(False)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -193,9 +193,10 @@ class FoldTab(QWidget):
         font = fonts.font(11, bold=True)
         font.setCapitalization(QFont.Capitalization.AllUppercase)
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.0)
-        text = dk.TITLES.get(self.key, self.key)
+        text = self.area.spec.titles.get(self.key, self.key)
         length = QFontMetricsF(font).horizontalAdvance(text.upper())
-        pix = icons.icon(ICONS.get(self.key, "plots"), theme.accent).pixmap(16, 16)
+        pix = icons.icon(self.area.spec.icons.get(self.key, "plots"),
+                         theme.accent).pixmap(16, 16)
         across = r.width() >= r.height()
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(ink)
@@ -307,14 +308,13 @@ class _Dragger(QObject):
 class DockGrip(QWidget):
     """Six dots before a panel's title: what to drag to move the panel."""
 
-    def __init__(self, key: str, parent=None) -> None:
+    def __init__(self, key: str, name: str, parent=None) -> None:
         super().__init__(parent)
         self.key = key
         side = fonts.px(14)
         self.setFixedSize(side, fonts.px(22))
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        name = dk.TITLES.get(key, key)
         self.setToolTip(f"Drag to move the {name} panel (or drag its title): drop it on a "
                         "side of another panel, or along an edge of the viewer")
 
@@ -355,11 +355,13 @@ class DockArea(QWidget):
     #: The panels folded, after a fold or an unfold.
     folded_changed = pyqtSignal(list)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, spec: Optional[dk.DockSpec] = None) -> None:
         super().__init__(parent)
         self.setObjectName("pane-dark")
+        #: The viewer's panels: names, the arrangement it opens in, ...
+        self.spec = spec or dk.SIGNAL
         self.panels: dict[str, QWidget] = {}
-        self.tree: DockNode = dk.normalise(None)
+        self.tree: DockNode = self.spec.default()
         self.folded: set[str] = set()
         self.maximised = ""
         self.shown: dict[str, bool] = {}
@@ -370,9 +372,13 @@ class DockArea(QWidget):
         self._live: Optional[DockNode] = None
         self._buttons: dict[str, dict] = {}
         self.preview = DropPreview(self)
+        self._relayout_queued = False
         #: Called when a panel is maximised or given back (the presenter
         #: keeps the QC plots aligned).
         self.on_change: Optional[Callable[[], None]] = None
+        #: Called when the area changes size, before the panels are placed
+        #: (an arrangement made for the window is made again).
+        self.on_resize: Optional[Callable[[], None]] = None
 
     # -- panels ----------------------------------------------------------------
 
@@ -382,35 +388,60 @@ class DockArea(QWidget):
         self.shown[key] = shown
         widget.setVisible(False)
         self._tabs[key] = FoldTab(self, key)
+        # A panel whose minimum changes (its header wraps once it has its
+        # width) asks for a layout: placed again, as a splitter would.
+        widget.installEventFilter(self)
 
-    def decorate(self, key: str, header, title, *, before=None) -> None:
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.LayoutRequest and obj in self.panels.values():
+            if not self._relayout_queued:
+                self._relayout_queued = True
+                from PyQt6.QtCore import QTimer
+
+                QTimer.singleShot(0, self._queued_relayout)
+        return False
+
+    def _queued_relayout(self) -> None:
+        self._relayout_queued = False
+        if self._live is None:
+            self.relayout()
+
+    def decorate(self, key: str, header, title, *, before=None,
+                 buttons: tuple[str, ...] = ("fold", "max")) -> None:
         """Give ``key``'s panel header a grip (before ``title``, which drags
         too) and fold and maximise icons in its corner (before ``before``,
-        else last)."""
+        else last); ``buttons`` leaves out one a panel has of its own (the
+        time course's maximise is an action with a key)."""
         from .panels.panel_header import corner_button
 
-        grip = DockGrip(key, header)
+        name = self.spec.titles.get(key, key)
+        grip = DockGrip(key, name, header)
         header.controls.insertWidget(max(0, header.controls.indexOf(title)), grip)
         for widget in (grip, title):
             widget.installEventFilter(_Dragger(self, key, widget))
         title.setCursor(Qt.CursorShape.OpenHandCursor)
-        name = dk.TITLES.get(key, key)
-        fold = corner_button("panel_fold", f"Fold the {name} panel to a bar with its name "
-                                           "(a click on the bar opens it)")
-        fold.clicked.connect(lambda: self.set_folded(key, True))
-        big = corner_button("maximize", f"Maximise: the {name} panel takes the whole viewer; "
-                                        "again to give the room back", checkable=True)
-        big.toggled.connect(lambda on: self.set_maximised(key if on else ""))
+        made = {"grip": grip}
+        if "fold" in buttons:
+            fold = corner_button("panel_fold", f"Fold the {name} panel to a bar with its "
+                                               "name (a click on the bar opens it)")
+            fold.clicked.connect(lambda: self.set_folded(key, True))
+            made["fold"] = fold
+        if "max" in buttons:
+            big = corner_button("maximize", f"Maximise: the {name} panel takes the whole "
+                                            "viewer; again to give the room back",
+                                checkable=True)
+            big.toggled.connect(lambda on: self.set_maximised(key if on else ""))
+            made["max"] = big
         index = header.corner.indexOf(before) if before is not None else -1
         index = header.corner.count() if index < 0 else index
-        header.corner.insertWidget(index, fold)
-        header.corner.insertWidget(index + 1, big)
-        self._buttons[key] = {"grip": grip, "fold": fold, "max": big}
+        for k, name_ in enumerate(n for n in ("fold", "max") if n in made):
+            header.corner.insertWidget(index + k, made[name_])
+        self._buttons[key] = made
 
     def set_state(self, tree: DockNode, folded) -> None:
         """The arrangement and the folded panels (from the scene)."""
-        tree = dk.normalise(tree)
-        folded = {f for f in folded if f in self.panels and f != "traces"}
+        tree = dk.normalise(tree, self.spec)
+        folded = {f for f in folded if f in self.panels and f not in self.spec.fixed}
         if self._live is None and (not dk.same(tree, self.tree) or folded != self.folded):
             self.tree, self.folded = tree, folded
             self.relayout()
@@ -426,7 +457,7 @@ class DockArea(QWidget):
         return bool(self.shown.get(key))
 
     def set_folded(self, key: str, on: bool) -> None:
-        if key == "traces":
+        if key in self.spec.fixed:
             return
         if on and self.maximised:
             self.set_maximised("")
@@ -442,7 +473,9 @@ class DockArea(QWidget):
             return
         self.maximised = key
         for k, buttons in self._buttons.items():
-            big = buttons["max"]
+            big = buttons.get("max")
+            if big is None:
+                continue
             on = k == key
             if big.isChecked() != on:
                 big.blockSignals(True)
@@ -475,7 +508,7 @@ class DockArea(QWidget):
         if not node.split:
             hint = self.panels[node.panel].minimumSizeHint()
             own = hint.width() if across else hint.height()
-            return max(fonts.px(MIN_PX), own if own > 0 else 0)
+            return max(fonts.px(self.spec.min_px), own if own > 0 else 0)
         kids = [c for c in node.items if self._visible(c)]
         mins = [self._minimum(c, across) for c in kids]
         if (node.split == "row") == across:
@@ -487,7 +520,7 @@ class DockArea(QWidget):
 
         tree = self._live or self.tree
         if self.maximised or not self._visible(tree):
-            return QSize(fonts.px(MIN_PX), fonts.px(MIN_PX))
+            return QSize(fonts.px(self.spec.min_px), fonts.px(self.spec.min_px))
         return QSize(self._minimum(tree, True), self._minimum(tree, False))
 
     def relayout(self) -> None:
@@ -610,6 +643,8 @@ class DockArea(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self.preview.setGeometry(self.rect())
+        if self.on_resize is not None:
+            self.on_resize()
         self.relayout()
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -664,8 +699,8 @@ class DockArea(QWidget):
     def begin_drag(self, key: str) -> None:
         self._drag_key = key
         self.preview.setGeometry(self.rect())
-        self.preview.show_target(QRectF(), f"Move {dk.TITLES.get(key, key)}: drop it on a "
-                                           "side of a panel, or along an edge")
+        self.preview.show_target(QRectF(), f"Move {self.spec.titles.get(key, key)}: drop it "
+                                           "on a side of a panel, or along an edge")
         self.preview.setVisible(True)
         self.preview.raise_()
 
@@ -678,7 +713,7 @@ class DockArea(QWidget):
         if not r.contains(pos):
             return None
         edge = fonts.px(EDGE_PX)
-        share = dk.DROP_SHARE.get(key, 0.4)
+        share = self.spec.drop_share.get(key, 0.4)
         near = {"left": pos.x() - r.left(), "right": r.right() - pos.x(),
                 "top": pos.y() - r.top(), "bottom": r.bottom() - pos.y()}
         side = min(near, key=near.get)
@@ -709,10 +744,10 @@ class DockArea(QWidget):
                       rect.height() * share)
 
     def drop_words(self, target: str, side: str) -> str:
-        name = dk.TITLES.get(self._drag_key, self._drag_key)
+        name = self.spec.titles.get(self._drag_key, self._drag_key)
         if not target:
             return f"{name}: along the {side} edge"
-        return f"{name}: {SIDE_WORDS[side]} {NOUNS.get(target, target)}"
+        return f"{name}: {SIDE_WORDS[side]} {self.spec.nouns.get(target, target)}"
 
     def drag_to(self, global_pos: QPointF) -> None:
         if not self._drag_key:
@@ -744,5 +779,26 @@ class DockArea(QWidget):
         self.preview.setVisible(False)
 
 
-__all__ = ["DockArea", "DockGrip", "DockHandle", "DropPreview", "EDGE_PX", "FOLD_PX",
-           "FoldTab", "HANDLE_PX", "MIN_PX"]
+def layout_icon(tree, theme, *, spec: Optional[dk.DockSpec] = None,
+                colours: Optional[dict] = None, shown=None, size=(34, 22)):
+    """An arrangement as a small diagram icon (``size`` px at scale 1.0):
+    each panel a rounded box where it lies, in its colour (``colours``; the
+    rest in the dim ink), the panels not ``shown`` left out."""
+    from PyQt6.QtGui import QIcon, QPixmap
+
+    from .layout_menu import draw_diagram
+
+    w, h = fonts.px(size[0]), fonts.px(size[1])
+    ratio = 2.0
+    pix = QPixmap(int(w * ratio), int(h * ratio))
+    pix.setDevicePixelRatio(ratio)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    draw_diagram(p, QRectF(1.0, 1.0, w - 2.0, h - 2.0), tree, theme, spec=spec or dk.SIGNAL,
+                 colours=colours, shown=shown)
+    p.end()
+    return QIcon(pix)
+
+
+__all__ = ["DockArea", "DockGrip", "DockHandle", "DropPreview", "EDGE_PX",
+           "FOLD_PX", "FoldTab", "HANDLE_PX", "layout_icon"]

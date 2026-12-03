@@ -162,8 +162,15 @@ def test_a_vectorview_recording() -> None:
     assert geometry.helmet_vertices is not None and len(geometry.helmet_triangles)
     assert sorted(geometry.landmarks) == ["LPA", "NAS", "RPA"] and len(geometry.head_coils) == 4
     grad = layout_2d(info, "grad", geometry)
-    assert grad.source == "MNE layout Vectorview-grad" and len(grad.names) == 204, \
-        "bad channels kept on the map"
+    assert grad.source == "MNE layout Vectorview-mag (gradiometers at their location)" \
+        and len(grad.names) == 204, "bad channels kept on the map"
+    # Round 6, 9f: the gradiometers alone draw the magnetometers' shape.
+    mag = layout_2d(info, "mag", geometry)
+    for outline in ("none", "inside"):
+        a = layout_2d(info, "grad", geometry, outline=outline).xy
+        b = layout_2d(info, "mag", geometry, outline=outline).xy
+        assert np.allclose(np.ptp(a, axis=0), np.ptp(b, axis=0))
+    assert mag.source == "MNE layout Vectorview-mag"
     distances = head_distances(geometry)
     assert 0.02 < distances.closest_m < distances.mean_m < distances.furthest_m < 0.08
 
@@ -218,3 +225,20 @@ def test_the_three_outlines() -> None:
     assert none.source.startswith("MNE layout"), "the system's own layout"
     eeg = layout_2d(info, "eeg", geometry, "around")
     assert (np.linalg.norm(eeg.xy, axis=1) > 1.0).any(), "electrodes below the equator"
+
+
+def test_a_name_with_its_reference_is_placed_at_its_electrode() -> None:
+    """A sleep recording writes "Fp1-M2": the electrode is Fp1 (3 of 24 of
+    ds007181's were placed before)."""
+    geometry = sensor_geometry(_eeg(["Fp1-M2", "C3:A2", "EEG O1-REF", "Chin1-Chin2"]))
+    placed = {s.name for s in geometry.sensors if np.all(np.isfinite(s.position))}
+    assert placed == {"Fp1-M2", "C3:A2", "EEG O1-REF"}
+    assert geometry.eeg_assumed
+
+
+def test_only_neuromag_layouts_place_a_map() -> None:
+    """MNE's CTF-275 layout is drawn for box plots, rows squeezed together:
+    a CTF map projects its sensors, as MNE's topomaps do."""
+    from bidsmgr.viz.data.sensors import SYSTEM_LAYOUTS
+
+    assert SYSTEM_LAYOUTS == ("Vectorview",)

@@ -163,6 +163,7 @@ def test_the_frame_is_opaque_and_the_cube_turns(qtbot, gpu) -> None:
     from bidsmgr.gui.viz.meeg3d import MeegView3D
 
     view = MeegView3D(_Ctx())
+    view.reset_button = False      # its corner is measured here
     qtbot.addWidget(view)
     view.resize(400, 400)
     view.set_scene(_scene(frames=True))
@@ -317,6 +318,7 @@ def test_the_t1w_skin_is_ray_cast_whichever_way_it_is_stored(qtbot, gpu) -> None
     from bidsmgr.gui.viz.meeg3d import MeegView3D
 
     view = MeegView3D(_Ctx())
+    view.reset_button = False      # its corner is measured here
     qtbot.addWidget(view)
     view.resize(300, 300)
     view.set_scene(_empty_scene())
@@ -340,6 +342,7 @@ def test_the_t1w_cut_and_sliced(qtbot, gpu) -> None:
     from bidsmgr.gui.viz.meeg3d import MeegView3D
 
     view = MeegView3D(_Ctx())
+    view.reset_button = False      # its corner is measured here
     qtbot.addWidget(view)
     view.resize(300, 300)
     view.set_scene(_empty_scene())
@@ -369,6 +372,7 @@ def test_the_t1w_is_drawn_with_the_camera_inside_its_box(qtbot, gpu) -> None:
     from bidsmgr.viz.compute import coreg
 
     view = MeegView3D(_Ctx())
+    view.reset_button = False      # its corner is measured here
     qtbot.addWidget(view)
     view.resize(300, 300)
     view.set_scene(_empty_scene())
@@ -476,3 +480,256 @@ def test_a_bad_coil_is_crossed_over_its_own_colour(qtbot, gpu) -> None:
     assert np.allclose(view.item_colours()[:, :3], [0.1, 0.3, 1.0], atol=1e-6), \
         "the coils keep their colours"
     assert red(_pixels(view.grabFramebuffer())) > 30, "crossed"
+
+
+# -- round 5 -------------------------------------------------------------------------
+
+
+def test_round_coils_are_drawn_as_discs(qtbot, gpu) -> None:
+    """CTF's coils are round: discs, never squares at random angles."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.data.sensors import Sensor, SensorGeometry
+    from bidsmgr.viz.meeg3d import build_scene
+
+    rng = np.random.default_rng(1)
+    sensors = []
+    for k in range(30):
+        a = 2 * np.pi * k / 30
+        d = 0.12 * np.array([np.sin(0.7) * np.cos(a), np.sin(0.7) * np.sin(a), np.cos(0.7)])
+        n = d / np.linalg.norm(d)
+        ex = np.cross(n, rng.standard_normal(3))
+        ex /= np.linalg.norm(ex)
+        sensors.append(Sensor(f"MLC{k:02d}-4304", "mag", 5001 | (3 << 16), d, n, k,
+                              ex=ex, ey=np.cross(n, ex)))
+    scene = build_scene(SensorGeometry(frame="head", sensors=tuple(sensors)), "mag")
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(300, 300)
+    view.set_scene(scene)
+    view.set_colours(np.tile([0.9, 0.2, 0.1, 1.0], (len(scene.items), 1)))
+    view.view_preset("top")
+    image = view.grabFramebuffer()
+    if not view.gl_ok:
+        pytest.skip(view.gl_error)
+    assert view._discs == 30 and view._tiles == 0
+    px = _pixels(image)
+    red = (px[..., 0] > 180) & (px[..., 1] < 120) & (px[..., 2] < 120)
+    assert red.sum() > 500, "the discs drawn in their colours"
+
+
+def test_shift_drag_pans_and_a_double_click_resets(qtbot, gpu) -> None:
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(300, 300)
+    view.set_scene(_scene(frames=True))
+
+    def send(kind, x, y, button, buttons, mods=Qt.KeyboardModifier.NoModifier):
+        p = QPointF(x, y)
+        ev = QMouseEvent(kind, p, view.mapToGlobal(p), button, buttons, mods)
+        {QEvent.Type.MouseButtonPress: view.mousePressEvent,
+         QEvent.Type.MouseMove: view.mouseMoveEvent,
+         QEvent.Type.MouseButtonRelease: view.mouseReleaseEvent,
+         QEvent.Type.MouseButtonDblClick: view.mouseDoubleClickEvent}[kind](ev)
+
+    left, shift = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier
+    turn = (view.camera.azimuth, view.camera.elevation)
+    send(QEvent.Type.MouseButtonPress, 100, 100, left, left, shift)
+    send(QEvent.Type.MouseMove, 140, 120, Qt.MouseButton.NoButton, left, shift)
+    send(QEvent.Type.MouseButtonRelease, 140, 120, left, Qt.MouseButton.NoButton, shift)
+    assert view.camera.pan != (0.0, 0.0, 0.0)
+    assert (view.camera.azimuth, view.camera.elevation) == turn, "a pan does not turn"
+    right = Qt.MouseButton.RightButton
+    before = view.camera.pan
+    send(QEvent.Type.MouseButtonPress, 100, 100, right, right)
+    send(QEvent.Type.MouseMove, 90, 100, Qt.MouseButton.NoButton, right)
+    send(QEvent.Type.MouseButtonRelease, 90, 100, right, Qt.MouseButton.NoButton)
+    assert view.camera.pan != before, "the right button pans too"
+    send(QEvent.Type.MouseButtonDblClick, 90, 100, left, left)
+    assert view.camera.pan == (0.0, 0.0, 0.0)
+
+
+def test_regions_on_the_head_and_a_click_on_their_legend(qtbot, gpu, tmp_path) -> None:
+    """Request 6: the brain regions in 3-D, in the 2-D zones' colours, with a
+    legend whose click shows that region's channels (request 7)."""
+    from PyQt6.QtCore import Qt
+
+    from bidsmgr.gui.viz.viewer import Viewer
+    from tests.gui.test_sensor_map import NAMES, _write
+
+    path = _write(tmp_path / "sub-01_task-rest_eeg.fif", NAMES, True)
+    viewer = Viewer(kind="signal")
+    qtbot.addWidget(viewer)
+    viewer.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    viewer.resize(1200, 760)
+    viewer.show()
+    with qtbot.waitSignal(viewer.loaded, timeout=30_000):
+        viewer.set_file(path, path.parent)
+    viewer.qstore.flush()
+    with qtbot.waitSignal(viewer.loaded, timeout=30_000):
+        viewer.presenter.load_button.click()
+    viewer.qstore.flush()
+    panel = viewer.presenter.sensor_panel
+    viewer.run("traces.sensors", value=True, show="signal")
+    viewer.run("traces.sensor_view", layout="3d", regions_3d=True)
+    viewer.qstore.flush()
+    view = panel.view3d
+    qtbot.waitUntil(lambda: view.isVisible() and view.surface_colours is not None,
+                    timeout=20_000)
+    colours = np.round(view.surface_colours[:, :3], 3)
+    assert len({tuple(c) for c in colours}) >= 4, "a colour per region"
+    view.grabFramebuffer()
+    if not view.gl_ok:
+        pytest.skip(view.gl_error)
+    assert [lobe for _r, lobe in panel._legend_3d] == ["frontal", "central", "temporal",
+                                                        "parietal", "occipital"]
+    rect = next(r for r, lobe in panel._legend_3d if lobe == "occipital")
+    assert panel._overlay_clicked(rect.center().x(), rect.center().y())
+    viewer.qstore.flush()
+    assert viewer.scene.traces.picks == ["O1", "O2"]
+
+
+def test_a_landmark_dragged_along_the_skin(qtbot, gpu) -> None:
+    """Round 5, request 9: while placing, a drag moves the point along the
+    skin (each step a point on the surface) and never turns the head."""
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtCore import Qt as _Qt
+    from PyQt6.QtGui import QMouseEvent
+
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.meeg3d import Mesh, Points, Scene3D, Tiles, cap_mesh
+
+    vertices, triangles = cap_mesh(np.zeros(3), 0.09, 2.4, 40, 80)
+    z = np.zeros((0, 3))
+    scene = Scene3D(frame="mri", kind="mri", sensors=Points(z), tiles=Tiles(z, z, z, z),
+                    head_points=Points(z), landmarks=Points(z), coils=Points(z),
+                    head=Mesh(vertices, triangles, "scalp"), extent=0.1)
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(400, 400)
+    view.set_scene(scene)
+    view.view_preset("front")
+    view.grabFramebuffer()
+    view.placing = True
+    hits = []
+    view.surface_clicked.connect(hits.append)
+    turn = (view.camera.azimuth, view.camera.elevation)
+    left = _Qt.MouseButton.LeftButton
+    view.mousePressEvent(QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(200, 200),
+                                     QPointF(200, 200), left, left,
+                                     _Qt.KeyboardModifier.NoModifier))
+    for x in (215, 230, 245):
+        view.mouseMoveEvent(QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(x, 200),
+                                        QPointF(x, 200), _Qt.MouseButton.NoButton, left,
+                                        _Qt.KeyboardModifier.NoModifier))
+    assert len(hits) == 3
+    assert all(abs(np.linalg.norm(h) - 0.09) < 0.002 for h in hits), "each on the skin"
+    # Seen from the front, the viewer's right is the head's left (-x).
+    assert hits[0][0] > hits[1][0] > hits[2][0], "following the hand"
+    assert (view.camera.azimuth, view.camera.elevation) == turn
+
+
+def _send(view, kind, x, y, button, buttons):
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+
+    p = QPointF(x, y)
+    ev = QMouseEvent(kind, p, view.mapToGlobal(p), button, buttons,
+                     Qt.KeyboardModifier.NoModifier)
+    {QEvent.Type.MouseButtonPress: view.mousePressEvent,
+     QEvent.Type.MouseMove: view.mouseMoveEvent,
+     QEvent.Type.MouseButtonRelease: view.mouseReleaseEvent}[kind](ev)
+
+
+def test_the_reset_button_in_the_corner(qtbot, gpu) -> None:
+    """Round 6, request 6: a reset drawn in the 3-D view's corner puts turn,
+    zoom and pan back; it is drawn where the pointer finds it."""
+    from PyQt6.QtCore import QEvent, Qt
+
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(320, 320)
+    view.set_scene(_scene(frames=True))
+    start = (view.camera.azimuth, view.camera.elevation, view.camera.pan)
+    left = Qt.MouseButton.LeftButton
+    _send(view, QEvent.Type.MouseButtonPress, 160, 160, left, left)
+    _send(view, QEvent.Type.MouseMove, 200, 140, Qt.MouseButton.NoButton, left)
+    _send(view, QEvent.Type.MouseButtonRelease, 200, 140, left, Qt.MouseButton.NoButton)
+    assert (view.camera.azimuth, view.camera.elevation) != start[:2]
+    rect = view.reset_rect()
+    assert rect is not None and rect.left() < 20 and rect.bottom() < view.height() - \
+        view.cube_size(), "above the orientation cube"
+    pixels = _pixels(view.grabFramebuffer())
+    dpr = pixels.shape[1] / view.width()
+    inside = pixels[int(rect.center().y() * dpr), int((rect.left() + 3) * dpr)]
+    outside = pixels[int(rect.center().y() * dpr), int((rect.right() + 12) * dpr)]
+    assert np.abs(inside[:3].astype(int) - outside[:3].astype(int)).sum() > 6, "drawn"
+    c = rect.center()
+    _send(view, QEvent.Type.MouseButtonPress, c.x(), c.y(), left, left)
+    _send(view, QEvent.Type.MouseButtonRelease, c.x(), c.y(), left, Qt.MouseButton.NoButton)
+    assert (view.camera.azimuth, view.camera.elevation, view.camera.pan) == start
+
+
+def test_a_handle_drags_the_object_and_never_turns_the_view(qtbot, gpu) -> None:
+    """Round 6, request 10: an arrow drawn on an object moves it along its
+    axis; a ring turns it; the view stays put."""
+    from PyQt6.QtCore import QEvent, Qt
+
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.gizmo import Gizmo
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(400, 400)
+    scene = _scene(frames=True)
+    view.set_scene(scene)
+    view.view_preset("front")
+    gizmo = Gizmo(np.asarray(scene.centre, dtype=float), 0.05, turns=True)
+    view.set_gizmo(gizmo)
+    pixels = _pixels(view.grabFramebuffer())
+    red = (pixels[..., 0] > 190) & (pixels[..., 1] < 110) & (pixels[..., 2] < 110)
+    assert red.sum() > 30, "the x arrow drawn in its colour"
+    got = []
+    view.gizmo_dragged.connect(lambda *a: got.append(a))
+    view_m, proj = view.matrices()
+    s = gizmo.screen(view_m, proj, view.render_width(), view.height())
+    a = (s["centre"] + s["tips"][2]) / 2                       # the up arrow, seen from the front
+    turn = (view.camera.azimuth, view.camera.elevation)
+    left = Qt.MouseButton.LeftButton
+    _send(view, QEvent.Type.MouseButtonPress, a[0], a[1], left, left)
+    _send(view, QEvent.Type.MouseMove, a[0], a[1] - 30, Qt.MouseButton.NoButton, left)
+    _send(view, QEvent.Type.MouseButtonRelease, a[0], a[1] - 30, left, Qt.MouseButton.NoButton)
+    assert (view.camera.azimuth, view.camera.elevation) == turn
+    kinds = [(k, axis, done) for k, axis, _amount, done in got]
+    assert kinds == [("move", 2, False), ("move", 2, True)]
+    assert got[-1][2] > 0, "dragged up: moved up"
+
+
+def test_the_t1ws_own_scalp_is_the_head(qtbot, gpu) -> None:
+    """Round 6, 9d: with a T1w placed, its fitted scalp is drawn in place of
+    the head fitted to the points."""
+    from bidsmgr.gui.viz.meeg3d import MeegView3D
+    from bidsmgr.viz.meeg3d import Mesh, cap_mesh
+
+    view = MeegView3D(_Ctx())
+    qtbot.addWidget(view)
+    view.resize(300, 300)
+    scene = _scene()
+    view.set_scene(scene)
+    view.set_show(sensors=False, helmet=False, head=True)
+    plain = _pixels(view.grabFramebuffer())
+    vertices, triangles = cap_mesh(np.asarray(scene.centre), 0.08, 2.4, 30, 60)
+    view.set_head_mesh(Mesh(vertices, triangles, "scalp"))
+    drawn = _pixels(view.grabFramebuffer())
+    assert view.gl_ok, view.gl_error
+    bg = drawn[2, 2, :3].astype(int)
+    covered = np.abs(drawn[..., :3].astype(int) - bg).sum(axis=-1) > 20
+    before = np.abs(plain[..., :3].astype(int) - bg).sum(axis=-1) > 20
+    assert covered.sum() > before.sum() + 500, "the scalp drawn as the head"
+    view.set_head_mesh(None)

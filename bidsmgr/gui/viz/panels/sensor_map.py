@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -88,15 +88,16 @@ SHOW_TITLES = (
 )
 #: The participant's T1w in the 3-D view, as the display menu names it.
 MRI_TITLES = (
-    ("off", "Head fitted to the points",
-     "No T1w: the head is a surface fitted to the digitised head points."),
-    ("skin", "T1w: skin",
+    ("skin", "Skin",
      "The T1w's own surface, ray cast on the graphics card: the participant's real face "
      "and ears, placed by the coregistration recorded in the T1w's sidecar."),
-    ("brain", "T1w: brain",
+    ("surface", "Fitted scalp",
+     "The smoothed scalp of the T1w that the coregistration fits the head points to, "
+     "drawn as a surface (the field is painted on the helmet, as with any head)."),
+    ("brain", "Brain",
      "The T1w inside its brain, found by brainchop's mindgrab (the skull stripping "
-     "tool; up to a minute the first time)."),
-    ("slices", "T1w: three slices",
+     "tool; up to a minute the first time, then kept with the dataset)."),
+    ("slices", "Three slices",
      "Three planes of the T1w through the head's centre, along the head frame's axes."),
 )
 #: Which half of the T1w is cut away, as the display menu names it.
@@ -323,8 +324,14 @@ class SensorMapPanel(QWidget):
         keep_open(self.display_menu, after=self._resync_display)
         self._display_syncs: list = []
         self.display_button.setMenu(self.display_menu)
+        self.restore_button = header.add_corner(corner_button(
+            "restore", "Restore defaults: every display setting of the map and the 3-D view, "
+            "the map's zoom and the 3-D view's turn, zoom and pan (the channel type and what "
+            "is mapped stay)"))
+        self.restore_button.clicked.connect(self.restore_defaults)
         self.canvas = TopomapCanvas(self.ctx)
         self.canvas.clicked.connect(self._sensor_clicked)
+        self.canvas.region_clicked.connect(self.presenter.toggle_region_lobe)
         # The map above the 3-D view in a splitter: one, the other or both.
         from ...widgets.splitter import Splitter
 
@@ -345,11 +352,15 @@ class SensorMapPanel(QWidget):
             self.view3d = MeegView3D(self.ctx)
             self.view3d.clicked.connect(self._sensor_clicked)
             self.view3d.overlay = self._paint_overlay
+            self.view3d.overlay_click = self._overlay_clicked
             self.view3d.describe = self._describe_sensor
+            self.view3d.setToolTip("")
+            self._legend_3d: list = []
             self.split.addWidget(self.view3d)
             self.layout_button = header.add_corner(corner_button(
                 "layout_3d", "The 2-D map, the 3-D view (the sensors around the head: drag "
-                "to turn, wheel to zoom, double-click to reset), or both"))
+                "to turn, Shift+drag or the right button to pan, wheel to zoom, "
+                "double-click to reset), or both"))
             self.layout_button.setMenu(self._build_layout_menu())
         self.busy = BusyNote(self)
         self.close_button = header.add_corner(corner_button(
@@ -451,6 +462,12 @@ class SensorMapPanel(QWidget):
                 self._page_kind = None
                 self._scenes = {}
                 self._mri = {}
+                from ....viz.data.sensors import sensor_words
+
+                try:
+                    self.canvas.sensor_words = sensor_words(src.raw.info)
+                except (AttributeError, KeyError, ValueError):
+                    self.canvas.sensor_words = {}
             self._layouts = SensorLayouts(src, self.view.outline)
             self._layouts_key = key
         return self._layouts
@@ -502,9 +519,13 @@ class SensorMapPanel(QWidget):
         return out
 
     def measure(self) -> topomap.Measure:
-        """What the map shows now: the chosen value, even before QC has run
-        (the map then says to run it), else the signal."""
-        return topomap.BY_KEY.get(self.ctx.scene.traces.sensors_value, topomap.SIGNAL)
+        """What the map shows now: the chosen value, or the amplitude at the
+        cursor while the chosen QC measure has no QC result to come from (a
+        map ready to use, never an empty panel saying to run QC)."""
+        chosen = topomap.BY_KEY.get(self.ctx.scene.traces.sensors_value, topomap.SIGNAL)
+        if chosen.key != "signal" and self.presenter.quality_result() is None:
+            return topomap.SIGNAL
+        return chosen
 
     def _fill_combos(self, kind: str) -> None:
         layouts = self.layouts()
@@ -547,8 +568,10 @@ class SensorMapPanel(QWidget):
                 act.setToolTip(hover_text(m.explain) or m.title)
         if self.presenter.quality_result() is None:
             menu_section(menu, "Quality measures")
-            note = menu.addAction("Run QC (Q) to map its measures")
-            note.setEnabled(False)
+            run = menu.addAction("Run QC to map its measures (Q)",
+                                 lambda: self.ctx.run("traces.quality", value=True))
+            run.setToolTip("Check every channel and segment; its measures (noise, "
+                           "correlation, line noise, ...) can then be mapped here")
 
     def _check(self, menu, text: str, on, slot, tip: str = "", enabled=True):
         """A checkable item whose tick (``on``) and availability
@@ -681,10 +704,15 @@ class SensorMapPanel(QWidget):
             self._check(coils, text, lambda k=key: self.view.style == k,
                         lambda k=key: self._set_view(style=k), tip, enabled=meg)
         shown = self._sub(menu, "Show")
+        placed = self.t1w_placed()
         for key, text, tip in SHOW_TITLES:
             if key == "helmet" and (scene is None or scene.helmet is None):
                 continue
-            if key == "head" and (scene is None or scene.head is None):
+            if key == "head" and placed:
+                text, tip = "Head (the T1w)", ("The participant's T1w, placed by its "
+                                               "coregistration and drawn as chosen under "
+                                               "Participant's MRI")
+            elif key == "head" and (scene is None or scene.head is None):
                 continue
             self._check(shown, text, lambda k=key: getattr(self.view, k),
                         lambda k=key: self._set_view(**{k: not getattr(self.view, k)}), tip)
@@ -693,7 +721,14 @@ class SensorMapPanel(QWidget):
                     lambda: self._set_view(field=not self.view.field),
                     f"Paint the mapped values over the {surface} between the sensors, as the "
                     "map spreads them (for one type's field: boxes and dots show each "
-                    "channel's own value)", enabled=lambda: style() == "field")
+                    "channel's own value)",
+                    enabled=lambda: style() == "field" and not self.view.regions_3d)
+        self._check(menu, f"Brain regions on the {surface}", lambda: self.view.regions_3d,
+                    lambda: self._set_view(regions_3d=not self.view.regions_3d),
+                    f"The {surface} divided into brain regions, each translucent in its "
+                    "colour as on the 2-D map (each point takes its nearest sensor's region), "
+                    "in place of the values; the sensors keep theirs. A click on a region in "
+                    "the legend shows only its channels in the traces")
         self._check(menu, "No transparency", lambda: self.view.opaque,
                     lambda: self._set_view(opaque=not self.view.opaque),
                     "The helmet drawn solid: what is behind it is hidden, so the view cannot "
@@ -703,6 +738,11 @@ class SensorMapPanel(QWidget):
                           ("back", "Back"), ("top", "Top")):
             act = look.addAction(text, lambda k=key: self.view3d.view_preset(k))
             act.setProperty("keep_open", True)
+        look.addSeparator()
+        reset = look.addAction("Reset turn, zoom and pan", self.view3d.reset_camera)
+        reset.setToolTip("Where the 3-D view starts (a double-click on it does the same); "
+                         "Shift+drag or the right button pans")
+        reset.setProperty("keep_open", True)
 
     def _fill_mri_menu(self, menu) -> None:
         """The T1w's display: off, skin, brain or slices, and a cut."""
@@ -722,11 +762,15 @@ class SensorMapPanel(QWidget):
                         "it", enabled=lambda: self.view.mri in ("skin", "brain"))
 
     def can_coregister(self) -> bool:
-        """A recording placed in the head frame with its three fiducials."""
+        """A recording placed in the head frame, with the fiducials its file
+        states (what a saved coregistration is written against)."""
         layouts = self.layouts()
         geometry = layouts.geometry if layouts is not None else None
+        src = self.presenter.source
+        reader = getattr(src, "reader_landmarks", None) or (
+            geometry.landmarks if geometry is not None else {})
         return bool(geometry is not None and geometry.frame == "head"
-                    and {"NAS", "LPA", "RPA"} <= set(geometry.landmarks))
+                    and {"NAS", "LPA", "RPA"} <= set(reader))
 
     def coregister(self) -> None:
         """The coregistration dialog; a saved fit shows at once."""
@@ -825,6 +869,7 @@ class SensorMapPanel(QWidget):
         bads = set(tr.bads if tr.bads is not None else getattr(src, "bads", set()))
         canvas.bad = bads
         canvas.focus = tr.focus.channel if tr.focus is not None else None
+        canvas.chosen_regions = self.presenter.region_lobes()
         if kind != BOTH:
             canvas.set_layout(entry["pairs"], entry["xy"], entry["outline"],
                               layouts.grid(kind), entry["labels"])
@@ -910,6 +955,7 @@ class SensorMapPanel(QWidget):
         signal = measure.key == "signal"
         assumed = " (positions assumed from the names)" if entry["assumed"] else ""
         label = type_title(kind) + assumed
+        posed = self._pose_note(kind)
         canvas._fmt = "{:.3g}"
         style = self.style_2d(kind)
         if style != "field":
@@ -925,7 +971,7 @@ class SensorMapPanel(QWidget):
             outline = {} if self.view.outline == "none" else entry["outline"]
             canvas.set_boxes(self._layouts.boxes(kind), values, kinds, scales,
                              regions=regions, labels=self._layouts.cell_labels,
-                             outline=outline, caption=f"{label}: {words}, {how}",
+                             outline=outline, caption=f"{label}: {words}, {how}{posed}",
                              style=style)
             return
         # A field: one value per location.
@@ -952,8 +998,27 @@ class SensorMapPanel(QWidget):
         if scale is None:
             canvas.set_message(f"Nothing to map for {label}.")
             return
-        caption = f"{label}: {words}" + (f", {how}" if how else "")
+        caption = f"{label}: {words}" + (f", {how}" if how else "") + posed
         canvas.set_values(location, scale=scale, caption=caption)
+
+    def _pose_note(self, kind: str) -> str:
+        """Drawn around the head, a sentence on how the head sat in the
+        helmet when it sat turned (the helmet then looks turned the other
+        way: it is where the sensors were around this head)."""
+        if self.view.outline != "around" or kind not in ("mag", "grad", BOTH):
+            return ""
+        src = self.presenter.source
+        cache = self.__dict__.setdefault("_pose_cache", {})
+        if cache.get("src") is not src:
+            from ....viz.data.sensors import head_pose, pose_words
+
+            try:
+                words = pose_words(head_pose(src.raw.info))
+            except (AttributeError, KeyError, ValueError):
+                words = ""
+            cache.update(src=src, words=words)
+        words = cache["words"]
+        return f". The head sat {words} in the helmet" if words else ""
 
     # -- the 3-D view ----------------------------------------------------------
 
@@ -1039,11 +1104,75 @@ class SensorMapPanel(QWidget):
                     # off the helmet and keep their colours.
                     rgba[:, :3] = np.asarray(parse_colour(
                         self.ctx.theme.plot_foreground)[:3]) / 255.0
-        view.sensor_scale = 0.55 if (surface is not None and scene.kind == "eeg") else 1.0
+        if sv.regions_3d and mesh is not None:
+            surface = self._region_surface(scene, mesh, sv.opaque)
+        view.sensor_scale = 0.55 if (surface is not None and scene.kind == "eeg"
+                                     and not sv.regions_3d) else 1.0
         view.set_colours(rgba)
         view.set_surface_colours(surface)
         self._sync_mri(src, scene)
         self._sync_busy()
+
+    def _region_of(self, item: str) -> Optional[tuple[str, str]]:
+        regions = self._layouts.regions if self._layouts is not None else {}
+        for name in item.split("/"):
+            if name in regions:
+                return regions[name]
+        return None
+
+    def _region_surface(self, scene, mesh, opaque: bool) -> Optional[np.ndarray]:
+        """Each vertex of ``mesh`` in its nearest sensor's region colour
+        (worked out once per scene and theme)."""
+        from scipy.spatial import cKDTree
+
+        from .sensor_canvas import lobe_colour
+
+        theme = self.ctx.theme
+        key = (id(scene), id(mesh), theme.name if hasattr(theme, "name") else id(theme),
+               bool(opaque), id(self._layouts))
+        cache = self.__dict__.setdefault("_region_cache", {})
+        if cache.get("key") == key:
+            return cache["colours"]
+        positions = scene.item_positions
+        if not len(positions):
+            return None
+        lobes = [(self._region_of(n) or ("", ""))[1] for n in scene.items]
+        _d, nearest = cKDTree(positions).query(mesh.vertices)
+        # The glass shader thins a surface's alpha again where it faces the
+        # viewer: regions as strong as the 2-D zones need more.
+        alpha = 1.0 if opaque else 0.92
+        table = {}
+        for lobe in set(lobes):
+            if lobe:
+                r, g, b, _a = parse_colour(lobe_colour(theme, lobe))
+                table[lobe] = (r / 255.0, g / 255.0, b / 255.0, alpha)
+            else:
+                r, g, b, _a = parse_colour(theme.dim)
+                table[lobe] = (r / 255.0, g / 255.0, b / 255.0, alpha * 0.4)
+        colours = np.asarray([table[lobes[k]] for k in nearest], dtype=np.float32)
+        cache.update(key=key, colours=colours, lobes=sorted(
+            {x for x in lobes if x}, key=lambda x: topomap.LOBES.index(x)))
+        return colours
+
+    def restore_defaults(self) -> None:
+        """Every display setting back to its default (the type and what is
+        mapped stay), the map fitted, the 3-D view where it starts."""
+        from ....viz.scene import SensorView
+
+        self.ctx.run("traces.sensor_view", **SensorView().model_dump())
+        self.canvas.fit()
+        if self.view3d is not None:
+            self.view3d.reset_camera()
+        self.presenter.viewer.status_message.emit(
+            "The sensor map's display is back to its defaults")
+
+    def _overlay_clicked(self, x: float, y: float) -> bool:
+        """A click on the 3-D legend: that region's channels in the traces."""
+        for rect, lobe in getattr(self, "_legend_3d", []):
+            if rect.contains(QPointF(x, y)):
+                self.presenter.toggle_region_lobe(lobe)
+                return True
+        return False
 
     def _mri_lookup(self) -> Optional[str]:
         """The coregistered T1w of this recording (its path), or None: its
@@ -1064,24 +1193,44 @@ class SensorMapPanel(QWidget):
                          "space": trans}
         return self._mri["key"]
 
+    def t1w_placed(self) -> bool:
+        """Whether this recording has a coregistered T1w (then the head is
+        the T1w's, never one fitted to the points)."""
+        return self._mri_lookup() is not None
+
     def _sync_mri(self, src, scene) -> None:
-        """The participant's T1w in place of the fitted head, when a
-        coregistration is recorded and asked for: read once on the job
-        runner, placed by the fit of the digitised fiducials to the T1w's,
-        then ray cast (skin, brain) or sliced on the graphics card."""
+        """The participant's T1w as the head, when a coregistration is
+        recorded: read once on the job runner, placed by the fit of the
+        digitised fiducials to the T1w's, then ray cast (skin, brain),
+        sliced on the graphics card, or drawn as its fitted scalp. The head
+        fitted to the digitised points is drawn only while no T1w is
+        placed (round 6, 9d: it read as the participant's own)."""
         view = self.view3d
         mode = self.view.mri
-        key = self._mri_lookup() if mode != "off" else None
-        if key is not None and self._mri["state"] == "found":
+        key = self._mri_lookup()
+        if key is None:
+            view.set_volume(None)
+            view.set_head_mesh(None)
+            return
+        # A T1w is placed: the fitted head never shows, even while it is read.
+        if self.view.head and self._mri["state"] == "found":
             from ..coreg_dialog import read_scalp
 
             self._mri_generation += 1
             self._mri["state"] = "reading"
             self.ctx.jobs.start("sensors.mri", self._mri_generation, read_scalp, Path(key))
-        if key is None or self._mri["state"] != "ready":
+        if not self.view.head or self._mri["state"] != "ready":
             view.set_volume(None)
+            view.set_head_mesh(None)
+            view.set_show(head=False)
             return
         mri = self._mri
+        if mode == "surface":
+            view.set_volume(None)
+            view.set_head_mesh(mri["scalp_head"])
+            view.set_show(head=True)
+            return
+        view.set_head_mesh(None)
         volume, draw = mri["volume"], mode
         if mode == "brain":
             if mri.get("brain") is not None:
@@ -1093,8 +1242,13 @@ class SensorMapPanel(QWidget):
                     from ..coreg_dialog import read_brain
 
                     mri["brain_state"] = "reading"
+                    from ....viz.bids import dataset_root
+
+                    root = (self.presenter.viewer.current_root()
+                            or dataset_root(Path(mri["key"])))
                     self.ctx.jobs.start("sensors.brain", self._mri_generation, read_brain,
-                                        Path(mri["key"]), mri["threshold"])
+                                        Path(mri["key"]), mri["threshold"],
+                                        self.ctx.cache_root(root))
         cut = None
         if draw != "slices" and self.view.mri_cut != "none":
             normal = np.asarray(CUT_NORMALS[self.view.mri_cut])
@@ -1108,7 +1262,7 @@ class SensorMapPanel(QWidget):
         being found (up to a minute the first time), else nothing."""
         mri, text = self._mri, ""
         shown = self.view3d is not None and not self.view3d.isHidden() and self.isVisible()
-        if shown and self.view.mri != "off":
+        if shown and self.view.head:
             if mri.get("state") == "reading":
                 text = "Reading the T1w..."
             elif self.view.mri == "brain" and mri.get("brain_state") == "reading":
@@ -1133,15 +1287,25 @@ class SensorMapPanel(QWidget):
         geometry = self._layouts.geometry if self._layouts is not None else None
         trans = self._mri.get("space")
         if trans is None and geometry is not None:
-            trans = coreg.fit_fiducials(geometry.landmarks, result["landmarks"],
+            # Paired with the points MNE reads as the fiducials (a CTF
+            # system's coils), as mne-bids pairs them: the transform any
+            # tool reading the dataset finds.
+            src = self.presenter.source
+            pairs = (getattr(src, "reader_landmarks", None) or geometry.landmarks)
+            trans = coreg.fit_fiducials(pairs, result["landmarks"],
                                         {n: 1.0 for n in coreg.FIDUCIALS})
         if trans is None or result.get("volume") is None:
             self._mri["state"] = "none"
             return
         scalp = result["scalp"]
-        centre = coreg.apply(np.linalg.inv(trans), np.asarray(scalp.centre)[None, :])[0]
+        to_head = np.linalg.inv(trans)
+        centre = coreg.apply(to_head, np.asarray(scalp.centre)[None, :])[0]
+        from ....viz.meeg3d import Mesh
+
+        scalp_head = Mesh(coreg.apply(to_head, np.asarray(scalp.mesh.vertices, dtype=float)),
+                          np.asarray(scalp.mesh.triangles), kind="scalp")
         self._mri.update(state="ready", volume=result["volume"], to_scanner=trans,
-                         centre=centre, threshold=scalp.threshold)
+                         centre=centre, threshold=scalp.threshold, scalp_head=scalp_head)
 
     def _labels_3d(self, scene) -> list[str]:
         """Each 3-D item's label, compact as the map's (once per scene).
@@ -1175,9 +1339,22 @@ class SensorMapPanel(QWidget):
         return name
 
     def _paint_overlay(self, p: QPainter, width: int, height: int) -> None:
-        """Over the 3-D render: the map's colour bars and caption, when the
-        map is not shown above it."""
+        """Over the 3-D render: the regions' legend when they are shown on the
+        surface; the map's colour bars and caption, when the map is not shown
+        above it."""
         canvas, theme = self.canvas, self.ctx.theme
+        self._legend_3d = []
+        if self.view.regions_3d and self.view3d is not None:
+            lobes = self.__dict__.get("_region_cache", {}).get("lobes") or []
+            if lobes:
+                from .sensor_canvas import paint_region_legend
+
+                from .sensor_canvas import legend_height
+
+                top = fonts.px(10) if not self.busy.isVisible() else fonts.px(44)
+                self._legend_3d = paint_region_legend(
+                    p, theme, lobes, QRectF(0, top, width, legend_height(lobes, width)),
+                    chosen=self.presenter.region_lobes())
         if not canvas.isHidden():
             return
         if canvas.scales and not canvas.message:

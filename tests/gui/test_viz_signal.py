@@ -32,6 +32,13 @@ pytestmark = pytest.mark.gui
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def qc_marks_by_hand():
+    """These tests mark what QC found from its menu: QC marks nothing at
+    once (round 6 made that the default)."""
+    SettingsHub.instance().update(lambda st: setattr(st.qc, "mark_found", False))
+
+
 @pytest.fixture()
 def rec(tmp_path: Path) -> Path:
     """Five seconds of EEG with two stim pulses and a curated events table."""
@@ -1661,7 +1668,7 @@ class TestQcPlots:
             "the panel's own, then the panel as a panel, close last"
         assert all(b.text() == "" and b.toolTip() for b in corner)
         texts = [b.text() for b in p.qc_header.controls.findChildren(QPushButton)]
-        assert texts == ["Plots", "Types", "Mark / unmark", "Report...", "Settings..."]
+        assert texts == ["Plots", "Types", "Mark / unmark", "Runs", "Report...", "Settings..."]
         assert p.qc_header.controls.widgets()[0] is dock["grip"], "the grip before the title"
         last = p.qc_plots_button.menu().actions()[-1]
         assert last.text() == "Run QC when a file opens", "as the image viewer's Plots menu"

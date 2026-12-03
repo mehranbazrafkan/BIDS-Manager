@@ -171,6 +171,50 @@ def _with_skipped(text: str, skipped: list[str]) -> str:
             "to open)\n" + text)
 
 
+def signal_plan(store) -> dict:
+    """What a MEG/EEG view is made of: ``{"path", "commands"}``: the look
+    (what differs from how a recording opens, one ``traces.look_apply``),
+    the stretch shown, the regions or channels chosen (round 5)."""
+    from .commands.signal import LOOK_KEYS
+    from .scene import TracesState
+
+    scene = store.scene
+    layer = scene.first("signal")
+    if layer is None:
+        raise ValueError("no recording is open")
+    ref = scene.sources.get(layer.source)
+    tr = scene.traces
+    defaults = TracesState().model_dump(mode="json", include=set(LOOK_KEYS))
+    look = tr.model_dump(mode="json", include=set(LOOK_KEYS))
+    changed = {k: v for k, v in look.items() if v != defaults.get(k)}
+    commands: list[tuple[str, dict]] = []
+    if changed:
+        commands.append(("traces.look_apply", {"state": changed}))
+    if tr.t0:
+        commands.append(("time.set", {"t0": _value(float(tr.t0))}))
+    if tr.regions:
+        commands.append(("traces.regions", {"regions": list(tr.regions)}))
+    elif tr.picks is not None:
+        commands.append(("traces.pick", {"names": list(tr.picks)}))
+    return {"path": ref.path if ref is not None else "", "commands": commands}
+
+
+def signal_shell(store, *, screenshot: Optional[str] = None, program: str = "bidsmgr-view",
+                 style: Optional[Literal["posix", "windows"]] = None) -> str:
+    """A ``bidsmgr-view`` call that opens this recording as it is shown;
+    with ``screenshot``, one that writes the figure to that PNG and quits."""
+    style = style or ("windows" if os.name == "nt" else "posix")
+    q = lambda arg: _quote(str(arg), style)  # noqa: E731
+    p = signal_plan(store)
+    lines = [f"{program} {q(p['path'])}"]
+    for command_id, params in p["commands"]:
+        args = " ".join(q(_param_text(k, v)) for k, v in params.items())
+        lines.append(f"--run {command_id} {args}".rstrip())
+    if screenshot is not None:
+        lines.append(f"--screenshot {q(screenshot)}")
+    return " ".join(lines) if style != "posix" else " \\\n    ".join(lines)
+
+
 def parse_shell(text: str) -> list[str]:
     """The arguments of a :func:`shell` text, comments and continuations
     removed (tests, and a host that runs it in-process)."""

@@ -98,6 +98,28 @@ def snapshot(scene, sources: dict, root: Optional[Path], name: str) -> dict:
     }
 
 
+def signal_snapshot(scene, path: Path, root: Optional[Path], name: str) -> dict:
+    """A MEG/EEG recording on screen as a scene (round 5): the recording,
+    its look (``commands.signal.LOOK_KEYS``), the stretch shown, the
+    channels picked or the regions chosen, the time cursor. What was marked
+    bad is the dataset's to keep (Save to dataset), not a scene's."""
+    from .commands.signal import LOOK_KEYS
+
+    tr = scene.traces
+    return {
+        "schema": SCHEMA,
+        "name": name,
+        "kind": "signal",
+        "saved": _dt.datetime.now().isoformat(timespec="seconds"),
+        "base": to_rel(root, Path(path)),
+        "look": tr.model_dump(mode="json", include=set(LOOK_KEYS)),
+        "t0": float(tr.t0),
+        "picks": list(tr.picks) if tr.picks is not None and not tr.regions else None,
+        "regions": list(tr.regions),
+        "cursor": scene.cursor.time,
+    }
+
+
 def save(root: Path, data: dict) -> Path:
     path = scene_path(root, str(data.get("name") or "scene"))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,8 +136,9 @@ def load(path: Path) -> dict:
     return data
 
 
-def list_scenes(root: Optional[Path]) -> list[tuple[str, Path]]:
-    """``(name, file)`` of every scene saved in the dataset, by name."""
+def list_scenes(root: Optional[Path], kind: str = "volume") -> list[tuple[str, Path]]:
+    """``(name, file)`` of every scene of ``kind`` (``volume``: images,
+    ``signal``: MEG/EEG recordings) saved in the dataset, by name."""
     if root is None:
         return []
     folder = scenes_dir(root)
@@ -124,12 +147,15 @@ def list_scenes(root: Optional[Path]) -> list[tuple[str, Path]]:
     out = []
     for path in sorted(folder.glob("*.json")):
         try:
-            name = str(json.loads(path.read_text(encoding="utf-8")).get("name") or path.stem)
-        except (OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            name = str(data.get("name") or path.stem)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if str(data.get("kind") or "volume") != kind:
             continue
         out.append((name, path))
     return sorted(out, key=lambda item: item[0].lower())
 
 
 __all__ = ["SCENES", "SCHEMA", "from_rel", "list_scenes", "load", "save", "scene_path",
-           "scenes_dir", "snapshot", "to_rel"]
+           "scenes_dir", "signal_snapshot", "snapshot", "to_rel"]

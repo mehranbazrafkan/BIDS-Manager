@@ -150,8 +150,8 @@ def is_diffusion(src) -> bool:
     return bvals is not None and len(bvals) == int(getattr(src, "loaded_frames", 0))
 
 
-def dwi_qc_for_graph(src, rows=None, path=None, root=None, *, config=None, cancel=None,
-                     progress=None) -> dict:
+def dwi_qc_for_graph(src, rows=None, path=None, root=None, *, config=None,
+                     cache_root=None, cancel=None, progress=None) -> dict:
     """Worker side, for a diffusion series: the rows asked for, from the
     diffusion check (``bidsmgr.qc.dwi``), computed once and shared with the
     viewer's Check quality (``bidsmgr.qc.live``)."""
@@ -160,7 +160,8 @@ def dwi_qc_for_graph(src, rows=None, path=None, root=None, *, config=None, cance
     from ....viz.compute import qc
 
     sidecar = VB.inherited_sidecar(Path(path), root) if path is not None else {}
-    res = live.result_for(src, sidecar, config=config, cancel=cancel, progress=progress)
+    res = live.result_for(src, sidecar, config=config, root=cache_root, cancel=cancel,
+                          progress=progress)
     help_of = {r: h for r, _t, h in qc.DWI_QC_ROWS}
     out: dict[str, dict] = {}
     for row_id in rows if rows is not None else qc.DWI_ROW_IDS:
@@ -201,8 +202,46 @@ def dwi_qc_for_graph(src, rows=None, path=None, root=None, *, config=None, cance
     return {"rows": out, "skip": 0}
 
 
+#: The kept QC rows of a series are ``viz.qc_cache``'s entry of this name.
+KEPT_ROWS = "qc-rows"
+
+
 def qc_for_graph(src, rows=None, path=None, root=None, slice_axis: int = 2, *,
-                 config=None, cancel=None, progress=None) -> dict:
+                 config=None, cache_root=None, cancel=None, progress=None) -> dict:
+    """Worker side: the QC ``rows`` asked for, read back from those kept in
+    the dataset at ``cache_root`` (computed with the same configuration from
+    the same file, all of it read), the others computed and kept with them
+    (round 6 of the sensor maps, request 7)."""
+    from ....qc.config import DEFAULT
+    from ....qc.config import key as config_key
+    from ....viz import qc_cache
+
+    wanted = list(rows if rows is not None else [])
+    recording = Path(str(path if path is not None else src.path))
+    key = {"config": config_key(config or DEFAULT), "axis": int(slice_axis),
+           "frames": int(src.loaded_frames),
+           "kind": "dwi" if is_diffusion(src) else "bold"}
+    full = bool(getattr(src, "fully_loaded", True))
+    kept = (qc_cache.fetch(cache_root, recording, KEPT_ROWS, key)
+            if cache_root is not None and full else None)
+    have = dict(kept["rows"]) if isinstance(kept, dict) else {}
+    missing = [r for r in wanted if r not in have] if rows is not None else None
+    if rows is not None and not missing:
+        return {"rows": {r: have[r] for r in wanted if r in have},
+                "skip": int(kept.get("skip", 0)) if kept else 0}
+    got = _compute_qc_rows(src, missing, path, root, slice_axis, config=config,
+                           cache_root=cache_root, cancel=cancel, progress=progress)
+    if cache_root is not None and full:
+        merged = {**have, **got["rows"]}
+        qc_cache.store(cache_root, recording, KEPT_ROWS, key,
+                       {"rows": merged, "skip": got.get("skip", 0)})
+        got = {"rows": {r: merged[r] for r in (wanted if rows is not None else merged)
+                        if r in merged}, "skip": got.get("skip", 0)}
+    return got
+
+
+def _compute_qc_rows(src, rows=None, path=None, root=None, slice_axis: int = 2, *,
+                     config=None, cache_root=None, cancel=None, progress=None) -> dict:
     """Worker side: the QC ``rows`` asked for (ids of ``qc.QC_ROWS``), one
     track each, on the volume axis: ``{"rows": {id: track}, "skip": n}``.
     Each row is computed only when asked for; motion, the expensive one, is
@@ -214,8 +253,8 @@ def qc_for_graph(src, rows=None, path=None, root=None, slice_axis: int = 2, *,
     from ....viz.compute import qc
 
     if is_diffusion(src):
-        return dwi_qc_for_graph(src, rows, path, root, config=config, cancel=cancel,
-                                progress=progress)
+        return dwi_qc_for_graph(src, rows, path, root, config=config, cache_root=cache_root,
+                                cancel=cancel, progress=progress)
     cfg = config or DEFAULT
     bold = cfg.bold
     rows = set(rows if rows is not None else qc.BOLD_ROW_IDS)
@@ -1340,7 +1379,8 @@ class TimecourseGraph(QWidget):
                 self.ctx.jobs.start(
                     "graph-qc", self._qc_generation, qc_for_graph, src, sorted(missing),
                     bids.path if bids is not None else None,
-                    bids.root if bids is not None else None, axis, config=cfg)
+                    bids.root if bids is not None else None, axis, config=cfg,
+                    cache_root=self.ctx.cache_root(bids.root if bids is not None else None))
         tracks = self._tracks_wanted()
         if not tracks:
             if not self.tracks.isHidden():

@@ -42,7 +42,7 @@ def _on_head(directions) -> np.ndarray:
     return d * t[:, None] / 1000.0
 
 
-def _build(root: Path, *, in_head_space: bool = False) -> Path:
+def _build(root: Path, *, in_head_space: bool = False, points: bool = True) -> Path:
     """The dataset. ``in_head_space``: the T1w already in the recording's
     frame (``space-ElektaNeuromag``, named by the coordinate system), as
     MOUS ships its ``space-CTF`` T1w; nothing recorded in its sidecar."""
@@ -85,7 +85,8 @@ def _build(root: Path, *, in_head_space: bool = False) -> Path:
             ch["loc"][:3] = 0.12 * d
             ch["loc"][9:12] = d
         info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
-    info.set_montage(mne.channels.make_dig_montage(**fids, hsp=hsp, coord_frame="head"))
+    info.set_montage(mne.channels.make_dig_montage(**fids, hsp=hsp if points else None,
+                                                   coord_frame="head"))
     raw = mne.io.RawArray(rng.normal(0, 1e-13, (12, 2500)), info, verbose=False)
     raw.save(str(meg / "sub-01_task-rest_meg.fif"), verbose=False)
     system = {"MEGCoordinateSystem": "ElektaNeuromag", "MEGCoordinateUnits": "m"}
@@ -98,6 +99,11 @@ def _build(root: Path, *, in_head_space: bool = False) -> Path:
 @pytest.fixture(scope="module")
 def dataset(tmp_path_factory) -> Path:
     return _build(tmp_path_factory.mktemp("coreg") / "ds")
+
+
+@pytest.fixture(scope="module")
+def no_points(tmp_path_factory) -> Path:
+    return _build(tmp_path_factory.mktemp("coreg_nopoints") / "ds", points=False)
 
 
 @pytest.fixture(scope="module")
@@ -150,8 +156,8 @@ def test_estimate_fit_refine_and_save(qtbot, dataset):
     dialog = _dialog(qtbot, viewer)
     assert dialog.t1w.name == "sub-01_T1w.nii.gz"
     assert dialog.view is None, "no OpenGL offscreen: no view"
-    assert not any(b.isEnabled() for b in dialog.place_buttons.values()), \
-        "placing needs the view"
+    assert not dialog.place_button.isEnabled() and not dialog.pick_button.isEnabled(), \
+        "placing and picking need the view"
     assert dialog.how.startswith("Estimated from the head shape")
     assert set(dialog.mri_fids) == {"NAS", "LPA", "RPA"}, "estimated fiducials to check"
     assert dialog.fit.median_mm < 2.0
@@ -164,7 +170,8 @@ def test_estimate_fit_refine_and_save(qtbot, dataset):
     dialog.refine()
     assert _error_mm(dialog) < 3.0, "within 3 mm of the true position"
     assert dialog.stats["median"].number.text() != "-"
-    assert "NAS" in dialog.result_note.text(), "the fiducial gaps said"
+    assert "landmarks within" in dialog.verdict_text.text(), "the landmark gaps said"
+    assert "mm from the recording's" in dialog.fid_origin_labels["NAS"].text()
     ok, _why = dialog.can_save()
     assert ok and dialog.save_button.isEnabled()
     dialog.save()
@@ -181,7 +188,7 @@ def test_estimate_fit_refine_and_save(qtbot, dataset):
     assert dialog.saved and "undo" in dialog.status.text()
     # Opened again, the dialog starts from what was saved.
     again = _dialog(qtbot, viewer)
-    assert again.how.startswith("From the fiducials recorded")
+    assert again.how.startswith("Placed by the landmarks recorded")
     assert _error_mm(again) < 3.5
     # The sensor map finds the saved coregistration (looked up again after
     # a save): the T1w, placed by its recorded fiducials.
@@ -220,3 +227,175 @@ def test_a_view_only_folder_is_never_written(qtbot, dataset):
     before = {p: p.stat().st_mtime for p in dataset.rglob("*.json")}
     dialog.save()
     assert {p: p.stat().st_mtime for p in dataset.rglob("*.json")} == before
+
+
+# -- round 5: the rebuilt window (request 9) and the empty view (request 13) ----------
+
+
+def test_without_head_points_the_t1w_is_still_shown(qtbot, no_points):
+    """ds000247's case before its headshape.pos was read: no head points,
+    no landmarks in the T1w's sidecar. The T1w was read and never drawn;
+    now it is there, and the landmarks are placed by hand."""
+    from bidsmgr.gui.viz.coreg_dialog import CoregDialog
+
+    viewer = _viewer(qtbot, no_points)
+    dialog = CoregDialog(viewer.presenter, parent=viewer)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: dialog.scalp is not None, timeout=60_000)
+    assert dialog.how.startswith("The recording has no digitised head points")
+    assert dialog.points_count.text() == "The recording has no digitised head points."
+    assert not dialog.refine_button.isEnabled() and not dialog.estimate_button.isEnabled()
+    assert dialog.verdict_chip.text() == "not fitted"
+
+
+def test_the_four_steps(qtbot, dataset):
+    dialog = _dialog(qtbot, _viewer(qtbot, dataset))
+    assert dialog.step_bar.current() == "landmarks", "a T1w was found: its landmarks first"
+    for key in ("t1w", "points", "fit", "landmarks"):
+        dialog.show_step(key)
+        assert dialog.step_bar.current() == key
+        assert dialog.pages.currentWidget() is dialog._pages[key]
+    assert "sub-01_T1w.nii.gz" in dialog.t1_label.text()
+    assert "Landmarks: from the recording file" in dialog.recording_facts.text()
+
+
+def test_a_landmark_moved_by_millimetres_and_back(qtbot, dataset):
+    dialog = _dialog(qtbot, _viewer(qtbot, dataset))
+    from bidsmgr.gui.viz.coreg_dialog import BACK_TO
+
+    dialog.select_landmark("LPA")
+    assert dialog.edit_title.text() == "Editing the left preauricular"
+    before = dialog.mri_fids["LPA"].copy()
+    origin = dialog.fid_origin["LPA"]                 # estimated, or recorded by a save
+    assert not dialog.revert_button.isEnabled(), "nothing to go back to yet"
+    right = dialog.fid_spins[0]
+    right.setValue(right.value() + 5.0)
+    assert np.allclose(dialog.mri_fids["LPA"] - before, [0.005, 0.0, 0.0], atol=1e-5), \
+        "five millimetres to the right, the other axes untouched"
+    assert dialog.fid_origin["LPA"] == "placed"
+    assert dialog.fid_origin_labels["LPA"].text().startswith("Placed by you")
+    assert dialog.revert_button.isEnabled()
+    assert dialog.revert_button.text() == f"Back to {BACK_TO[origin]}"
+    dialog.revert_button.click()
+    assert np.allclose(dialog.mri_fids["LPA"], before) and dialog.fid_origin["LPA"] == origin
+
+
+def test_head_points_left_out_on_the_face_and_by_hand(qtbot, dataset):
+    dialog = _dialog(qtbot, _viewer(qtbot, dataset))
+    n = len(dialog.head_points)
+    face = coreg.face_points(dialog.head_points, dialog.head_fids)
+    assert dialog.used().all()
+    dialog.face_check.setChecked(True)
+    assert int(dialog.used().sum()) == n - int(face.sum())
+    assert f"Leave out the {int(face.sum())} points on the face" == dialog.face_check.text()
+    k = int(np.flatnonzero(~face)[0])
+    dialog.toggle_point(k)
+    assert not dialog.used()[k] and dialog.fit.outliers[k], "left out: grey, not fitted"
+    assert "1 picked" in dialog.points_count.text()
+    dialog.refine()
+    assert f"Refined with {n - int(face.sum()) - 1} head points" in dialog.how
+    dialog.toggle_point(k)
+    assert dialog.used()[k], "a second click takes it back"
+    dialog.take_points_back()
+    assert dialog.used().all() and not dialog.face_check.isChecked()
+
+
+def test_the_fit_adjusted_by_hand(qtbot, dataset):
+    dialog = _dialog(qtbot, _viewer(qtbot, dataset))
+    base = dialog.base.copy()
+    dialog.show_step("fit")
+    dialog.adjust_spins[2].setValue(4.0)                      # move up 4 mm
+    moved = dialog.trans
+    assert np.allclose(moved[:3, 3] - base[:3, 3], [0.0, 0.0, 0.004], atol=1e-9)
+    assert dialog.result_note.text().endswith("Adjusted by hand on top of the fit.")
+    dialog.adjust_spins[5].setValue(10.0)                     # turn 10 degrees
+    turned = dialog.trans[:3, :3] @ base[:3, :3].T
+    assert np.isclose(np.degrees(np.arccos((np.trace(turned) - 1) / 2)), 10.0, atol=1e-6)
+    dialog.zero_adjustment()
+    assert np.allclose(dialog.trans, base) and all(s.value() == 0 for s in dialog.adjust_spins)
+
+
+def test_saved_against_the_fiducials_mne_reads(qtbot, tmp_path):
+    """A CTF system: MNE reads its head coils as NAS/LPA/RPA, and mne-bids
+    pairs a T1w's landmarks with those. The landmarks are written against
+    them (the coils carried into the T1w), never against the anatomical
+    ones the fit used, so mne-bids finds the same transform."""
+    root = _build(tmp_path / "ds")
+    viewer = _viewer(qtbot, root)
+    src = viewer.presenter.source
+    coils = {n: p + np.array([0.0, 0.012, 0.018]) for n, p in src.reader_landmarks.items()}
+    src.reader_landmarks = coils                               # as a CTF file reads
+    dialog = _dialog(qtbot, viewer)
+    assert dialog.save_fids.keys() == coils.keys()
+    dialog.save()
+    sidecar = json.loads((root / "sub-01/anat/sub-01_T1w.json").read_text())
+    vox = sidecar["AnatomicalLandmarkCoordinates"]
+    affine = dialog.scalp.affine
+    for name, p in coils.items():
+        expected = coreg.landmarks_to_voxels({name: coreg.apply(dialog.trans, p)[0]},
+                                             affine)[name]
+        assert np.allclose(vox[name], expected, atol=1e-6)
+    # Read back: placed by those, the anatomical landmarks carried in.
+    again = _dialog(qtbot, viewer)
+    assert again.how.startswith("Placed by the landmarks recorded")
+    assert np.allclose(again.trans, dialog.trans, atol=1e-6)
+    assert np.allclose(again.mri_fids["NAS"], coreg.apply(dialog.trans,
+                                                          again.head_fids["NAS"])[0])
+
+
+def test_handles_move_a_landmark_and_the_head(qtbot, dataset):
+    """Round 6, request 10: a drag on a handle moves the landmark picked
+    (step 2) along its axis, and the head (step 4) along or about an axis
+    through its centre; the numbers follow."""
+    from bidsmgr.viz.gizmo import rotation
+
+    dialog = _dialog(qtbot, _viewer(qtbot, dataset))
+    dialog.show_step("landmarks")
+    dialog.select_landmark("LPA")
+    before = dialog.mri_fids["LPA"].copy()
+    dialog._gizmo_dragged("move", 1, 0.004, False)
+    dialog._gizmo_dragged("move", 1, 0.006, True)          # measured from the press
+    assert np.allclose(dialog.mri_fids["LPA"] - before, [0.0, 0.006, 0.0])
+    assert dialog.fid_origin["LPA"] == "placed"
+    assert np.isclose(dialog.fid_spins[1].value(), before[1] * 1000.0 + 6.0, atol=0.01)
+    dialog.show_step("fit")
+    base = dialog.trans.copy()
+    dialog._gizmo_dragged("move", 2, 0.003, True)
+    assert np.allclose(dialog.trans[:3, 3] - base[:3, 3], [0.0, 0.0, 0.003], atol=1e-9)
+    assert dialog.adjust_spins[2].value() == pytest.approx(3.0)
+    moved = dialog.trans.copy()
+    dialog._gizmo_dragged("turn", 2, np.radians(5.0), True)
+    assert np.allclose(dialog.trans[:3, :3], rotation(2, np.radians(5.0)) @ moved[:3, :3])
+    assert np.allclose(dialog.trans[:3, 3] + 0, dialog.trans[:3, 3])
+
+
+def test_every_placement_is_listed_with_what_is_in_use_and_saved(qtbot, dataset):
+    """Round 6, request 10: which fit is applied, and whether it is saved."""
+    dialog = _dialog(qtbot, _viewer(qtbot, dataset))
+    first = [e["what"] for e in dialog.history]
+    assert len(first) == 1 and (first[0].startswith("Estimated from")
+                                or first[0].startswith("Placed by the landmarks recorded"))
+    dialog.refine()
+    dialog.show_step("fit")
+    dialog.adjust_spins[0].setValue(2.0)
+    whats = [e["what"] for e in dialog.history]
+    assert whats[1].startswith("Refined with") and whats[2] == "Moved by hand: 2.0 mm right"
+    dialog.adjust_spins[0].setValue(3.0)
+    assert len(dialog.history) == 3, "a hand adjustment refines its own entry"
+    assert dialog.in_use == 2 and not dialog.is_saved()
+    assert dialog.saved_chip.text() == "not saved"
+    assert dialog.in_use_text.text().startswith("In use: moved by hand")
+    refined = dialog.history[1]["trans"]
+    dialog.use_placement(1)
+    assert np.allclose(dialog.trans, refined) and dialog.in_use == 1
+    rows = [dialog.history_box.itemAt(i).widget() for i in range(dialog.history_box.count())]
+    assert len(rows) == 3
+    dialog.save()
+    assert dialog.is_saved() and dialog.saved_chip.text() == "saved"
+    assert "The dataset holds it" in dialog.in_use_text.text()
+    dialog.refine()
+    assert dialog.in_use == 2 and len(dialog.history) == 3, "a new fit after an earlier one " \
+        "taken up again replaces what followed it"
+    assert dialog.is_saved(), "refining the saved fit again finds it again"
+    dialog.adjust_spins[1].setValue(5.0)
+    assert not dialog.is_saved() and dialog.saved_chip.text() == "not saved"

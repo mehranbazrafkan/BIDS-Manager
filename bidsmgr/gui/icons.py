@@ -153,11 +153,12 @@ NAMES: dict[str, tuple[str, str]] = {
     "detach":         ("mdi6.open-in-new",            "text"),
     # -- the viewers (bidsmgr.gui.viz) -----------------------------------
     "restore":        ("mdi6.restore",                "dim"),
+    "reset_camera":   ("mdi6.fit-to-screen-outline",  "text"),
     "layout_single":  ("mdi6.square-outline",         "text"),
-    "layout_multi":   ("mdi6.view-grid-outline",      "text"),
-    "layout_combo":   ("mdi6.view-dashboard-outline", "text"),
+    "layout_multi":   ("mdi6.view-column-outline",    "text"),
+    "layout_combo":   ("mdi6.view-grid-outline",      "text"),
     "layout_3d":      ("mdi6.cube-outline",           "text"),
-    "layout_hero":    ("mdi6.view-split-vertical",    "text"),
+    "layout_hero":    ("mdi6.view-quilt-outline",     "text"),
     "layout_mosaic":  ("mdi6.view-comfy-outline",     "text"),
     "timecourse":     ("mdi6.chart-line",             "text"),
     "qc":             ("mdi6.clipboard-pulse-outline", "accent"),
@@ -176,9 +177,12 @@ NAMES: dict[str, tuple[str, str]] = {
     # traces' room back after maximising, drag a panel by its grip, the
     # layout presets.
     "panel_fold":     ("mdi6.window-minimize",        "text"),
+    # Round 5: the QC runs of a recording.
+    "history":        ("mdi6.history",                "text"),
+    "brain_regions":  ("mdi6.brain",                  "text"),
     "unmaximize":     ("mdi6.arrow-collapse",         "text"),
     "drag_grip":      ("mdi6.drag",                   "dim"),
-    "dock_layout":    ("mdi6.view-quilt-outline",     "text"),
+    "dock_layout":    ("mdi6.view-dashboard-outline", "text"),
     "camera":         ("mdi6.camera-outline",         "text"),
     "mosaic_figure":  ("mdi6.image-multiple-outline", "text"),
     "reattach":       ("mdi6.dock-window",            "text"),

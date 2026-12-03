@@ -38,6 +38,21 @@ def _write(path: Path, names, montage: bool) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def earlier_defaults():
+    """These tests were written for the field over the head, coil tiles and
+    QC's findings marked by hand: the defaults before round 6 (no head,
+    each coil its own square, what QC finds marked at once), put back
+    through what the viewer remembers. Imported, it applies there too."""
+    from bidsmgr.gui.viz.bridge import SettingsHub
+
+    def put(st) -> None:
+        st.traces_state["meeg"] = {"sensor_view": {"outline": "inside", "style": "tiles"}}
+        st.qc.mark_found = False
+
+    SettingsHub.instance().update(put)
+
+
 @pytest.fixture
 def placed(tmp_path) -> Path:
     return _write(tmp_path / "sub-01_task-rest_eeg.fif", NAMES, True)
@@ -111,7 +126,7 @@ def test_a_click_shows_the_channel(qtbot, placed):
     k = NAMES.index("Cz")
     xs, ys = canvas._to_px(canvas._square, canvas.xy[k, 0], canvas.xy[k, 1])
     assert canvas.sensor_at(float(xs), float(ys)) == k
-    assert canvas.describe(k).startswith("Cz: ")
+    assert canvas.describe(k).startswith("Cz, EEG electrode: "), "its type said (round 6)"
     canvas.clicked.emit(("Cz",))
     viewer.qstore.flush()
     assert viewer.scene.traces.focus.channel == "Cz"
@@ -147,7 +162,11 @@ def test_a_qc_measure(qtbot, placed):
     assert "Amplitude at the time cursor" in titles and "QUALITY MEASURES" in titles
     viewer.run("traces.sensors", show="std_z")
     viewer.qstore.flush()
-    assert panel.canvas.message.startswith("Run QC")
+    # Round 5, request 8: without QC the map is the amplitude, ready to use,
+    # never an empty panel saying to run QC.
+    assert panel.measure().key == "signal"
+    qtbot.waitUntil(lambda: bool(panel.canvas.scales) and not panel.canvas.message,
+                    timeout=10_000)
     viewer.trigger("traces.quality")
     qtbot.waitUntil(lambda: p.quality_result() is not None, timeout=30_000)
     viewer.qstore.flush()

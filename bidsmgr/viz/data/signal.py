@@ -150,6 +150,14 @@ class SignalSource:
     #: recording's first sample (set when QC has run): an event source of
     #: their own, never part of "auto" (a line per beat on every page).
     events_qc: list[Event] = field(default_factory=list)
+    #: Where the recording's positions come from, in words (``electrodes``,
+    #: ``landmarks``, ``head_points``, ``coils``): the file, or what the
+    #: dataset states beside it (``viz.data.positions``).
+    positions_from: dict = field(default_factory=dict)
+    #: NAS/LPA/RPA as MNE reads them from the file (a CTF system's head
+    #: coils): what a T1w's landmarks are saved and read back against, as
+    #: mne-bids does (``positions.reader_landmarks``).
+    reader_landmarks: dict = field(default_factory=dict)
     # -- derived, set by refresh() ---------------------------------------
     sfreq: float = 1.0
     ch_names: list[str] = field(default_factory=list)
@@ -402,6 +410,12 @@ def open_meeg(path, root=None, *, cancel=None) -> SignalSource:
 
         raise StreamCancelled(str(path))
     src = SignalSource(path=Path(path), raw=raw, kind="meeg", paths=[Path(path)])
+    # What the dataset states beside the file: the electrode table, the
+    # digitised head, the landmarks (CTF's coils are coils).
+    from .positions import place_from_dataset, reader_landmarks
+
+    src.reader_landmarks = reader_landmarks(raw.info)
+    src.positions_from = place_from_dataset(raw, path)
     return _with_events(src, root)
 
 

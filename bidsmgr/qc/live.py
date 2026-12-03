@@ -66,11 +66,62 @@ def forget(src=None) -> None:
                 _RESULTS.pop(k, None)
 
 
+#: The kept check of an image is ``viz.qc_cache``'s entry of this name.
+KEPT = "check"
+
+
+def _kept_key(config: Optional[QcConfig]) -> dict:
+    return {"config": config_key(config or DEFAULT)}
+
+
+def keep(root: Optional[Path], image: Path, result: QCResult,
+         config: Optional[QcConfig] = None) -> Optional[Path]:
+    """Keep ``result`` with its maps in the dataset (``viz.qc_cache``), so
+    the viewer reads it back instead of checking again (round 6 of the
+    sensor maps, request 7). The batch check, and so a conversion's "Check
+    image quality", keeps it too."""
+    from dataclasses import asdict
+
+    from ..viz import qc_cache
+
+    value = {"json": report.to_json(result),
+             "maps": [asdict(m) for m in result.maps.values()]}
+    return qc_cache.store(root, image, KEPT, _kept_key(config), value)
+
+
+def kept(root: Optional[Path], image: Path,
+         config: Optional[QcConfig] = None) -> Optional[QCResult]:
+    """The check of ``image`` as kept, when it was made from this file with
+    ``config``; else None."""
+    from ..viz import qc_cache
+    from .types import QCMap
+
+    value = qc_cache.fetch(root, image, KEPT, _kept_key(config))
+    if not isinstance(value, dict) or "json" not in value:
+        return None
+    try:
+        res = report.from_json(value["json"])
+        res.maps = {m["key"]: QCMap(**m) for m in value.get("maps") or []}
+    except (KeyError, TypeError, ValueError):
+        return None
+    res.path = str(image)
+    return res
+
+
+def has_kept(root: Optional[Path], image: Path, config: Optional[QcConfig] = None) -> bool:
+    """Whether a kept check of ``image`` with ``config`` is there (cheap)."""
+    from ..viz import qc_cache
+
+    return qc_cache.has(root, image, KEPT, _kept_key(config))
+
+
 def result_for(src, sidecar: Optional[dict] = None, *, config: Optional[QcConfig] = None,
+               root: Optional[Path] = None,
                cancel: Optional[Callable[[], bool]] = None,
                progress: Optional[Callable[[int, int], None]] = None) -> QCResult:
     """The check of ``src`` (a ``VolumeSource`` read whole) with ``config``,
-    computed once."""
+    computed once: kept in the dataset at ``root`` (None: nowhere) and read
+    back from it while the file and the configuration are the same."""
     key = _key(src, config)
     with _LOCK:
         if key in _RESULTS:
@@ -80,6 +131,11 @@ def result_for(src, sidecar: Optional[dict] = None, *, config: Optional[QcConfig
         with _LOCK:
             if key in _RESULTS:
                 return _RESULTS[key]
+        got = kept(root, Path(str(src.path)), config) if root is not None else None
+        if got is not None:
+            with _LOCK:
+                _RESULTS[key] = got
+            return got
         kind = kind_of(src)
         if kind == "dwi":
             from . import dwi
@@ -106,6 +162,8 @@ def result_for(src, sidecar: Optional[dict] = None, *, config: Optional[QcConfig
                              cancel=cancel, progress=progress, config=config)
         else:
             raise ValueError("no quality check for this image")
+        if root is not None:
+            keep(root, Path(str(src.path)), res, config)
         with _LOCK:
             _RESULTS[key] = res
             while len(_RESULTS) > KEEP:
@@ -125,4 +183,5 @@ def dataset_context(result: QCResult, root: Optional[Path]) -> dict:
     return report.group_z(rows).get(mine["path"], {})
 
 
-__all__ = ["KEEP", "cached", "dataset_context", "forget", "kind_of", "result_for"]
+__all__ = ["KEEP", "KEPT", "cached", "dataset_context", "forget", "has_kept", "keep", "kept", "kind_of",
+           "result_for"]
