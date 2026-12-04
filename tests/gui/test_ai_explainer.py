@@ -1720,7 +1720,14 @@ class TestSettings:
         assert dialog._ai_api_key.text() == "sk-test"
         assert dialog._ai_api_model.text() == "qwen2.5:7b"
         # The local-only controls are present but inactive.
-        assert not dialog._ai_api_box.isHidden()
+        assert all(
+            not widget.isHidden()
+            for widget in (
+                dialog._ai_api_base,
+                dialog._ai_api_key,
+                dialog._ai_api_model,
+            )
+        )
         assert not dialog._ai_model.isEnabled()
         assert not dialog._ai_download_btn.isEnabled()
 
@@ -1746,7 +1753,14 @@ class TestSettings:
             dialog._ai_provider.findData("local")
         )
 
-        assert dialog._ai_api_box.isHidden()
+        assert all(
+            widget.isHidden()
+            for widget in (
+                dialog._ai_api_base,
+                dialog._ai_api_key,
+                dialog._ai_api_model,
+            )
+        )
         assert dialog._ai_model.isEnabled()
         assert dialog._ai_download_btn.isEnabled()
 

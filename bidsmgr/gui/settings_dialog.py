@@ -1717,6 +1717,7 @@ class SettingsDialog(QDialog):
 
         box = QGroupBox("AI Agent")
         form = QFormLayout(box)
+        self._ai_form = form
         # The page holds the widest rows in the dialog: a model dropdown
         # with a Download button beside it, and two folder paths each with
         # Browse and Open. Wrapping a row that does not fit is what keeps
@@ -1799,12 +1800,11 @@ class SettingsDialog(QDialog):
         )
         form.addRow("Provider:", self._ai_provider)
 
-        # API settings live together and are shown only for a remote
-        # provider, so the local model controls below keep their meaning.
-        self._ai_api_box = QWidget()
-        api_form = QFormLayout(self._ai_api_box)
-        api_form.setContentsMargins(0, 0, 0, 0)
-        api_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        # API settings are rows of the same form and shown only for a
+        # remote provider. A nested QFormLayout would put its labels inside
+        # the outer field column, making these three line edits start
+        # farther left and grow wider than every other field on the page.
+        self._ai_api_rows: list[int] = []
         self._ai_api_base = QLineEdit()
         self._ai_api_base.setPlaceholderText("https://api.openai.com/v1")
         self._ai_api_base.setToolTip(
@@ -1814,7 +1814,8 @@ class SettingsDialog(QDialog):
             "Ollama: http://127.0.0.1:11434/v1\n"
             "LM Studio: http://127.0.0.1:1234/v1"
         )
-        api_form.addRow("Base URL:", self._ai_api_base)
+        self._ai_api_rows.append(form.rowCount())
+        form.addRow("Base URL:", self._ai_api_base)
         self._ai_api_key = QLineEdit()
         self._ai_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._ai_api_key.setPlaceholderText("Not needed by a local server")
@@ -1824,7 +1825,8 @@ class SettingsDialog(QDialog):
             "The key is stored by the agent in its own config.json and is "
             "never shown back in this window."
         )
-        api_form.addRow("API key:", self._ai_api_key)
+        self._ai_api_rows.append(form.rowCount())
+        form.addRow("API key:", self._ai_api_key)
         self._ai_api_model = QLineEdit()
         self._ai_api_model.setPlaceholderText("gpt-4o-mini")
         self._ai_api_model.setToolTip(
@@ -1833,9 +1835,10 @@ class SettingsDialog(QDialog):
             "The same model writes the evidence summary and the final "
             "answer."
         )
-        api_form.addRow("API model:", self._ai_api_model)
-        self._ai_api_box.setVisible(False)
-        form.addRow(self._ai_api_box)
+        self._ai_api_rows.append(form.rowCount())
+        form.addRow("API model:", self._ai_api_model)
+        for row in self._ai_api_rows:
+            form.setRowVisible(row, False)
 
         # -- which model ----------------------------------------------
         model_row = QHBoxLayout()
@@ -3193,12 +3196,12 @@ class SettingsDialog(QDialog):
         The local controls stay in place but are disabled for a remote
         provider: the download button, model list, device and thinking
         switch describe a checkpoint that will not be loaded.  The API
-        box is hidden in the other direction, so a local user is not
+        rows are hidden in the other direction, so a local user is not
         asked to fill in a URL.
         """
         remote = (self._ai_provider.currentData() or "local") == "openai"
-        if hasattr(self, "_ai_api_box"):
-            self._ai_api_box.setVisible(remote)
+        for row in getattr(self, "_ai_api_rows", ()):
+            self._ai_form.setRowVisible(row, remote)
         for name in (
             "_ai_model", "_ai_download_btn", "_ai_models_dir",
             "_ai_device", "_ai_hardware", "_ai_think",
