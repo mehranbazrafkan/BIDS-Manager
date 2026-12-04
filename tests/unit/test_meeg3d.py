@@ -244,7 +244,7 @@ def test_a_synthetic_meg_recording() -> None:
     with info._unlock():
         info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
     geometry = sensor_geometry(info)
-    scene = build_scene(geometry, "mag", all_meg=False)
+    scene = build_scene(geometry, "mag")
     assert len(scene.tiles) + len(scene.sensors.names) == 12
     assert 0.05 < scene.extent < 0.3
 
@@ -261,12 +261,12 @@ def test_a_vectorview_recording() -> None:
     from bidsmgr.viz.data.sensors import sensor_geometry
 
     geometry = sensor_geometry(open_recording(SAMPLE).info)
-    every = build_scene(geometry, "mag")
-    mag = build_scene(geometry, "mag", all_meg=False)
-    grad = build_scene(geometry, "grad", all_meg=False)
+    every = build_scene(geometry, "meg")
+    mag = build_scene(geometry, "mag")
+    grad = build_scene(geometry, "grad")
     eeg = build_scene(geometry, "eeg")
     assert len(every.tiles) == 306 and every.tiles.kinds.count("grad") == 204, \
-        "every coil: the triplets"
+        "both MEG types: the triplets"
     assert len(mag.tiles) == 102 and set(mag.tiles.kinds) == {"mag"}
     assert len(grad.tiles) == 204, "each gradiometer its own bar"
     assert 0.025 < every.spacing < 0.045, "Vectorview locations about 34 mm apart"
@@ -346,10 +346,12 @@ def test_the_sensor_commands_keep_each_choice() -> None:
     store.run("traces.sensors")
     assert tr.sensors and tr.sensor_view.layout == "map", "no arguments: show or hide"
     store.run("traces.sensor_view", layout="both", outline="none", names=True,
-              colormap="viridis", all_meg=False, opaque=True)
+              colormap="viridis", style="squares", opaque=True, regions=False)
     view = tr.sensor_view
-    assert (view.layout, view.outline, view.names, view.colormap, view.all_meg,
-            view.opaque) == ("both", "none", True, "viridis", False, True)
+    assert (view.layout, view.outline, view.names, view.colormap, view.style,
+            view.opaque, view.regions) == ("both", "none", True, "viridis", "squares", True,
+                                           False)
+    assert view.boxes_bare and not view.boxes_head, "boxes by default with no head only"
     store.run("traces.sensors", ch_type="grad", show="std_z")
     assert (tr.sensors_type, tr.sensors_value) == ("grad", "std_z")
     with pytest.raises(ValueError):
@@ -385,3 +387,106 @@ def test_the_display_is_remembered_field_by_field() -> None:
     restored = restore_traces(opening, odd, Src())
     assert restored["sensor_view"]["colormap"] == "magma"
     assert restored["sensor_view"]["layout"] == "map"
+
+
+@pytest.mark.skipif(not SAMPLE.is_file(), reason="MNE sample data not downloaded")
+def test_the_coil_styles() -> None:
+    """Tiles (the coils' shapes), separate squares (a location's two
+    gradiometers above its magnetometer), dots; each coil its own item, of
+    its own type."""
+    from bidsmgr.util.recordings import open_recording
+    from bidsmgr.viz.data.sensors import sensor_geometry
+    from bidsmgr.viz.meeg3d import STYLES
+
+    geometry = sensor_geometry(open_recording(SAMPLE).info)
+    for style in STYLES:
+        both = build_scene(geometry, "meg", style=style)
+        assert len(both.items) == 306 and both.item_kinds.count("grad") == 204, style
+        mag = build_scene(geometry, "mag", style=style)
+        assert set(mag.item_kinds) == {"mag"} and len(mag.items) == 102, style
+    squares = build_scene(geometry, "meg", style="squares")
+    k = squares.tiles.names.index("MEG 0111")
+    location = [i for i, n in enumerate(squares.tiles.names) if n in
+                ("MEG 0112", "MEG 0113", "MEG 0111")]
+    centres = squares.tiles.centres[location]
+    assert len({tuple(np.round(c, 6)) for c in centres}) == 3, "three separate squares"
+    spread = np.linalg.norm(centres - centres.mean(axis=0), axis=1).max()
+    assert spread < squares.spacing * 0.5, "close together, one location"
+    assert np.allclose(np.linalg.norm(squares.tiles.u[k]), np.linalg.norm(squares.tiles.v[k]))
+    dots = build_scene(geometry, "meg", style="dots")
+    assert len(dots.sensors.names) == 306 and not len(dots.tiles)
+    assert set(dots.sensors.kinds) == {"mag", "grad"}
+    assert dots.sensors.radius < dots.spacing * 0.2, "dots small enough not to touch"
+
+
+# -- round 5: round coils ------------------------------------------------------------
+
+
+def test_round_coils_whatever_their_compensation() -> None:
+    from bidsmgr.viz.meeg3d import is_round
+
+    assert is_round(5001) and is_round(5001 | (3 << 16)), "CTF, any gradient compensation"
+    assert is_round(6001) and is_round(4001)
+    assert not is_round(3012) and not is_round(3024), "Neuromag's coils are square"
+
+
+def test_ctf_coils_are_discs_in_their_plane_whatever_frame_the_file_gave() -> None:
+    from bidsmgr.viz.data.sensors import Sensor, SensorGeometry
+    from bidsmgr.viz.meeg3d import build_scene
+
+    rng = np.random.default_rng(0)
+    sensors = []
+    for k, d in enumerate(_sphere_points(40, 0.12, (0, 0, 0.0), np.radians(70), seed=1)):
+        n = d / np.linalg.norm(d)
+        # An arbitrary frame in the coil's plane, as MNE's CTF reader gives.
+        a = rng.standard_normal(3)
+        ex = np.cross(n, a)
+        ex /= np.linalg.norm(ex)
+        sensors.append(Sensor(f"MLC{k:02d}-4304", "mag", 5001 | (3 << 16), d, n, k,
+                              ex=ex, ey=np.cross(n, ex)))
+    scene = build_scene(SensorGeometry(frame="head", sensors=tuple(sensors)), "mag")
+    tiles = scene.tiles
+    assert set(tiles.shapes) == {"disc"} and tiles.is_disc().all()
+    up = np.array([0.0, 0.0, 1.0])
+    for c, u, v, w in zip(tiles.centres, tiles.u, tiles.v, tiles.w):
+        assert abs(np.dot(u, up)) < 1e-9, "u along the circle of latitude, the same every time"
+        assert np.isclose(np.linalg.norm(u), np.linalg.norm(v))
+        assert np.dot(w, c) > 0, "the thickness outwards"
+
+
+def test_a_disc_is_hit_inside_its_circle_not_its_corners() -> None:
+    d = 0.03
+    centre = np.array([0.0, 0.1, 0.0])
+    n = np.array([0.0, 1.0, 0.0])
+    disc = Tiles(centres=centre[None], u=np.array([[0.36 * d, 0, 0]]),
+                 v=np.array([[0, 0, 0.36 * d]]), w=(n * 0.0012)[None], names=("MLC11",),
+                 kinds=("mag",), shapes=("disc",))
+    camera = Camera(azimuth=0.0, elevation=0.0)
+    scene = _scene(np.zeros((0, 3)), tiles=disc)
+    view, proj = camera.matrices(scene, 1.0)
+    px, _ = project(np.array([centre, centre + [0.36 * d * 0.95, 0, 0.36 * d * 0.95]]),
+                    view, proj, 400, 400)
+    hit, _t = pick_tiles(disc, view, proj, 400, 400, *px[0])
+    assert hit == 0
+    corner, _t = pick_tiles(disc, view, proj, 400, 400, *px[1])
+    assert corner is None, "a square's corner is outside the disc"
+
+
+# -- round 5: pan ------------------------------------------------------------------
+
+
+def test_a_pan_moves_the_scene_with_the_hand_and_a_reset_undoes_it() -> None:
+    scene = _scene([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]])
+    camera = Camera(azimuth=0.0, elevation=0.0)
+    view, proj = camera.matrices(scene, 1.0)
+    before, _ = project(np.array([[0.0, 0.0, 0.0]]), view, proj, 400, 400)
+    camera.pan_pixels(40.0, -25.0, scene, 400, 400)
+    view, proj = camera.matrices(scene, 1.0)
+    after, _ = project(np.array([[0.0, 0.0, 0.0]]), view, proj, 400, 400)
+    assert np.allclose(after[0] - before[0], [40.0, -25.0], atol=0.5), \
+        "the point under the hand follows it"
+    camera.zoom_by(2.0)
+    camera.reset()
+    assert camera.pan == (0.0, 0.0, 0.0) and camera.zoom == 1.0
+    camera.pan_pixels(1e6, 0.0, scene, 400, 400)
+    assert np.linalg.norm(camera.pan) <= 1.5 * scene.extent + 1e-9, "never lost off screen"

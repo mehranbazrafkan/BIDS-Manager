@@ -11,6 +11,10 @@ import pytest
 from bidsmgr.viz.compute import colormaps
 from bidsmgr.viz.compute.topomap import (
     BY_KEY,
+    box_layout,
+    brain_regions,
+    region_title,
+    separate,
     GROUPS,
     MEASURES,
     SIGNAL,
@@ -224,3 +228,111 @@ def test_one_diverging_table_for_every_signed_map():
     assert tuple(table[0]) == (59, 130, 246) and tuple(table[-1]) == (239, 68, 68)
     assert tuple(table[127]) == (10, 14, 19) == tuple(table[128]), \
         "the card's own colour where the value is zero"
+
+
+def test_boxes_hold_their_channels():
+    boxes = box_layout([("G1", "G2", "M"), ("A",), ("P1", "P2")],
+                       [[0.0, 0.0], [0.4, 0.0], [0.0, 0.4]])
+    side = boxes[0].side
+    assert side == pytest.approx(0.92 * 0.4), "a share of the nearest distance"
+    top_left, top_right, bottom = boxes[0].cells
+    assert top_left[1] == top_right[1] == 0.0 and bottom[3] == 0.0, \
+        "the gradiometers above, the magnetometer below"
+    assert boxes[1].cells == ((0.4 - side / 2, -side / 2, 0.4 + side / 2, side / 2),)
+    left, right = boxes[2].cells
+    assert left[2] == right[0] == 0.0, "a pair side by side"
+
+
+def test_brain_regions_by_system():
+    assert brain_regions(["Fp1", "C4", "T7", "Pz", "O2", "AF7", "TP10"]) == {
+        "Fp1": ("left", "frontal"), "C4": ("right", "central"), "T7": ("left", "temporal"),
+        "Pz": ("midline", "parietal"), "O2": ("right", "occipital"),
+        "AF7": ("left", "frontal"), "TP10": ("right", "temporal")}
+    assert brain_regions(["MLF11-4304", "MRO22-4304", "MZC01-4304"]) == {
+        "MLF11-4304": ("left", "frontal"), "MRO22-4304": ("right", "occipital"),
+        "MZC01-4304": ("midline", "central")}, "CTF by its names"
+    assert brain_regions(["E1", "E2"], xy=[[-0.4, 0.6], [0.0, -0.8]]) == {
+        "E1": ("left", "frontal"), "E2": ("midline", "occipital")}, "else by position"
+    assert region_title("left", "frontal") == "Left frontal"
+    assert region_title("midline", "central") == "Central"
+
+
+def test_overlapping_boxes_are_moved_apart() -> None:
+    """Layouts place a few locations closer than a box (MNE's Vectorview:
+    nine pairs): they are pushed apart, half each, and the rest stays."""
+    side = 0.1
+    xy = np.array([[0.0, 0.0], [0.05, 0.02], [0.5, 0.5], [0.52, 0.5], [0.51, 0.53],
+                   [0.9, 0.1]])
+    out = separate(xy, side)
+    d = np.abs(out[:, None, :] - out[None, :, :])
+    overlap = (d[..., 0] < side - 1e-6) & (d[..., 1] < side - 1e-6)
+    np.fill_diagonal(overlap, False)
+    assert not overlap.any()
+    np.testing.assert_allclose(out.mean(axis=0), xy.mean(axis=0), atol=1e-9)
+    np.testing.assert_allclose(out[5], xy[5]), "a box clear of the others does not move"
+    apart = np.array([[0.0, 0.0], [0.2, 0.0], [0.0, 0.2]])
+    np.testing.assert_allclose(separate(apart, side), apart)
+
+
+def test_region_zones_tile_the_map() -> None:
+    """Round 4, request 4: brain regions as zones. Each location's Voronoi
+    cell, clipped to the hull: the cells tile the hull, each location in its
+    own, and a region's zone is its locations' cells."""
+    from bidsmgr.viz.compute.topomap import clip_convex, hull, region_zones, zone_cells
+
+    rng = np.random.default_rng(4)
+    points = rng.uniform(-1.0, 1.0, (60, 2))
+    clip = hull(points, margin=0.15)
+
+    def area(poly) -> float:
+        x, y = poly[:, 0], poly[:, 1]
+        return 0.5 * abs(float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
+
+    cells = zone_cells(points, clip)
+    assert len(cells) == len(points)
+    assert sum(area(c) for c in cells) == pytest.approx(area(clip), rel=1e-9)
+    assert all(inside_polygon(p[None], c)[0] for p, c in zip(points, cells))
+    keys = [("left", "frontal") if x < 0 else ("right", "frontal") for x, _y in points]
+    keys[0] = None
+    zones = region_zones(points, keys, clip)
+    assert set(zones) == {("left", "frontal"), ("right", "frontal")}
+    assert sum(len(v) for v in zones.values()) == len(points) - 1, "None is in no zone"
+    square = np.array([[0, 0], [2, 0], [2, 2], [0, 2]], float)
+    cut = clip_convex(square, np.array([[1, -1], [3, -1], [3, 3], [1, 3]], float))
+    assert area(cut) == pytest.approx(2.0)
+    assert not len(clip_convex(square, square + 5.0)), "apart: nothing"
+
+
+# -- round 5: names and regions ----------------------------------------------------
+
+
+def test_a_ctf_systems_number_is_left_off_its_names() -> None:
+    names = [("MLC11-4304",), ("MRF22-4304",), ("MZO01-4304",)]
+    assert compact_names(names) == ["MLC11", "MRF22", "MZO01"]
+    assert compact_names([("A-1",), ("B-2",)]) == ["A-1", "B-2"], "only a suffix all share"
+
+
+def test_neuromag_vertex_sensors_are_central() -> None:
+    """MNE's Vertex selection lies inside its parietal ones: the sensors
+    over the central sulcus were counted parietal."""
+    mne = pytest.importorskip("mne")
+    vertex = mne.read_vectorview_selection("Vertex")
+    names = sorted({n.replace(" ", "") for s in ("Left-parietal", "Right-parietal", "Vertex",
+                                                  "Left-frontal") for n in
+                    mne.read_vectorview_selection(s)})
+    info = mne.create_info(names, 1000.0, "mag")
+    regions = brain_regions(names, info=info)
+    central = {n for n, (_side, lobe) in regions.items() if lobe == "central"}
+    assert central == {n.replace(" ", "") for n in vertex}
+    sides = {regions[n][0] for n in central}
+    assert sides == {"left", "right"}, "each on its parietal selection's side"
+
+
+def test_a_bank_named_cap_is_placed_by_position() -> None:
+    """BioSemi's C bank is not the 10-20 C row: by position, not by name."""
+    names = [f"{b}{k}" for b in "ABCD" for k in range(1, 33)]
+    xy = np.zeros((len(names), 2))
+    xy[names.index("C3")] = [0.4, 0.6]                # right front on this cap
+    regions = brain_regions(names, xy)
+    assert regions["C3"] == ("right", "frontal")
+    assert brain_regions(["C3", "Cz", "C4"])["C3"] == ("left", "central"), "a 10-20 cap by name"

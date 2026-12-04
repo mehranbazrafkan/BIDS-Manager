@@ -370,9 +370,9 @@ def layout_set(store: "SceneStore",
                arrangement: Optional[Literal["auto", "row", "column", "grid"]] = None,
                planes: Optional[list[Plane]] = None, hero: Optional[str] = None,
                hero_fraction: Optional[float] = None,
-               hero_side: Optional[Literal["left", "top"]] = None,
-               graph: Optional[Literal["bottom", "right"]] = None,
-               quality: Optional[Literal["right", "bottom"]] = None) -> set[str]:
+               hero_side: Optional[Literal["left", "right", "top", "bottom"]] = None,
+               graph: Optional[Literal["bottom", "top", "left", "right"]] = None,
+               quality: Optional[Literal["right", "left", "bottom", "top"]] = None) -> set[str]:
     """Change how the multi-view layouts are arranged."""
     lay = store.scene.layout
     before = lay.model_copy(deep=True)
@@ -395,6 +395,53 @@ def layout_set(store: "SceneStore",
         lay.graph = graph
     if quality is not None:
         lay.quality = quality
+    # Choosing how the views are arranged, or where the time course or the
+    # quality panel goes, is choosing an arrangement made for the window:
+    # the user's own (dragged) is put aside (``custom`` keeps it, to be
+    # taken up again). Which planes are shown, and the large view's size,
+    # keep it in use.
+    if lay.dock is not None and any(v is not None for v in (
+            arrangement, hero, hero_side, graph, quality)):
+        lay.custom = lay.dock
+        lay.dock = None
+    return set() if lay == before else {"layout"}
+
+
+@command("layout.dock", "Arrange the panels", category="View", undoable=True)
+def layout_dock(store: "SceneStore", layout: Optional[dict] = None,
+                folded: Optional[list[str]] = None, auto: bool = False,
+                own: bool = False, forget: bool = False) -> set[str]:
+    """The user's own arrangement of the image viewer's panels (``layout``,
+    a ``viz.dock`` tree: each plane, the 3-D view, the mosaic, the time
+    course, the quality panel), the panels folded, (``auto``) back to the
+    arrangement made for the window with the user's own kept aside,
+    (``own``) the user's own taken up again, or (``forget``) the user's own
+    forgotten."""
+    from .. import dock as dk
+    from ..scene import DockNode
+
+    lay = store.scene.layout
+    before = lay.model_copy(deep=True)
+    if forget:
+        lay.dock = lay.custom = None
+    elif auto:
+        if lay.dock is not None:
+            lay.custom = lay.dock
+        lay.dock = None
+    elif own:
+        if lay.custom is None and lay.dock is None:
+            raise ValueError("no arrangement of your own yet: drag a panel by its grip")
+        lay.dock = dk.normalise(lay.custom or lay.dock, dk.VOLUME)
+        lay.custom = lay.dock
+    elif layout is not None:
+        lay.dock = dk.normalise(DockNode.model_validate(layout), dk.VOLUME)
+        lay.custom = lay.dock
+    if folded is not None:
+        unknown = [f for f in folded if f not in dk.VOLUME_PANELS]
+        if unknown:
+            raise ValueError(f"no panel called {unknown[0]!r}: one of "
+                             f"{', '.join(dk.VOLUME_PANELS)}")
+        lay.folded = list(dict.fromkeys(folded))
     return set() if lay == before else {"layout"}
 
 

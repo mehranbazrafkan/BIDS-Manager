@@ -76,6 +76,22 @@ class TestCommands:
                   label="noise")
         assert [(s.onset, s.duration) for s in bad_spans(store)] == [(2.0, 4.0), (10.0, 1.0)]
 
+    def test_many_unmarked_at_once(self):
+        """Round 4, request 12: what QC marked can be unmarked. Only the
+        segments with that label over those times go; one undoable step."""
+        store = _store()
+        store.run("annotate.add_many", segments=[(2.0, 2.0), (4.0, 2.0), (10.0, 1.0)],
+                  label="noise")
+        store.run("annotate.add", onset=2.5, duration=1.0, label="eye")
+        assert store.run("annotate.remove_many", segments=[(2.0, 2.0), (4.0, 2.0)],
+                         label="noise") == {"traces.annotations"}
+        assert [(s.onset, s.duration, s.label) for s in bad_spans(store)] == [
+            (2.5, 1.0, "BAD_eye"), (10.0, 1.0, "BAD_noise")], "the hand-made one stays"
+        assert store.run("annotate.remove_many", segments=[(20.0, 1.0)],
+                         label="noise") == frozenset()
+        store.undo()
+        assert len(bad_spans(store)) == 3
+
     def test_changed_against_the_recording(self):
         store = _store()
         assert not spans_changed(store)

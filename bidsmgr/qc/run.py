@@ -81,8 +81,15 @@ def check_path(path: Path, root: Optional[Path] = None, *, cancel=None, progress
 def _one(path: str, root: str, config: dict) -> dict:
     """Worker (another process): check and save one image, return its JSON.
     The configuration travels as plain data."""
-    res = check_path(Path(path), Path(root), config=QcConfig.model_validate(config))
+    from . import live
+
+    cfg = QcConfig.model_validate(config)
+    res = check_path(Path(path), Path(root), config=cfg)
     report.save(res, Path(root))
+    # With its maps, for the viewer to read back (the derivative has none).
+    from ..viz.qc_cache import writable_root
+
+    live.keep(writable_root(Path(root)), Path(path), res, cfg)
     return report.to_json(res, root=Path(root))
 
 

@@ -190,6 +190,12 @@ class QcSettings(_Section):
                     "soon as it opens (the QC plots under a BOLD's time course, the MEG and "
                     "EEG check). Off: every file opens with QC off, and QC is computed "
                     "when you switch it on.")
+    mark_found: bool = Field(
+        True, title="Mark what QC finds as bad",
+        description="MEG and EEG: when a check finishes, the channels it suggests (flat, "
+                    "noisy, uncorrelated with the others of their type) and the segments it "
+                    "flags are marked bad at once, as QC's own marks: Undo, Unmark, or the "
+                    "next run takes them back. Off: marked from the QC menu.")
 
 
 class MeegQcSettings(_Section):
@@ -390,6 +396,9 @@ class VizSettings(_Section):
     #: Named views the user saved ("Save view as..."): JSON-able view state
     #: (layout, plane, display, graph, 3-D look), never a file or a cursor.
     view_presets: dict[str, dict] = Field(default_factory=dict)
+    #: The same for the signal viewer (MEG, EEG, physio): a look
+    #: (``commands.signal.LOOK_KEYS``) under a name, applied to any recording.
+    signal_presets: dict[str, dict] = Field(default_factory=dict)
     #: Per kind of file (a layout preset id such as ``mri.func``), the view
     #: it last had, so a BOLD run opens with its graph and a T1 without.
     layout_state: dict[str, dict] = Field(default_factory=dict)

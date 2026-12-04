@@ -48,13 +48,16 @@ def welch(data: np.ndarray, sfreq: float, *, seconds: float = WINDOW_S,
 
 
 def psd(src, indices: Optional[list[int]] = None, *,
-        spec: Optional[FilterSpec] = None, fmax: Optional[float] = DEFAULT_FMAX) -> dict:
+        spec: Optional[FilterSpec] = None, fmax: Optional[float] = DEFAULT_FMAX,
+        aperiodic: Optional[dict] = None) -> dict:
     """The spectrum of ``src``'s channels ``indices`` (all when None).
 
     ``spec``: the filter to apply first, or None for the raw signal. A
     spectrum of the filtered signal shows what the filter did; of the raw
     one, what the recording holds. The caller chooses and the result says
-    which it is.
+    which it is. ``aperiodic``: the aperiodic fit's ``low``, ``high``,
+    ``line_freq`` and ``method`` (``compute.aperiodic.fit``), computed here,
+    on the worker, as specparam takes seconds for a whole helmet.
     """
     if indices is None:
         indices = list(range(len(src.ch_names)))
@@ -66,11 +69,19 @@ def psd(src, indices: Optional[list[int]] = None, *,
         data, messages = apply(data, src.sfreq, spec)
         filtered = True
     freqs, power = welch(data, src.sfreq, fmax=fmax)
+    names = [src.ch_names[i] for i in indices]
+    types = [src.ch_types[i] for i in indices]
+    fitted = None
+    if aperiodic is not None:
+        from .aperiodic import fit
+
+        fitted = fit(freqs, power, names, types, **aperiodic)
     return {
+        "aperiodic": fitted,
         "freqs": freqs,
         "data": power,
-        "ch_names": [src.ch_names[i] for i in indices],
-        "ch_types": [src.ch_types[i] for i in indices],
+        "ch_names": names,
+        "ch_types": types,
         "filtered": filtered,
         "filter": spec.describe() if filtered else "",
         "messages": messages,

@@ -446,6 +446,17 @@ QMenu#rounded-menu::item {
 }
 QMenu#rounded-menu::item:selected { background: $accent_bg; color: $accent; }
 QMenu#rounded-menu::item:disabled { color: $muted; }
+/* A menu whose ticked item is the one in use, items with icons (a menu draws
+ * no tick beside an icon): that item raised and bold, as a segmented
+ * control's chosen segment (the Layout menus). */
+QMenu#rounded-menu[marks-current="true"]::item:checked {
+    background: $surface3;
+    font-weight: 600;
+}
+QMenu#rounded-menu[marks-current="true"]::item:checked:selected {
+    background: $accent_bg;
+    color: $accent;
+}
 /* A heading inside a menu (the theme menu's groups). */
 QLabel#menu-section {
     color: $dim;

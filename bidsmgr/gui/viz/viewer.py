@@ -488,6 +488,7 @@ class Viewer(QWidget):
 
     def set_read_only(self, on: bool) -> None:
         self.read_only = bool(on)
+        self.ctx.read_only = self.read_only
         self.refresh_actions()
 
     def refresh_actions(self) -> None:
@@ -557,14 +558,44 @@ class Viewer(QWidget):
         ``transparent`` leaves out the black surround (and every window
         background), so the image sits on whatever page it is put on.
         """
+        from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+
+        widget = self.presenter.figure_widget()
+        crop = getattr(self.presenter, "figure_crop", lambda: None)()
+        has_gl = any(w.isVisible() for w in widget.findChildren(QOpenGLWidget))
+        if has_gl or isinstance(widget, QOpenGLWidget):
+            # A GL view's image is its framebuffer: composed, not grabbed
+            # (CROSS_PLATFORM_RULES 5.9).
+            from .grab import grab_composed
+
+            image = grab_composed(widget)
+            ratio = image.devicePixelRatio()
+        elif scale <= 1.0 and not transparent:
+            image = widget.grab().toImage()
+            ratio = image.devicePixelRatio()
+        else:
+            image = self.render_widget(widget, scale=scale, transparent=transparent)
+            ratio = scale
+        if crop is not None and not crop.isEmpty():
+            from PyQt6.QtCore import QRect
+
+            image = image.copy(QRect(int(crop.x() * ratio), int(crop.y() * ratio),
+                                     int(crop.width() * ratio), int(crop.height() * ratio)))
+        return image
+
+    def render_widget(self, widget, *, scale: float = 1.0, transparent: bool = False):
+        """``widget`` drawn into an image at ``scale`` (its canvases drawn
+        again, sharp), or composed from the screen when it holds a GL view
+        (a GL surface cannot be drawn again larger)."""
         from PyQt6.QtGui import QImage, QPainter
         from PyQt6.QtOpenGLWidgets import QOpenGLWidget
         from PyQt6.QtWidgets import QWidget as _QWidget
 
-        widget = self.presenter.figure_widget()
-        has_gl = any(w.isVisible() for w in widget.findChildren(QOpenGLWidget))
-        if has_gl or isinstance(widget, QOpenGLWidget) or (scale <= 1.0 and not transparent):
-            return widget.grab().toImage()
+        if isinstance(widget, QOpenGLWidget) or any(
+                w.isVisible() for w in widget.findChildren(QOpenGLWidget)):
+            from .grab import grab_composed
+
+            return grab_composed(widget)
         w = max(1, int(round(widget.width() * scale)))
         h = max(1, int(round(widget.height() * scale)))
         image = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)

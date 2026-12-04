@@ -41,6 +41,14 @@ job. It draws exactly what the viewer's slices draw::
 The viewer's View menu shows the command line of what is on screen (the
 files, their looks, the crosshair), in this form and as Python.
 
+A MEG, EEG or iEEG recording opens in the signal viewer, read at once; its
+look, stretch and channels are set by ``--run`` (the signal viewer's Save
+menu shows the command line of what is on screen), and ``--screenshot``
+waits for its QC and sensor map before it draws::
+
+    bidsmgr-view sub-01_task-rest_meg.fif --run traces.sensors value=true \
+                 --run traces.regions 'regions=["left temporal"]' --screenshot meg.png
+
 The dataset root (for the sidecar, the events, the relative path in the
 footer) is found by walking up to ``dataset_description.json`` unless given.
 """
@@ -87,8 +95,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Open an image in the BIDS Manager viewer.",
     )
     parser.add_argument("path", type=Path,
-                        help="The image to open (.nii, .nii.gz, .mgz, ...); with --scene, "
-                             "the dataset or any file in it.")
+                        help="The image (.nii, .nii.gz, .mgz, ...) or MEG/EEG recording "
+                             "(.fif, .ds, .edf, .set, .vhdr, ...) to open; with --scene, the "
+                             "dataset or any file in it.")
     parser.add_argument("--root", type=Path, default=None,
                         help="The dataset root (default: found from the path).")
     parser.add_argument("--overlay", type=Path, action="append", default=[],
@@ -171,6 +180,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
     else:
         expected_overlays = len(args.overlay)
+    # A MEG, EEG or iEEG recording opens in the signal viewer (round 5): its
+    # look, stretch and channels set by --run, a scene of its kind by --scene.
+    from ..viz.data.formats import is_recording_path
+
+    signal = is_recording_path(path) if scene_file is None else _scene_kind(scene_file) == "signal"
+    if signal:
+        image_only = [flag for flag, given in (
+            ("--overlay", bool(args.overlay)), ("--layout", args.layout is not None),
+            ("--plane", args.plane is not None), ("--colormap", args.colormap is not None),
+            ("--window", args.window is not None), ("--frame", args.frame is not None),
+            ("--render", args.render is not None), ("--planes", args.planes is not None))
+            if given]
+        if image_only:
+            print(f"bidsmgr-view: {', '.join(image_only)} draw images; a recording takes "
+                  "--run (the Save menu's command line shows it)", file=sys.stderr)
+            return 2
     for extra in args.overlay:
         if not extra.expanduser().exists():
             print(f"bidsmgr-view: no such file: {extra}", file=sys.stderr)
@@ -202,7 +227,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     from ..gui.viz.bridge import SettingsHub
 
     # A screenshot is the figure at the size asked for: no controls column.
-    viewer = Viewer(kind="volume", panels=args.screenshot is None)
+    viewer = Viewer(kind="signal" if signal else "volume", panels=args.screenshot is None)
     viewer.setWindowTitle(f"{path.name} - BIDS Manager")
     viewer.resize(*args.size)
     outcome = {"code": 0}
@@ -231,16 +256,32 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     state = {"loaded": False, "overlays": 0, "shot": False}
 
+    def signal_ready() -> bool:
+        """A recording's view is drawn: QC computed when it is on, the
+        sensor map read (both run on workers after the recording opens)."""
+        presenter = viewer.presenter
+        traces = viewer.scene.traces
+        if traces.quality and presenter.quality_result() is None:
+            return False
+        canvas = presenter.sensor_panel.canvas
+        return not (traces.sensors and canvas.message.startswith("Reading"))
+
     def maybe_shoot() -> None:
-        """Once the image AND every overlay are on screen."""
+        """Once the image AND every overlay are on screen (a recording: once
+        its QC and sensor map are drawn)."""
         if (args.screenshot is not None and state["loaded"] and not state["shot"]
                 and state["overlays"] >= expected_overlays):
+            from PyQt6.QtCore import QTimer
+
+            if signal and not signal_ready():
+                state["waits"] = state.get("waits", 0) + 1
+                if state["waits"] < 1200:                     # two minutes
+                    QTimer.singleShot(100, maybe_shoot)
+                    return
             state["shot"] = True
             # A short wait: one turn to lay the new layout out, one to paint
             # it, then the grab.
-            from PyQt6.QtCore import QTimer
-
-            QTimer.singleShot(50, shoot)
+            QTimer.singleShot(150 if signal else 50, shoot)
 
     def on_overlay(_layer_id: str) -> None:
         state["overlays"] += 1
@@ -248,6 +289,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     def on_loaded(_p) -> None:
         if state["loaded"]:
+            return
+        if signal and viewer.presenter.source is None:
+            # The recording's card is read: now its signal.
+            if not viewer.presenter.load_on_open and viewer.presenter._pending_scene is None:
+                viewer.presenter.load_signal()
             return
         state["loaded"] = True
         for extra in args.overlay:
@@ -284,6 +330,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     code = app.exec()
     viewer.stop_loading()
     return outcome["code"] or code
+
+
+def _scene_kind(scene_file: Path) -> str:
+    """``signal`` for a scene of a recording, else ``volume``."""
+    import json
+
+    try:
+        return str(json.loads(Path(scene_file).read_text(encoding="utf-8")).get("kind")
+                   or "volume")
+    except (OSError, ValueError, AttributeError):
+        return "volume"
 
 
 def _render(args, path: Path, commands: list[tuple[str, dict]]) -> int:

@@ -656,11 +656,39 @@ class TracesCanvas(QWidget):
         return self._preview
 
     def _on_name_clicked(self, row: int) -> None:
-        if self.ctx.scene.traces.butterfly or not 0 <= row < len(self._shown):
+        """A click on a channel's name: in the annotation mode it marks the
+        channel bad (or good again); otherwise it highlights the channel
+        (its whole trace, its name, its sensor on the map), and a second
+        click on the same name lets it go. Outside annotation a click never
+        changes the data."""
+        tr = self.ctx.scene.traces
+        if tr.butterfly or not 0 <= row < len(self._shown):
             return
         src = self.source
-        if src is not None:
-            self.ctx.run("channels.toggle_bad", name=src.ch_names[self._shown[row]])
+        if src is None:
+            return
+        name = src.ch_names[self._shown[row]]
+        if tr.annotate:
+            self.ctx.run("channels.toggle_bad", name=name)
+            return
+        self.highlight(name, toggle=True)
+
+    def highlight(self, name: Optional[str], *, toggle: bool = False) -> None:
+        """Highlight channel ``name`` (None: none), at the time cursor or the
+        page's middle; with ``toggle`` the channel already highlighted lets go."""
+        tr = self.ctx.scene.traces
+        focus = tr.focus
+        if name is None or (toggle and focus is not None and focus.channel == name
+                            and focus.duration <= 0):
+            if focus is not None:
+                self.ctx.run("traces.focus")
+            return
+        src = self.source
+        cursor = self.ctx.scene.cursor.time
+        onset = (float(cursor) if cursor is not None
+                 else float(src.start_time) + float(tr.t0) + float(tr.width) / 2.0)
+        self.ctx.run("traces.focus", channel=name, onset=onset)
+        self.ctx.status.emit(f"{name} highlighted (click its name again to let it go)")
 
     def _set_curves(self, n: int) -> None:
         pi = self.plot.getPlotItem()
@@ -1103,8 +1131,9 @@ class TracesCanvas(QWidget):
         pt = self._vb.mapSceneToView(event.scenePos())
         t = float(pt.x())
         tr = self.ctx.scene.traces
-        if tr.focus is not None:
-            # You have looked: the outline goes, the click does what it does.
+        if tr.focus is not None and tr.focus.duration > 0:
+            # You have looked: the outlined stretch goes, the click does what
+            # it does.
             self.ctx.run("traces.focus")
         if tr.annotate and tr.selected_span is not None:
             self.ctx.run("annotate.select", index=None)
@@ -1121,6 +1150,10 @@ class TracesCanvas(QWidget):
         if row is not None and not tr.butterfly:
             ch = self._shown[row]
             text += f": {src.ch_names[ch]}{self._value_at(row, t - src.start_time)}"
+            # The channel clicked is highlighted, here and on the sensor map.
+            self.ctx.run("traces.focus", channel=src.ch_names[ch], onset=t)
+        elif tr.focus is not None:
+            self.ctx.run("traces.focus")
         self.ctx.status.emit(text + " (click it again to remove it)")
 
     def _row_at(self, y: float) -> Optional[int]:

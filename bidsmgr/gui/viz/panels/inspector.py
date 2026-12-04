@@ -699,81 +699,6 @@ class ViewSection(Section):
         self.cross_gap.set_value(cs.gap)
 
 
-class LayoutSection(Section):
-    def __init__(self, inspector) -> None:
-        super().__init__(inspector, "layout", "Layout")
-        self.arrangement = self.combo(
-            (("auto", "Automatic"), ("row", "In a row"), ("column", "In a column"),
-             ("grid", "In a grid")),
-            lambda v: self.ctx.run("layout.set", arrangement=v))
-        self.add_row("arrangement", "Arrangement", self.arrangement,
-                     "How the views of the multi-planar layouts are placed. Automatic "
-                     "picks whichever of row, column or grid makes the images largest "
-                     "for the viewer's shape.")
-        planes = QWidget()
-        row = QHBoxLayout(planes)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
-        self._plane_boxes: dict[str, QCheckBox] = {}
-        for plane, text in (("sagittal", "Sag."), ("coronal", "Cor."), ("axial", "Ax.")):
-            box = self.check(text, lambda _v: self._planes())
-            box.setToolTip(f"Show the {plane} plane in the multi-planar layouts")
-            self._plane_boxes[plane] = box
-            row.addWidget(box)
-        row.addStretch(1)
-        self.add_row("planes", "Planes shown", planes,
-                     "Which planes the multi-planar layouts show (at least one).")
-        self.hero = self.combo(
-            (("", "The chosen plane"), ("sagittal", "Sagittal"), ("coronal", "Coronal"),
-             ("axial", "Axial"), ("render", "3-D")),
-            lambda v: self.ctx.run("layout.set", hero=v))
-        self.add_row("hero", "Large view", self.hero,
-                     "In the large-view layout, which view is drawn large.")
-        self.hero_size = self.number(30, 85, step=1, unit="%", default=62,
-                                     on_change=lambda v: self.ctx.run(
-                                         "layout.set", hero_fraction=v / 100.0))
-        self.add_row("hero_size", "Large view size", self.hero_size,
-                     "Its share of the viewer. You can also drag the gap beside it.")
-        self.hero_side = self.combo((("left", "On the left"), ("top", "At the top")),
-                                    lambda v: self.ctx.run("layout.set", hero_side=v))
-        self.add_row("hero_side", "Large view position", self.hero_side)
-        self.graph_side = self.combo((("bottom", "Below the views"),
-                                      ("right", "Right of the views")),
-                                     lambda v: self.ctx.run("layout.set", graph=v))
-        self.add_row("graph", "Time course position", self.graph_side,
-                     "Where the time-course graph of a 4-D image goes.")
-
-    def restore_defaults(self) -> None:
-        self.ctx.run("layout.reset")
-
-    def _planes(self) -> None:
-        planes = [p for p, box in self._plane_boxes.items() if box.isChecked()]
-        if not planes:
-            # Never none: put the box back.
-            self.sync()
-            return
-        self.ctx.run("layout.set", planes=planes)
-
-    def sync(self) -> None:
-        lay = self.ctx.scene.layout
-        _set_combo(self.arrangement, lay.arrangement)
-        for plane, box in self._plane_boxes.items():
-            _set_check(box, plane in lay.planes)
-        _set_combo(self.hero, lay.hero)
-        self.hero_size.set_value(round(lay.hero_fraction * 100))
-        _set_combo(self.hero_side, lay.hero_side)
-        _set_combo(self.graph_side, lay.graph)
-        mode = self.ctx.scene.mode
-        for key in ("hero", "hero_size", "hero_side"):
-            self.show_row(key, mode == "hero")
-        for key in ("arrangement", "planes"):
-            self.show_row(key, mode in ("multi", "combo"))
-        self.show_row("graph", self.inspector.has_series())
-
-    def applies(self) -> bool:
-        return self.ctx.scene.mode != "mosaic"
-
-
 # ---------------------------------------------------------------------------
 # 3-D
 # ---------------------------------------------------------------------------
@@ -1108,7 +1033,6 @@ class Inspector(QWidget):
             lambda i: LayerPropsSection(i, "overlay", "Overlay options", "overlay"),
             QualitySection,
             ViewSection,
-            LayoutSection,
             MosaicSection,
         ]
         for g in render_groups:

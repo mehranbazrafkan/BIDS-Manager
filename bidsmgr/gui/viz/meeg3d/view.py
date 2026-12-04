@@ -202,6 +202,138 @@ void main() {
 }
 """
 
+_VOLUME_VERT = """
+#version 330 core
+layout(location = 0) in vec3 position;
+uniform mat4 uView;
+uniform mat4 uProj;
+out vec3 vWorld;
+void main() {
+    vWorld = position;
+    gl_Position = uProj * uView * vec4(position, 1.0);
+}
+"""
+
+#: The T1w ray cast from its box's front faces: the first sample at the
+#: level (skin or brain) is the surface, lit; a cut half-space is skipped,
+#: and where the ray leaves it into tissue the cut face shows the slice's
+#: intensity. Depth written from the hit, so sensors and glass sit right.
+_VOLUME_FRAG = """
+#version 330 core
+in vec3 vWorld;
+uniform sampler3D uVol;
+uniform mat4 uToTex;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform vec3 uEye;
+uniform float uLevel;
+uniform float uStep;
+uniform vec3 uTexel;
+uniform vec3 uColour;
+uniform vec3 uLight;
+uniform int uCutOn;
+uniform vec4 uCut;
+out vec4 frag;
+""" + _FOG + """
+float at(vec3 p) { return texture(uVol, (uToTex * vec4(p, 1.0)).xyz).r; }
+bool outside(vec3 p) {
+    vec3 t = (uToTex * vec4(p, 1.0)).xyz;
+    return any(lessThan(t, vec3(-0.001))) || any(greaterThan(t, vec3(1.001)));
+}
+bool cut(vec3 p) { return uCutOn == 1 && dot(p, uCut.xyz) > uCut.w; }
+void main() {
+    vec3 dir = normalize(vWorld - uEye);
+    // Where the ray enters the volume, exactly (slabs in texture space),
+    // whichever of the box's faces this fragment is: an affine that
+    // mirrors (a negative determinant, as FreeSurfer's T1.mgz) turns the
+    // box's winding round, and a march from the face drawn started at the
+    // far side.
+    vec3 ro = (uToTex * vec4(uEye, 1.0)).xyz;
+    vec3 rd = (uToTex * vec4(dir, 0.0)).xyz;
+    vec3 inv = 1.0 / (abs(rd) + 1e-12) * sign(rd + 1e-12);
+    vec3 t0 = (vec3(0.0) - ro) * inv;
+    vec3 t1 = (vec3(1.0) - ro) * inv;
+    vec3 lo = min(t0, t1), hi = max(t0, t1);
+    float tEnter = max(max(lo.x, lo.y), max(lo.z, 0.0));
+    float tLeave = min(min(hi.x, hi.y), hi.z);
+    if (tLeave <= tEnter) discard;
+    vec3 p = uEye + dir * (tEnter + uStep * 0.5);
+    bool wasCut = cut(p);
+    for (int i = 0; i < 1600; ++i) {
+        if (outside(p)) break;
+        bool c = cut(p);
+        if (!c) {
+            float v = at(p);
+            if (v >= uLevel) {
+                vec3 a = p - dir * uStep, b = p;
+                for (int k = 0; k < 5; ++k) {
+                    vec3 m = 0.5 * (a + b);
+                    if (at(m) >= uLevel) b = m; else a = m;
+                }
+                vec3 hit = b;
+                vec3 rgb;
+                vec4 q = uView * vec4(hit, 1.0);
+                if (wasCut) {
+                    // The cut face: the anatomy on it, in grey.
+                    float g = clamp(at(hit + dir * uStep), 0.0, 1.0);
+                    rgb = vec3(pow(g, 0.8)) * 0.95;
+                } else {
+                    vec3 t = (uToTex * vec4(hit, 1.0)).xyz;
+                    vec3 grad = vec3(
+                        texture(uVol, t + vec3(uTexel.x, 0, 0)).r - texture(uVol, t - vec3(uTexel.x, 0, 0)).r,
+                        texture(uVol, t + vec3(0, uTexel.y, 0)).r - texture(uVol, t - vec3(0, uTexel.y, 0)).r,
+                        texture(uVol, t + vec3(0, 0, uTexel.z)).r - texture(uVol, t - vec3(0, 0, uTexel.z)).r);
+                    vec3 nw = normalize(transpose(mat3(uToTex)) * -grad + 1e-9);
+                    vec3 n = normalize(mat3(uView) * nw);
+                    vec3 v3 = normalize(-q.xyz);
+                    if (dot(n, v3) < 0.0) n = -n;
+                    vec3 l = normalize(uLight);
+                    float diffuse = max(dot(n, l), 0.0);
+                    float specular = pow(max(dot(reflect(-l, n), v3), 0.0), 24.0);
+                    rgb = uColour * (0.36 + 0.64 * diffuse) + 0.12 * specular;
+                }
+                frag = vec4(fogged(rgb, -q.z), 1.0);
+                vec4 clip = uProj * q;
+                gl_FragDepth = 0.5 * (clip.z / clip.w) + 0.5;
+                return;
+            }
+        }
+        wasCut = c;
+        p += dir * uStep;
+    }
+    discard;
+}
+"""
+
+#: Three planes through the T1w: each fragment its voxel's grey; air left
+#: out, so the planes show the head and not a black square.
+_SLICE_FRAG = """
+#version 330 core
+in vec3 vWorld;
+uniform sampler3D uVol;
+uniform mat4 uToTex;
+uniform mat4 uView;
+uniform float uAir;
+out vec4 frag;
+""" + _FOG + """
+void main() {
+    vec3 t = (uToTex * vec4(vWorld, 1.0)).xyz;
+    if (any(lessThan(t, vec3(0.0))) || any(greaterThan(t, vec3(1.0)))) discard;
+    float g = texture(uVol, t).r;
+    if (g < uAir) discard;
+    vec4 q = uView * vec4(vWorld, 1.0);
+    frag = vec4(fogged(vec3(pow(g, 0.8)), -q.z), 1.0);
+}
+"""
+
+#: The faces of a box given by its 8 corners (index i*4 + j*2 + k for
+#: corner (i, j, k)), as triangles wound counter-clockwise from outside.
+_BOX_FACES = np.array([
+    [0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5],          # x = 0, x = 1
+    [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],          # y = 0, y = 1
+    [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3],          # z = 0, z = 1
+], dtype=np.uint32)
+
 #: A quad's corners (two triangles as a strip).
 _QUAD = np.array([[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]], dtype=np.float32)
 
@@ -230,6 +362,28 @@ def _box() -> np.ndarray:
 
 
 _BOX = _box()
+
+
+def _disc(segments: int = 24) -> np.ndarray:
+    """A unit disc ([-1, 1] across, [-1, 1] thick) as triangles, each vertex
+    its corner and its face's normal (axis units): a round coil."""
+    rows = []
+    angles = np.linspace(0.0, 2.0 * np.pi, segments + 1)
+    for a0, a1 in zip(angles[:-1], angles[1:]):
+        p0 = np.array([np.cos(a0), np.sin(a0)])
+        p1 = np.array([np.cos(a1), np.sin(a1)])
+        for z in (1.0, -1.0):
+            tri = ([0.0, 0.0], p0, p1) if z > 0 else ([0.0, 0.0], p1, p0)
+            for c in tri:
+                rows.append([c[0], c[1], z, 0.0, 0.0, z])
+        # The rim: two triangles, normals radial.
+        quad = [(p0, 1.0), (p0, -1.0), (p1, -1.0), (p0, 1.0), (p1, -1.0), (p1, 1.0)]
+        for c, z in quad:
+            rows.append([c[0], c[1], z, c[0], c[1], 0.0])
+    return np.asarray(rows, dtype=np.float32)
+
+
+_DISC = _disc()
 
 
 def surface_format() -> QSurfaceFormat:
@@ -283,6 +437,10 @@ class MeegView3D(QOpenGLWidget):
     #: A click on the head or the T1w scalp while placing a point
     #: (``placing`` set): the point, in the scene's frame.
     surface_clicked = pyqtSignal(object)
+    #: A handle of the gizmo dragged (``viz.gizmo``): its kind ("move" or
+    #: "turn"), axis, how far since the press (m or radians), and whether
+    #: the drag is over.
+    gizmo_dragged = pyqtSignal(str, int, float, bool)
 
     def __init__(self, ctx, parent=None) -> None:
         super().__init__(parent)
@@ -300,6 +458,21 @@ class MeegView3D(QOpenGLWidget):
         #: Painted over the render last: ``overlay(painter, width, height)``
         #: (the panel's colour bar and caption).
         self.overlay = None
+        #: A click on what the overlay painted (a legend entry):
+        #: ``overlay_click(x, y) -> bool`` (True: taken, not a sensor click).
+        self.overlay_click = None
+        #: The reset button drawn in the corner (above the orientation cube):
+        #: turn, zoom and pan back (round 6, request 6). Off: none drawn.
+        self.reset_button = True
+        self._reset_hover = False
+        #: Move-and-turn handles drawn on an object (``viz.gizmo.Gizmo``),
+        #: or None; the handle under the pointer and the one being dragged.
+        self.gizmo = None
+        self._gizmo_hover = None
+        self._gizmo_drag = None
+        self._gizmo_from = None
+        self._panning = False
+        self._press_button = Qt.MouseButton.LeftButton
         #: Pixels kept free on the right for the overlay's colour bar: the
         #: render fits the rest.
         self.reserve_right = 0
@@ -315,12 +488,25 @@ class MeegView3D(QOpenGLWidget):
         #: Extra surfaces (the T1w's scalp): ``(mesh, rgba)`` each, drawn
         #: solid unless its alpha is below 1.
         self.extra: list[tuple[Mesh, tuple]] = []
+        #: The head drawn in place of the scene's (``set_head_mesh``).
+        self.head_mesh: Optional[Mesh] = None
         #: Extra points (the T1w's fiducials, head points coloured by their
         #: distance to the scalp): ``(Points, rgba per point or one rgba)``.
         self.extra_points: list[tuple] = []
         #: Placing a point on a surface (coregistration): clicks are not
         #: sensor clicks; ``surface_clicked`` reports where.
         self.placing = False
+        #: The participant's T1w (``coreg.Volume``), drawn as ``volume_mode``
+        #: (``skin``, ``brain``, ``slices``) in the frame drawn through
+        #: ``volume_to_scanner``; None: no volume.
+        self.volume = None
+        self.volume_mode = "skin"
+        self.volume_to_scanner = np.eye(4)
+        #: The cut-away half-space (``normal``, ``offset``: points p with
+        #: normal . p > offset are skipped), or None.
+        self.volume_cut: Optional[tuple] = None
+        #: Where the three slices cross (the frame drawn, metres).
+        self.slice_point: Optional[np.ndarray] = None
         self.gl_ok = False
         self.gl_error = ""
         #: What must go to the GPU before the next frame: the spheres and
@@ -330,6 +516,9 @@ class MeegView3D(QOpenGLWidget):
         self._dirty_meshes = True
         self._press: Optional[QPointF] = None
         self._moved = False
+        #: The sensor under the pointer (an index into ``scene.items``):
+        #: drawn in the accent colour and ringed.
+        self._hover: Optional[int] = None
         self._meshes: list[dict] = []
         self.setMouseTracking(True)
         self.setMinimumSize(fonts.px(120), fonts.px(120))
@@ -339,6 +528,7 @@ class MeegView3D(QOpenGLWidget):
     def set_scene(self, scene: Optional[Scene3D]) -> None:
         if scene is not self.scene:
             self.scene = scene
+            self._hover = None
             self._dirty = self._dirty_meshes = True
             self.update()
 
@@ -364,6 +554,14 @@ class MeegView3D(QOpenGLWidget):
             self._dirty = self._dirty_meshes = True
             self.update()
 
+    def set_head_mesh(self, mesh: Optional[Mesh]) -> None:
+        """The head drawn in place of the scene's (the T1w's fitted scalp,
+        in the frame drawn); None: the scene's own."""
+        if mesh is not self.head_mesh:
+            self.head_mesh = mesh
+            self._dirty = self._dirty_meshes = True
+            self.update()
+
     def set_extra(self, meshes=(), points=()) -> None:
         meshes, points = list(meshes), list(points)
         if not meshes and not points and not self.extra and not self.extra_points:
@@ -371,6 +569,25 @@ class MeegView3D(QOpenGLWidget):
         self.extra = meshes
         self.extra_points = points
         self._dirty = self._dirty_meshes = True
+        self.update()
+
+    def set_volume(self, volume, to_scanner=None, *, mode: Optional[str] = None,
+                   cut="keep", slice_point="keep") -> None:
+        """The T1w to draw (None: none), carried from the frame drawn to its
+        scanner by ``to_scanner``; ``mode`` skin, brain or slices; ``cut`` a
+        half-space ``(normal, offset)`` or None; ``slice_point`` where the
+        slices cross."""
+        if volume is not self.volume:
+            self._volume_dirty = True
+        self.volume = volume
+        if to_scanner is not None:
+            self.volume_to_scanner = np.asarray(to_scanner, dtype=float)
+        if mode is not None:
+            self.volume_mode = mode
+        if cut != "keep":
+            self.volume_cut = cut
+        if not (isinstance(slice_point, str) and slice_point == "keep"):
+            self.slice_point = None if slice_point is None else np.asarray(slice_point, float)
         self.update()
 
     def retheme(self) -> None:
@@ -413,10 +630,26 @@ class MeegView3D(QOpenGLWidget):
             self._attributes([(0, 3), (1, 3)], instanced=False)
             GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._tile_vbo)
             self._attributes([(2, 3), (3, 3), (4, 3), (5, 3), (6, 4)], instanced=True)
+            # Round coils: a disc, instanced the same way.
+            self._disc_vao = GL.glGenVertexArrays(1)
+            self._disc_geo_vbo, self._disc_vbo = GL.glGenBuffers(2)
+            GL.glBindVertexArray(self._disc_vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._disc_geo_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, _DISC.nbytes, _DISC, GL.GL_STATIC_DRAW)
+            self._attributes([(0, 3), (1, 3)], instanced=False)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._disc_vbo)
+            self._attributes([(2, 3), (3, 3), (4, 3), (5, 3), (6, 4)], instanced=True)
             GL.glBindVertexArray(0)
             self._init_cube()
+            self._volume_prog = self._program(_VOLUME_VERT, _VOLUME_FRAG)
+            self._slice_prog = self._program(_VOLUME_VERT, _SLICE_FRAG)
+            self._vol_tex = GL.glGenTextures(1)
+            self._vol_vao = GL.glGenVertexArrays(1)
+            self._vol_vbo = GL.glGenBuffers(1)
+            self._volume_dirty = True
             self._instances = 0
             self._tiles = 0
+            self._discs = 0
             self._meshes = []
             self._dirty = self._dirty_meshes = True
             self.gl_ok = True
@@ -491,18 +724,17 @@ class MeegView3D(QOpenGLWidget):
         return prog
 
     def item_colours(self) -> np.ndarray:
-        """One RGBA per ``scene.items``: as set, bad sensors in the error
-        colour."""
+        """One RGBA per ``scene.items``: as set (a bad sensor keeps its
+        value's colour: it is crossed over the render, as on the map, so
+        the cross never hides a value)."""
         scene, theme = self.scene, self.ctx.theme
         names = scene.items
         n = len(names)
         colours = self.colours if len(self.colours) == n else \
             np.tile(np.array(_rgba(theme.plot_foreground, 0.9), np.float32), (n, 1))
         colours = np.array(colours, dtype=np.float32)
-        bad = np.array(_rgba(theme.token("error", "#f85149")), np.float32)
-        for k, name in enumerate(names):
-            if any(part in self.bad for part in name.split("/")):
-                colours[k] = bad
+        if self._hover is not None and 0 <= self._hover < n:
+            colours[self._hover] = np.array(_rgba(theme.accent), np.float32)
         return colours
 
     def _sphere_rows(self, colours: np.ndarray) -> np.ndarray:
@@ -545,14 +777,15 @@ class MeegView3D(QOpenGLWidget):
         field_mesh = scene.field_surface
         field_on = (self.surface_colours is not None and field_mesh is not None
                     and len(self.surface_colours) == len(field_mesh.vertices))
-        if scene.head is not None and show["head"]:
+        head = self.head_mesh if self.head_mesh is not None else scene.head
+        if head is not None and show["head"]:
             skin = _rgba(theme.plot_foreground, 1.0)
             mix = 0.55 if theme.dark else 0.62
             base = np.asarray(_rgba(theme.plot_background))
             tone = tuple(base[:3] * mix + np.asarray(skin[:3]) * (1 - mix)) + (1.0,)
-            out.append({"mesh": scene.head, "solid": True, "colour": tone,
+            out.append({"mesh": head, "solid": True, "colour": tone,
                         "colours": self.surface_colours if (field_on and field_mesh
-                                                            is scene.head) else None})
+                                                            is head) else None})
         for mesh, rgba in self.extra:
             out.append({"mesh": mesh, "solid": rgba[3] >= 1.0, "colour": tuple(rgba),
                         "colours": None})
@@ -575,11 +808,15 @@ class MeegView3D(QOpenGLWidget):
         GL.glBufferData(GL.GL_ARRAY_BUFFER, data.nbytes, data if data.size else None,
                         GL.GL_DYNAMIC_DRAW)
         self._instances = int(data.shape[0])
-        tiles = self._tile_rows(colours)
-        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._tile_vbo)
-        GL.glBufferData(GL.GL_ARRAY_BUFFER, tiles.nbytes, tiles if tiles.size else None,
-                        GL.GL_DYNAMIC_DRAW)
-        self._tiles = int(tiles.shape[0])
+        rows = self._tile_rows(colours)
+        disc = self.scene.tiles.is_disc() if len(rows) else np.zeros(0, dtype=bool)
+        for vbo, part, attr in ((self._tile_vbo, rows[~disc] if len(rows) else rows, "_tiles"),
+                                (self._disc_vbo, rows[disc] if len(rows) else rows, "_discs")):
+            part = np.ascontiguousarray(part, dtype=np.float32)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, part.nbytes, part if part.size else None,
+                            GL.GL_DYNAMIC_DRAW)
+            setattr(self, attr, int(part.shape[0]))
         self._dirty = False
 
     def _geometry(self, mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
@@ -681,11 +918,17 @@ class MeegView3D(QOpenGLWidget):
             self._common(self._sphere_prog, view, proj)
             GL.glBindVertexArray(self._sphere_vao)
             GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, self._instances)
-        if self._tiles:
+        if self._tiles or self._discs:
             GL.glUseProgram(self._tile_prog)
             self._common(self._tile_prog, view, proj)
-            GL.glBindVertexArray(self._tile_vao)
-            GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, len(_BOX), self._tiles)
+            if self._tiles:
+                GL.glBindVertexArray(self._tile_vao)
+                GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, len(_BOX), self._tiles)
+            if self._discs:
+                GL.glBindVertexArray(self._disc_vao)
+                GL.glDrawArraysInstanced(GL.GL_TRIANGLES, 0, len(_DISC), self._discs)
+        if self.volume is not None:
+            self._draw_volume(view, proj)
         if self._meshes:
             GL.glUseProgram(self._mesh_prog)
             self._common(self._mesh_prog, view, proj)
@@ -747,6 +990,106 @@ class MeegView3D(QOpenGLWidget):
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
         GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
 
+    def _upload_volume(self) -> None:
+        """The T1w to a 3-D texture (x fastest in memory, as GL reads it)."""
+        data = np.ascontiguousarray(self.volume.data.transpose(2, 1, 0))
+        GL.glBindTexture(GL.GL_TEXTURE_3D, self._vol_tex)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        for name, value in ((GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE),
+                            (GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE),
+                            (GL.GL_TEXTURE_WRAP_R, GL.GL_CLAMP_TO_EDGE),
+                            (GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR),
+                            (GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)):
+            GL.glTexParameteri(GL.GL_TEXTURE_3D, name, value)
+        nx, ny, nz = self.volume.data.shape[:3]
+        GL.glTexImage3D(GL.GL_TEXTURE_3D, 0, GL.GL_R8, nx, ny, nz, 0, GL.GL_RED,
+                        GL.GL_UNSIGNED_BYTE, data)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glBindTexture(GL.GL_TEXTURE_3D, 0)
+        self._volume_dirty = False
+
+    def _volume_triangles(self, mode: str) -> np.ndarray:
+        """The geometry the volume is drawn on: its box's faces (ray cast),
+        or three planes through the slice point (slices)."""
+        from ....viz.compute import coreg
+
+        corners = coreg.volume_corners(self.volume, self.volume_to_scanner)
+        if mode != "slices":
+            return corners[_BOX_FACES.reshape(-1)].astype(np.float32)
+        lo, hi = corners.min(axis=0), corners.max(axis=0)
+        c = self.slice_point if self.slice_point is not None else (lo + hi) / 2.0
+        quads = []
+        for axis in range(3):
+            a, b = [(axis + 1) % 3, (axis + 2) % 3]
+            pts = []
+            for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                p = np.array(c, dtype=float)
+                p[a] = lo[a] if u == 0 else hi[a]
+                p[b] = lo[b] if v == 0 else hi[b]
+                pts.append(p)
+            quads += [pts[0], pts[1], pts[2], pts[0], pts[2], pts[3]]
+        return np.asarray(quads, dtype=np.float32)
+
+    def _draw_volume(self, view, proj) -> None:
+        from ....viz.compute import coreg
+
+        if self._volume_dirty:
+            self._upload_volume()
+        mode = self.volume_mode
+        tri = np.ascontiguousarray(self._volume_triangles(mode))
+        GL.glBindVertexArray(self._vol_vao)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._vol_vbo)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, tri.nbytes, tri, GL.GL_DYNAMIC_DRAW)
+        self._attributes([(0, 3)], instanced=False)
+        to_tex = coreg.texture_matrix(self.volume, self.volume_to_scanner).astype(np.float32)
+        prog = self._slice_prog if mode == "slices" else self._volume_prog
+        GL.glUseProgram(prog)
+        self._common(prog, view, proj)
+        u = lambda n: GL.glGetUniformLocation(prog, n)  # noqa: E731
+        GL.glUniformMatrix4fv(u("uToTex"), 1, GL.GL_TRUE, to_tex)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_3D, self._vol_tex)
+        GL.glUniform1i(u("uVol"), 0)
+        if mode == "slices":
+            GL.glUniform1f(u("uAir"), float(self.volume.iso) * 0.35)
+            GL.glDisable(GL.GL_CULL_FACE)
+        else:
+            eye = np.linalg.inv(view)[:3, 3].astype(np.float32)
+            GL.glUniform3f(u("uEye"), *eye)
+            size = np.asarray(self.volume.data.shape[:3], dtype=float)
+            voxel = float(np.abs(np.linalg.det(self.volume.affine[:3, :3])) ** (1 / 3)) / 1000.0
+            GL.glUniform1f(u("uStep"), voxel * 0.6)
+            GL.glUniform3f(u("uTexel"), *(1.0 / size))
+            level = self.volume.iso
+            GL.glUniform1f(u("uLevel"), float(level))
+            theme = self.ctx.theme
+            base = np.asarray(_rgba(theme.plot_background)[:3])
+            ink = np.asarray(_rgba(theme.plot_foreground)[:3])
+            skin = base * 0.35 + ink * 0.65 if theme.dark else base * 0.45 + ink * 0.55
+            if mode == "brain":
+                skin = np.asarray(_rgba(theme.token("warning", "#d29922"))[:3]) * 0.35 + skin * 0.65
+            GL.glUniform3f(u("uColour"), *skin)
+            if self.volume_cut is not None:
+                normal, offset = self.volume_cut
+                GL.glUniform1i(u("uCutOn"), 1)
+                GL.glUniform4f(u("uCut"), *np.asarray(normal, float), float(offset))
+            else:
+                GL.glUniform1i(u("uCutOn"), 0)
+            # One fragment per pixel (the march finds its own entry): the
+            # box's near faces, or its far ones when the camera is inside
+            # the box (zoomed into the head), where the near ones lie
+            # behind the eye. A mirroring affine turns the winding round.
+            mirrored = np.linalg.det(self.volume.affine[:3, :3]) \
+                * np.linalg.det(self.volume_to_scanner[:3, :3]) < 0
+            at_eye = to_tex[:3, :3] @ eye + to_tex[:3, 3]
+            inside = bool(np.all((at_eye > 0.0) & (at_eye < 1.0)))
+            GL.glEnable(GL.GL_CULL_FACE)
+            GL.glCullFace(GL.GL_BACK if mirrored == inside else GL.GL_FRONT)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, len(tri))
+        GL.glDisable(GL.GL_CULL_FACE)
+        GL.glBindTexture(GL.GL_TEXTURE_3D, 0)
+        GL.glBindVertexArray(0)
+
     def cube_size(self) -> int:
         """The orientation cube's side in pixels: the MRI viewer's 96, less
         in a small view."""
@@ -793,6 +1136,8 @@ class MeegView3D(QOpenGLWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.render_width(), self.height()
+        if self.show["sensors"] and self.bad:
+            self._paint_bad(p, view, proj, w, h)
         if self.show["names"] and self.show["sensors"] and len(self.labels) == len(scene.items):
             self._paint_names(p, view, proj, w, h)
         p.setFont(fonts.font(fonts.SMALL_PX, bold=True))
@@ -820,7 +1165,7 @@ class MeegView3D(QOpenGLWidget):
             for (x, y), name, ok in zip(px, points.names, seen(points.positions)):
                 if ok:
                     p.drawText(QPointF(float(x) + fonts.px(6), float(y) + fonts.px(12)), name)
-        if self.focus is not None and len(scene.items):
+        if len(scene.items) and (self.focus is not None or self._hover is not None):
             names = list(scene.items)
             positions = scene.item_positions
             pen = QPen(QColor(*parse_colour(theme.accent)))
@@ -828,13 +1173,191 @@ class MeegView3D(QOpenGLWidget):
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
             for k, n in enumerate(names):
-                if self.focus in n.split("/"):
+                if k == self._hover or (self.focus is not None and self.focus in n.split("/")):
                     where, _d = project(positions[k:k + 1], view, proj, w, h)
                     p.drawEllipse(QPointF(float(where[0, 0]), float(where[0, 1])),
                                   fonts.px(9), fonts.px(9))
+        if self.gizmo is not None:
+            self._paint_gizmo(p, view, proj, w, h)
         if self.overlay is not None:
             self.overlay(p, self.width(), h)
+        self._paint_reset(p)
         p.end()
+
+    def set_gizmo(self, gizmo) -> None:
+        """Handles on an object (None: none), drawn over the render."""
+        self.gizmo = gizmo
+        if gizmo is None:
+            self._gizmo_hover = self._gizmo_drag = None
+        self.update()
+
+    def gizmo_handle_at(self, x: float, y: float):
+        if self.gizmo is None or self.scene is None:
+            return None
+        view, proj = self.matrices()
+        return self.gizmo.handle_at(view, proj, self.render_width(), self.height(), x, y,
+                                    fonts.px(7))
+
+    def _paint_gizmo(self, p: QPainter, view, proj, w: int, h: int) -> None:
+        """The handles: rings (when it turns) thin, arrows over them, back to
+        front, each in its axis' colour; the one under the pointer or being
+        dragged thicker, on a dark halo, so it reads over any surface."""
+        from PyQt6.QtGui import QPainterPath, QPolygonF
+
+        from ....viz.gizmo import AXIS_COLOURS
+
+        g = self.gizmo
+        s = g.screen(view, proj, w, h)
+        active = self._gizmo_drag or self._gizmo_hover
+        halo = QColor(0, 0, 0, 120)
+        k_px = fonts.px(100) / 100.0               # line widths at the font scale
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for k, ring in enumerate(s["rings"]):
+            on = active is not None and active.kind == "turn" and active.axis == k
+            path = QPainterPath()
+            path.moveTo(QPointF(*ring[0]))
+            for x, y in ring[1:]:
+                path.lineTo(QPointF(float(x), float(y)))
+            path.closeSubpath()
+            width = (3.0 if on else 1.6) * k_px
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(halo, width + 2.0))
+            p.drawPath(path)
+            colour = QColor(AXIS_COLOURS[k])
+            colour.setAlpha(255 if on else 190)
+            p.setPen(QPen(colour, width))
+            p.drawPath(path)
+        centre = QPointF(*s["centre"])
+        order = np.argsort(-s["tip_depth"])          # far first
+        for k in order:
+            tip = QPointF(*s["tips"][k])
+            dx, dy = tip.x() - centre.x(), tip.y() - centre.y()
+            length = float(np.hypot(dx, dy))
+            if length < 4.0:
+                continue
+            on = active is not None and active.kind == "move" and active.axis == k
+            colour = QColor(AXIS_COLOURS[k])
+            width = (3.2 if on else 2.2) * k_px
+            ux, uy = dx / length, dy / length
+            head = min(fonts.px(11), 0.4 * length)
+            base = QPointF(tip.x() - ux * head, tip.y() - uy * head)
+            for pen in (QPen(halo, width + 2.0), QPen(colour, width)):
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.drawLine(centre, base)
+            side = head * 0.45
+            tri = QPolygonF([tip, QPointF(base.x() - uy * side, base.y() + ux * side),
+                             QPointF(base.x() + uy * side, base.y() - ux * side)])
+            p.setPen(QPen(halo, 1.5))
+            p.setBrush(colour.lighter(115) if on else colour)
+            p.drawPolygon(tri)
+        p.setPen(QPen(halo, 1.5))
+        p.setBrush(QColor(255, 255, 255))
+        p.drawEllipse(centre, 3.5 * k_px, 3.5 * k_px)
+        p.restore()
+
+    #: The reset button's side at scale 1.0, and its gap to the cube.
+    RESET_PX = 26
+
+    def reset_rect(self) -> Optional[QRectF]:
+        """Where the reset button is drawn: above the orientation cube in
+        the bottom-left corner (or in the corner itself when no cube is
+        drawn); None when it is off."""
+        if not self.reset_button:
+            return None
+        side = fonts.px(self.RESET_PX)
+        margin = 8.0
+        bottom = self.height() - margin
+        if self.show.get("cube", True):
+            bottom -= self.cube_size() + fonts.px(6)
+        return QRectF(margin, bottom - side, side, side)
+
+    def _paint_reset(self, p: QPainter) -> None:
+        """The reset button: a rounded square in the card's colours with the
+        reset glyph, tinted when the pointer is over it."""
+        rect = self.reset_rect()
+        if rect is None:
+            return
+        from ... import icons
+
+        theme = self.ctx.theme
+        hover = self._reset_hover
+        radius = fonts.px(5)
+        fill = QColor(*parse_colour(theme.token("accent_bg" if hover else "surface2",
+                                                theme.plot_background)))
+        if not hover:
+            fill.setAlpha(225)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(*parse_colour(theme.token("accent_border" if hover else "border",
+                                                       theme.dim))), 1.0))
+        p.setBrush(fill)
+        p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        glyph = fonts.px(16)
+        colour = theme.accent if hover else theme.text
+        pix = icons.icon("reset_camera", color=colour).pixmap(glyph, glyph)
+        p.drawPixmap(QPointF(rect.center().x() - glyph / 2.0, rect.center().y() - glyph / 2.0),
+                     pix)
+        p.restore()
+
+    def _on_reset(self, x: float, y: float) -> bool:
+        rect = self.reset_rect()
+        return rect is not None and rect.contains(QPointF(x, y))
+
+    def bad_items(self) -> list[int]:
+        """The indices of ``scene.items`` marked bad."""
+        return [k for k, name in enumerate(self.scene.items)
+                if any(part in self.bad for part in name.split("/"))]
+
+    def _paint_bad(self, p: QPainter, view, proj, w: int, h: int) -> None:
+        """A cross over each bad sensor facing the camera, along its coil's
+        diagonals (a sphere: its size on screen), drawn as the map draws
+        it: the value's colour stays readable under it."""
+        from ..panels.sensor_canvas import paint_cross
+
+        scene = self.scene
+        bad = self.bad_items()
+        if not bad:
+            return
+        facing = self.facing_items(view)
+        spheres = len(scene.sensors.names)
+        positions = scene.item_positions
+        right = np.linalg.inv(view)[:3, 0]
+        radius = scene.sensors.radius * self.sensor_scale
+        width = max(1.5, fonts.px(16) / 10.0)
+        for k in bad:
+            if not facing[k]:
+                continue
+            centre = positions[k]
+            if k < spheres:
+                pts = np.vstack([centre, centre + right * radius * 1.3])
+                px, _d = project(pts, view, proj, w, h)
+                r = float(np.hypot(*(px[1] - px[0])))
+                c = QPointF(float(px[0, 0]), float(px[0, 1]))
+                paint_cross(p, QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r),
+                            self.ctx.theme, width)
+                continue
+            t = k - spheres
+            u, v = scene.tiles.u[t] * self.sensor_scale, scene.tiles.v[t] * self.sensor_scale
+            # A square in the coil's plane, as wide as its longer side: on a
+            # gradiometer's thin bar the bar's own diagonals made a spike.
+            half = 0.8 * max(np.linalg.norm(u), np.linalg.norm(v))
+            u = u / max(np.linalg.norm(u), 1e-12) * half
+            v = v / max(np.linalg.norm(v), 1e-12) * half
+            corners = np.vstack([centre - u - v, centre + u + v, centre - u + v, centre + u - v])
+            px, _d = project(corners, view, proj, w, h)
+            halo = QPen(QColor(0, 0, 0, 170))
+            halo.setWidthF(width + 2.0)
+            halo.setCapStyle(Qt.PenCapStyle.RoundCap)
+            ink = QPen(QColor(*parse_colour(self.ctx.theme.token("error", "#f85149"))))
+            ink.setWidthF(width)
+            ink.setCapStyle(Qt.PenCapStyle.RoundCap)
+            for pen in (halo, ink):
+                p.setPen(pen)
+                p.drawLine(QPointF(*px[0]), QPointF(*px[1]))
+                p.drawLine(QPointF(*px[2]), QPointF(*px[3]))
+        p.setPen(Qt.PenStyle.NoPen)
 
     def _paint_names(self, p: QPainter, view, proj, w: int, h: int) -> None:
         """Each facing sensor's label beside it, nearest first, skipping one
@@ -844,9 +1367,10 @@ class MeegView3D(QOpenGLWidget):
         metrics = p.fontMetrics()
         px, depth = project(scene.item_positions, view, proj, w, h)
         facing = self.facing_items(view)
-        # Only the mapped type's names: the other type's would double them.
+        # Only the mapped type's names (the other type's would double them);
+        # both MEG types: every coil, whose labels name each location once.
         mapped = np.array([True] * len(scene.sensors.names)
-                          + [k == scene.kind for k in scene.tiles.kinds], dtype=bool)
+                          + [scene.kind in (k, "meg") for k in scene.tiles.kinds], dtype=bool)
         order = np.argsort(depth)
         taken: list[QRectF] = []
         ink = QColor(*parse_colour(theme.plot_foreground))
@@ -875,16 +1399,80 @@ class MeegView3D(QOpenGLWidget):
 
     # -- gestures --------------------------------------------------------------
 
+    #: Buttons that pan (round 5); the left button turns, or pans with Shift.
+    PAN_BUTTONS = (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
+        button = event.button()
+        if button == Qt.MouseButton.LeftButton and self.gizmo is not None:
+            handle = self.gizmo_handle_at(event.position().x(), event.position().y())
+            if handle is not None:
+                # A handle takes the drag: the object moves, the view stays.
+                self._gizmo_drag = handle
+                self._gizmo_from = event.position()
+                self._press = None
+                self.update()
+                return
+        if button == Qt.MouseButton.LeftButton or button in self.PAN_BUTTONS:
             self._press = event.position()
             self._moved = False
+            self._panning = (button in self.PAN_BUTTONS or bool(
+                event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            self._press_button = button
+
+    def reset_camera(self) -> None:
+        """Turn, zoom and pan back to where the view starts."""
+        self.camera.reset()
+        self.update()
+
+    def _gizmo_amount(self, pos) -> float:
+        g, handle = self.gizmo, self._gizmo_drag
+        view, proj = self.matrices()
+        start = (self._gizmo_from.x(), self._gizmo_from.y())
+        now = (pos.x(), pos.y())
+        if handle.kind == "move":
+            return g.move_amount(handle.axis, view, proj, self.render_width(), self.height(),
+                                 start, now)
+        return g.turn_amount(handle.axis, view, proj, self.render_width(), self.height(),
+                             start, now)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._press is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+        if self._gizmo_drag is not None and self.gizmo is not None:
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                h = self._gizmo_drag
+                self.gizmo_dragged.emit(h.kind, h.axis, self._gizmo_amount(event.position()),
+                                        False)
+                return
+            self._gizmo_drag = None
+        held = getattr(self, "_press_button", Qt.MouseButton.LeftButton)
+        if self._press is None or not (event.buttons() & held):
+            handle = self.gizmo_handle_at(event.position().x(), event.position().y())
+            if handle != self._gizmo_hover:
+                self._gizmo_hover = handle
+                self.setCursor(Qt.CursorShape.SizeAllCursor if handle is not None
+                               else (Qt.CursorShape.CrossCursor if self.placing
+                                     else Qt.CursorShape.ArrowCursor))
+                self.update()
+            if handle is not None:
+                self._set_hover(None)
+                QToolTip.showText(event.globalPosition().toPoint(), handle.describe(), self)
+                return
+            over = self._on_reset(event.position().x(), event.position().y())
+            if over != self._reset_hover:
+                self._reset_hover = over
+                self.setCursor(Qt.CursorShape.PointingHandCursor if over
+                               else Qt.CursorShape.ArrowCursor)
+                self.update()
+            if over:
+                self._set_hover(None)
+                QToolTip.showText(event.globalPosition().toPoint(),
+                                  "Reset the view: turn, zoom and pan back where it started "
+                                  "(or double-click the view)", self)
+                return
             if self.placing:
                 return
             k = self.sensor_at(event.position().x(), event.position().y())
+            self._set_hover(k)
             if k is None:
                 QToolTip.hideText()
             else:
@@ -896,14 +1484,57 @@ class MeegView3D(QOpenGLWidget):
         dx, dy = pos.x() - self._press.x(), pos.y() - self._press.y()
         if abs(dx) + abs(dy) > 2:
             self._moved = True
-        self.camera.drag(dx, dy)
+        if getattr(self, "_panning", False) and self.scene is not None:
+            self.camera.pan_pixels(dx, dy, self.scene, self.render_width(), self.height())
+        elif self.placing and self.scene is not None:
+            # Placing: the point follows the pointer along the skin (the
+            # head stays still; Shift+drag still pans).
+            if abs(dx) + abs(dy) > 1:
+                point = self.surface_at(pos.x(), pos.y())
+                if point is not None:
+                    self.surface_clicked.emit(point)
+            else:
+                return
+        else:
+            self.camera.drag(dx, dy)
         self._press = pos
         self.update()
 
+    def _set_hover(self, k: Optional[int]) -> None:
+        if k != self._hover:
+            self._hover = k
+            self._dirty = True
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._set_hover(None)
+        if self._gizmo_hover is not None and self._gizmo_drag is None:
+            self._gizmo_hover = None
+            self.update()
+        if self._reset_hover:
+            self._reset_hover = False
+            self.update()
+        super().leaveEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._gizmo_drag is not None:
+            h = self._gizmo_drag
+            amount = self._gizmo_amount(event.position()) if self.gizmo is not None else 0.0
+            self._gizmo_drag = None
+            self.gizmo_dragged.emit(h.kind, h.axis, amount, True)
+            self.update()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._press is not None \
                 and not self._moved and self.scene is not None:
             x, y = event.position().x(), event.position().y()
+            if self._on_reset(x, y):
+                self._press = None
+                self.reset_camera()
+                return
+            # Something painted over the render (a legend entry) first.
+            if self.overlay_click is not None and self.overlay_click(x, y):
+                self._press = None
+                return
             if self.placing:
                 point = self.surface_at(x, y)
                 if point is not None:
@@ -923,12 +1554,22 @@ class MeegView3D(QOpenGLWidget):
                          fonts.px(10))
 
     def surface_at(self, x: float, y: float) -> Optional[np.ndarray]:
-        """Where the pointer meets the first extra surface (the T1w's scalp),
-        else the head."""
+        """Where the pointer meets the T1w's skin (its volume, the true
+        face), else the first extra surface, else the head."""
         if self.scene is None:
             return None
         view, proj = self.matrices()
-        meshes = [m for m, _c in self.extra] + ([self.scene.head] if self.scene.head else [])
+        if self.volume is not None and self.volume_mode != "slices":
+            from ....viz.compute import coreg
+            from ....viz.meeg3d import ray
+
+            origin, direction = ray(view, proj, self.render_width(), self.height(), x, y)
+            to_tex = coreg.texture_matrix(self.volume, self.volume_to_scanner)
+            point = coreg.march(self.volume, to_tex, origin, direction, reach=2.0)
+            if point is not None:
+                return point
+        head = self.head_mesh if self.head_mesh is not None else self.scene.head
+        meshes = [m for m, _c in self.extra] + ([head] if head is not None else [])
         for mesh in meshes:
             point = pick_surface(mesh, view, proj, self.render_width(), self.height(), x, y)
             if point is not None:
@@ -941,8 +1582,7 @@ class MeegView3D(QOpenGLWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        self.camera = Camera()
-        self.update()
+        self.reset_camera()
 
 
 __all__ = ["MeegView3D", "SHOW", "mesh_normals", "outward"]

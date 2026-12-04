@@ -34,8 +34,8 @@ VOLUME_LOOK_KEYS = ("display", "render", "clips")
 #: The trace options a signal viewer keeps for the next recording.
 TRACE_KEYS = ("ch_type", "count", "scale", "width", "normalize", "page_scale", "remove_dc",
               "clip", "butterfly", "events", "event_source", "hp", "lp", "notch", "quality",
-              "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "qc_beside",
-              "sensors", "sensors_type", "sensors_value", "sensor_view")
+              "qc_metrics", "qc_types", "qc_order", "qc_hidden", "qc_scroll", "dock", "folded",
+              "dock_custom", "sensors", "sensors_type", "sensors_value", "sensor_view")
 #: The spectrum options kept for the next file (never its phase: that is
 #: the file's).
 SPECTRUM_KEYS = ("domain", "part", "lb_hz", "exclude_water", "metabolites",
@@ -92,8 +92,20 @@ def restore_traces(opening: Mapping[str, Any], remembered: Optional[Mapping[str,
             state[key] = remembered[key]
     if "sensor_view" in remembered:
         state["sensor_view"] = _sensor_view(remembered["sensor_view"])
+    if "dock" in remembered:
+        state["dock"] = _dock(remembered["dock"])
+    if remembered.get("dock_custom") is not None:
+        custom = _dock(remembered["dock_custom"], fallback=None)
+        state["dock_custom"] = custom
+    if not isinstance(state.get("folded"), list) or not all(
+            f in ("qc", "sensors") for f in state.get("folded") or []):
+        state["folded"] = []
     if not qc_on_open:
         state["quality"] = opening.get("quality", False)
+        # A QC measure on the sensor map needs QC: without it the map opens
+        # on the amplitude at the cursor, ready to use (it opened empty,
+        # saying to run QC: round 5).
+        state["sensors_value"] = opening.get("sensors_value", "signal")
     duration = float(getattr(src, "duration", 0.0) or 0.0)
     if duration > 0:
         state["width"] = min(float(state.get("width") or opening["width"]), max(0.1, duration))
@@ -119,6 +131,25 @@ def restore_traces(opening: Mapping[str, Any], remembered: Optional[Mapping[str,
         return TracesState.model_validate(state).model_dump()
     except ValueError:
         return dict(opening)
+
+
+_DEFAULT = object()
+
+
+def _dock(remembered, fallback=_DEFAULT):
+    """The remembered arrangement of the panels, normalised; the default
+    (or ``fallback``) when it cannot be read (never the rest of the
+    preferences with it)."""
+    from . import dock
+    from .scene import DockNode
+
+    try:
+        tree = DockNode.model_validate(remembered)
+    except ValueError:
+        if fallback is not _DEFAULT:
+            return fallback
+        tree = None
+    return dock.normalise(tree).model_dump()
 
 
 def _sensor_view(remembered) -> dict:

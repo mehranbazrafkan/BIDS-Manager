@@ -95,6 +95,7 @@ class SignalControls(QWidget):
                   "Which channel type is drawn. Types are never mixed on one scale: "
                   "magnetometers, gradiometers and EEG are in different units.")
         s.add_row("pick", None, pick_button, span=True)
+        s.add_row("regions", None, p._widget_regions(), span=True)
         # Hidden together for a one-channel recording (with the toolbar's
         # Displayed channels, added when the toolbar is built).
         p._multi_channel_widgets = [p.type_combo, pick_button, s._rows["type"][0]]
@@ -174,6 +175,13 @@ class SignalControls(QWidget):
         heading = QLabel("Parameters")
         heading.setObjectName("viewer-meta-section")
         s.add_row("params", None, heading, span=True)
+        # Whether they are kept was not said anywhere (round 5).
+        self.qc_kept = QLabel(
+            "Kept for every recording, and the next time BIDS Manager opens (the same as "
+            "Settings > Quality control). Each run is kept with the dataset: QC > Runs.")
+        self.qc_kept.setObjectName("sidecar-footer-summary")
+        self.qc_kept.setWordWrap(True)
+        s.add_row("qc.kept", None, self.qc_kept, span=True)
 
         def group_heading(title: str) -> None:
             # The parameters by purpose: a flat list of 27 read as one form.
@@ -211,7 +219,12 @@ class SignalControls(QWidget):
         self.qc_apply.setToolTip("Save the parameters (they are remembered) and run the "
                                  "check again.")
         self.qc_apply.clicked.connect(lambda: self.apply_qc_settings())
-        s.add_row("qc.apply", None, self.qc_apply, span=True)
+        self.qc_restore = QPushButton("Restore defaults")
+        self.qc_restore.setObjectName("tb-btn")
+        self.qc_restore.setToolTip("Every parameter back to its default (remembered), and "
+                                   "the check run again")
+        self.qc_restore.clicked.connect(lambda: s.restore_defaults())
+        s.add_row("qc.apply", None, _pills([self.qc_apply, self.qc_restore]), span=True)
         self.put_qc_settings(self.ctx.settings.meeg_qc)
         return s
 

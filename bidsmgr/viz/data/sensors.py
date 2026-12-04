@@ -216,6 +216,8 @@ def _plain(name: str) -> str:
 def _standard_eeg(sensors: list[Sensor], missing: list[int]) -> tuple[list[Sensor], bool]:
     """EEG electrodes without a position, placed from the standard 10-05
     montage by name (case-insensitive). Returns whether any was placed."""
+    import re
+
     import mne
 
     try:
@@ -230,8 +232,13 @@ def _standard_eeg(sensors: list[Sensor], missing: list[int]) -> tuple[list[Senso
     for i in missing:
         s = out[i]
         pos = by_name.get(_plain(s.name))
-        if pos is None and s.name.split():
-            pos = by_name.get(_plain(s.name.split()[-1]))
+        if pos is None:
+            # "EEG Cz", or a channel named with its reference ("Fp1-M2",
+            # "C3:A2"): the first word that is an electrode's name.
+            for word in re.split(r"[\s\-:/]+", s.name):
+                pos = by_name.get(_plain(word))
+                if pos is not None:
+                    break
         if pos is not None:
             out[i] = Sensor(s.name, s.kind, s.coil_type, pos, _unit(pos), s.group, s.bad, s.ex,
                             s.ey)
@@ -318,6 +325,14 @@ def layout_2d(info, kind: str, geometry: Optional[SensorGeometry] = None,
     return Layout2D(kind, names, _inside_head(xy), "projection", shape)
 
 
+#: The MNE layouts a map places sensors by: Neuromag and TRIUX
+#: (``Vectorview-mag``, ``Vectorview-grad``), drawn for a sensor map. Other
+#: systems' layouts (``CTF-275``, ``KIT-157``) are drawn for box plots, with
+#: rows squeezed together; their sensors are projected as MNE's own
+#: topomaps project them.
+SYSTEM_LAYOUTS = ("Vectorview",)
+
+
 def _system_layout(info, kind: str, names) -> Optional[tuple[np.ndarray, str]]:
     """MNE's own layout of this MEG system: box centres for ``names`` and
     the layout's name, or None (EEG, or a system MNE has no layout for)."""
@@ -325,20 +340,43 @@ def _system_layout(info, kind: str, names) -> Optional[tuple[np.ndarray, str]]:
 
     if kind not in ("mag", "grad"):
         return None
+    if kind == "grad":
+        # A gradiometer pair at its location's magnetometer (round 6, 9f):
+        # MNE's gradiometer layout spreads the pairs over a wider, flatter
+        # field, so the gradiometers alone drew another shape than the
+        # magnetometers or both types.
+        at_mag = _system_layout(info, "mag", [_location_mag(n) for n in names])
+        if at_mag is not None:
+            return at_mag[0], f"{at_mag[1]} (gradiometers at their location)"
     try:
         # Bad channels too: the map marks them, it does not hide them.
         layout = mne.channels.find_layout(info, ch_type=kind, exclude=[])
     except Exception:  # noqa: BLE001 - no layout for this system
         return None
-    if layout is None:
+    if layout is None or not str(layout.kind).startswith(SYSTEM_LAYOUTS):
         return None
     position = {n: p for n, p in zip(layout.names, layout.pos)}
-    norm = {n.replace(" ", ""): p for n, p in position.items()}
-    rows = [position.get(n, norm.get(n.replace(" ", ""))) for n in names]
+    norm = {_layout_name(n): p for n, p in position.items()}
+    rows = [position.get(n, norm.get(_layout_name(n))) for n in names]
     if not all(r is not None for r in rows):
         return None
     box = np.asarray(rows, dtype=float)
     return box[:, :2] + box[:, 2:4] / 2, f"MNE layout {layout.kind}"
+
+
+def _location_mag(name: str) -> str:
+    """The magnetometer of a Neuromag gradiometer's location (``MEG 0112``
+    and ``MEG0113`` are at ``MEG0111``)."""
+    plain = _layout_name(name)
+    return plain[:-1] + "1" if plain[-1:].isdigit() else plain
+
+
+def _layout_name(name: str) -> str:
+    """A channel name as MNE's layouts write it: no spaces (``MEG 0111``),
+    no CTF system suffix (``MLC11-4408`` is ``MLC11`` in CTF-275)."""
+    import re
+
+    return re.sub(r"-\d+$", "", name.replace(" ", ""))
 
 
 def _unit_radius(xy: np.ndarray) -> np.ndarray:
@@ -425,6 +463,104 @@ def head_distances(geometry: SensorGeometry, kind: str = "mag") -> Optional[Head
         mean_m=float(distances.mean()), below_helmet_top_m=below)
 
 
-__all__ = ["DEFAULT_HEAD_CENTRE", "KINDS", "MIN_HEAD_POINTS", "OUTLINES", "HeadDistances",
-           "Layout2D", "Sensor", "SensorGeometry", "head_centre", "head_distances",
-           "head_outline", "layout_2d", "sensor_geometry"]
+# ---------------------------------------------------------------------------
+# Brain regions
+# ---------------------------------------------------------------------------
+
+
+#: Coil types (``coil_type & 0xFFFF``) that are AXIAL gradiometers though
+#: MNE calls their channels ``mag``: 4D/BTi, CTF, KIT/Yokogawa, BabyMEG's
+#: inner layer, Artemis123, KRISS, Compumedics.
+AXIAL_COILS = frozenset({4002, 5001, 6001, 7001, 7501, 8101, 9001})
+#: How each sensor type is named when a sensor is hovered (round 6, 9c).
+SENSOR_WORDS = {"mag": "magnetometer", "grad": "planar gradiometer",
+                "eeg": "EEG electrode", "seeg": "sEEG contact", "ecog": "ECoG electrode",
+                "dbs": "DBS contact", "ref_meg": "reference sensor"}
+
+
+def sensor_words(info) -> dict[str, str]:
+    """Each channel's sensor named in words (``MEG0111``: "magnetometer";
+    ``MEG0112``: "planar gradiometer"; a CTF ``MLC11``: "axial
+    gradiometer"), from its coil type: MNE files a CTF, KIT or 4D axial
+    gradiometer under ``mag``."""
+    import mne
+
+    out: dict[str, str] = {}
+    for k, ch in enumerate(info["chs"]):
+        kind = mne.channel_type(info, k)
+        coil = int(ch.get("coil_type", 0)) & 0xFFFF
+        if kind == "mag" and coil in AXIAL_COILS:
+            out[ch["ch_name"]] = "axial gradiometer"
+        elif kind in SENSOR_WORDS:
+            out[ch["ch_name"]] = SENSOR_WORDS[kind]
+    return out
+
+
+#: A turn of the head in the helmet worth saying, in degrees.
+POSE_WORTH_DEG = 3.0
+
+
+def head_pose(info) -> Optional[dict]:
+    """How the head sat in the MEG helmet (``dev_head_t``), in degrees:
+    ``turn`` (positive: the nose to the participant's right of the
+    helmet's front), ``nod`` (positive: the chin down) and ``tilt``
+    (positive: the right ear down). None without a device-to-head transform
+    (EEG). Drawn "around the head", the sensors are where they were around
+    THIS head, so a head turned in the helmet shows the helmet turned the
+    other way (round 6, 9e: a TRIUX recording's head sat turned 8 degrees)."""
+    t = info.get("dev_head_t") if hasattr(info, "get") else None
+    if t is None:
+        return None
+    r = np.asarray(t["trans"], dtype=float)[:3, :3]
+    # The columns are the device's axes in the head frame (x right, y the
+    # nose, z up). The helmet's front turned to the head's left means the
+    # head turned to the right; its front pointing down, the chin up.
+    turn = float(np.degrees(np.arctan2(r[1, 0], r[0, 0])))
+    nod = float(np.degrees(np.arctan2(r[2, 1], r[2, 2])))
+    tilt = float(np.degrees(np.arcsin(np.clip(r[2, 0], -1.0, 1.0))))
+    return {"turn": turn, "nod": nod, "tilt": tilt}
+
+
+def pose_words(pose: Optional[dict], least: float = POSE_WORTH_DEG) -> str:
+    """The head's pose in the helmet as a clause ("turned 8 degrees to the
+    right and tilted back 4 degrees"), "" when it sat straight (every angle
+    under ``least`` degrees)."""
+    if not pose:
+        return ""
+    parts = []
+    turn, nod, tilt = pose["turn"], pose["nod"], pose["tilt"]
+    if abs(turn) >= least:
+        parts.append(f"turned {abs(turn):.0f}\N{DEGREE SIGN} to the "
+                     f"{'right' if turn > 0 else 'left'}")
+    if abs(nod) >= least:
+        parts.append(f"{'bent forward' if nod > 0 else 'tilted back'} {abs(nod):.0f}"
+                     "\N{DEGREE SIGN}")
+    if abs(tilt) >= least:
+        parts.append(f"leaning {abs(tilt):.0f}\N{DEGREE SIGN} to the "
+                     f"{'right' if tilt > 0 else 'left'}")
+    if not parts:
+        return ""
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def channel_regions(info, geometry: Optional[SensorGeometry] = None) -> dict:
+    """Each placed MEG or EEG channel's brain region, ``(side, lobe)``, as
+    the sensor map draws it (``compute.topomap.brain_regions``: Neuromag by
+    MNE's selections, CTF by its names, EEG by the 10-20 names, else by
+    where it is on the map)."""
+    from ..compute.topomap import brain_regions
+
+    geometry = geometry if geometry is not None else sensor_geometry(info)
+    names: list[str] = []
+    xy: list = []
+    for kind in geometry.kinds:
+        layout = layout_2d(info, kind, geometry, "inside")
+        names += list(layout.names)
+        xy += list(np.asarray(layout.xy, dtype=float))
+    return brain_regions(names, xy, info) if names else {}
+
+
+__all__ = ["AXIAL_COILS", "DEFAULT_HEAD_CENTRE", "KINDS", "MIN_HEAD_POINTS", "OUTLINES",
+           "POSE_WORTH_DEG", "SENSOR_WORDS", "HeadDistances", "Layout2D", "Sensor", "SensorGeometry",
+           "channel_regions", "head_centre", "head_distances", "head_outline", "head_pose",
+           "layout_2d", "pose_words", "sensor_geometry", "sensor_words"]

@@ -24,7 +24,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QFrame, QHBoxLayout,
-    QLabel, QMenu, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QLabel, QMenu, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ...dialog_chrome import run_modal
@@ -33,11 +33,11 @@ from ....viz.bids import BidsContext, bids_context
 from ....viz.compute import colormaps
 from ....viz.data.volume import VolumeSource, memory_budget_bytes, open_volume
 from ....viz.scene import (
-    Cursor, GraphState, LayoutState, MosaicBuild, Scene, SourceRef, VolumeDisplay,
+    PLANES, Cursor, GraphState, LayoutState, MosaicBuild, Scene, SourceRef, VolumeDisplay,
     VolumeLayer,
 )
 from ..context import ViewerContext
-from ..menus import popup_menu, submenu
+from ..menus import keep_open, popup_menu, submenu
 from ...widgets.splitter import Splitter
 
 log = logging.getLogger(__name__)
@@ -65,6 +65,11 @@ LAYOUT_NAMES = {"single": "One plane", "multi": "Multi-planar", "combo": "Planes
                 "3d": "3-D", "hero": "Large view", "mosaic": "Mosaic"}
 LAYOUT_ICONS = {"single": "layout_single", "multi": "layout_multi", "combo": "layout_combo",
                 "3d": "layout_3d", "hero": "layout_hero", "mosaic": "layout_mosaic"}
+
+#: The words of a panel's place in the Layout menu, and its tooltip's end.
+_EDGE_WORDS = {"bottom": "Below", "top": "Above", "left": "Left", "right": "Right"}
+_EDGE_TIPS = {"bottom": "below the views", "top": "above the views",
+              "left": "on the left of the views", "right": "on the right of the views"}
 
 
 #: The base layer's look a scene restores.
@@ -181,8 +186,6 @@ class VolumePresenter:
         self._mosaic_page = None
         self._render = None
         self._graph = None
-        #: The time course has the whole viewer (the views are hidden).
-        self._graph_maximized = False
         #: The time course's own window, while it is in one.
         self._graph_window = None
         #: Each series' run context (repetition time, events, physio), by
@@ -232,25 +235,23 @@ class VolumePresenter:
     # ------------------------------------------------------------------
 
     def _build_content(self) -> QWidget:
-        self.vsplit = Splitter(Qt.Orientation.Vertical)
-        self.vsplit.setHandleWidth(2)
-        self.vsplit.setChildrenCollapsible(False)
-        self.pages = QStackedWidget()
-        self.pages.setObjectName("nifti-canvas")
-        from .tiles import TiledPage
-
-        self.tiles = TiledPage(self)
-        self.pages.addWidget(self.tiles)
-        self.vsplit.addWidget(self.pages)
+        # Every view (each plane, the 3-D view, the mosaic), the time course
+        # and the quality panel are panels of ONE dock area, arranged as the
+        # user likes (round 5 of the sensor maps, request 10; views_dock).
         self.graph_host = QWidget()
-        lay = QVBoxLayout(self.graph_host)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.graph_host.setVisible(False)
-        self.vsplit.addWidget(self.graph_host)
-        self.vsplit.setStretchFactor(0, 3)
-        self.vsplit.setStretchFactor(1, 1)
-        self.vsplit.splitterMoved.connect(
-            lambda *_a: self.remember_sizes("volume.graph", self.vsplit))
+        QVBoxLayout(self.graph_host).setContentsMargins(0, 0, 0, 0)
+        self.quality_host = QWidget()
+        QVBoxLayout(self.quality_host).setContentsMargins(0, 0, 0, 0)
+        from .views_dock import ViewDock
+
+        self.views = ViewDock(self, self.graph_host, self.quality_host)
+        self.dock = self.views.area
+        self.dock.moved.connect(self._dock_moved)
+        self.dock.resized.connect(
+            lambda tree: self.ctx.run("layout.dock", layout=tree.model_dump()))
+        self.dock.folded_changed.connect(lambda folded: self.ctx.run("layout.dock",
+                                                                      folded=folded))
+        self.dock.on_change = self._dock_changed
         # The controls column beside images and graph. Built empty; the
         # inspector is created the first time it is opened.
         self.hsplit = _SideSplit(Qt.Orientation.Horizontal)
@@ -263,38 +264,11 @@ class VolumePresenter:
         # the tab is part of the images' side, so it is never dragged away.
         from ..panels.side_tab import SideTab
 
-        # The quality panel beside the views and the time course (a report
-        # is a tall list), or below them: two hosts, one panel.
-        self.qsplit = Splitter(Qt.Orientation.Horizontal)
-        self.qsplit.setHandleWidth(2)
-        self.qsplit.setChildrenCollapsible(False)
-        self.qsplit.addWidget(self.vsplit)
-        self.quality_right = QWidget()
-        QVBoxLayout(self.quality_right).setContentsMargins(0, 0, 0, 0)
-        self.quality_right.setVisible(False)
-        self.qsplit.addWidget(self.quality_right)
-        self.qsplit.setStretchFactor(0, 3)
-        self.qsplit.setStretchFactor(1, 1)
-        self.qsplit.splitterMoved.connect(
-            lambda *_a: self.remember_sizes("volume.quality", self.qsplit))
-        self.qouter = Splitter(Qt.Orientation.Vertical)
-        self.qouter.setHandleWidth(2)
-        self.qouter.setChildrenCollapsible(False)
-        self.qouter.addWidget(self.qsplit)
-        self.quality_below = QWidget()
-        QVBoxLayout(self.quality_below).setContentsMargins(0, 0, 0, 0)
-        self.quality_below.setVisible(False)
-        self.qouter.addWidget(self.quality_below)
-        self.qouter.setStretchFactor(0, 3)
-        self.qouter.setStretchFactor(1, 1)
-        self.qouter.splitterMoved.connect(
-            lambda *_a: self.remember_sizes("volume.quality_below", self.qouter))
-
         images = QWidget()
         row = QHBoxLayout(images)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
-        row.addWidget(self.qouter, 1)
+        row.addWidget(self.dock, 1)
         self.side_tab = SideTab("Advanced controls", "controls")
         self.side_tab.clicked.connect(lambda: self.set_inspector(not self.inspector_open()))
         # Into the row BEFORE it is made visible: shown with no parent it is
@@ -327,15 +301,13 @@ class VolumePresenter:
         self._inspector = None
         return self.hsplit
 
-    def _page(self, mode: str) -> QWidget:
-        """The page a mode shows: the tiled page, or the mosaic."""
-        if mode != "mosaic":
-            return self.tiles
+    def _ensure_mosaic(self) -> QWidget:
+        """The mosaic page, made the first time a mosaic is shown."""
         if self._mosaic_page is None:
             from ..canvases.mosaic import MosaicPage
 
             self._mosaic_page = MosaicPage(self.ctx)
-            self.pages.addWidget(self._mosaic_page)
+            self.views.set_mosaic(self._mosaic_page)
         return self._mosaic_page
 
     def _ensure_render(self):
@@ -344,7 +316,7 @@ class VolumePresenter:
         from ..canvases.render import RenderCanvas
 
         self._render = RenderCanvas(self.ctx)
-        self.tiles.set_render(self._render)
+        self.views.set_render(self._render)
         return self._render
 
     def _ensure_graph(self):
@@ -358,6 +330,10 @@ class VolumePresenter:
             # Icons in the graph's corner: the tooltip names each, with its key.
             self._graph.add_panel_buttons(
                 [am.button(a) for a in ("graph.beside", "graph.maximize", "graph.detach")])
+            # Its grip before the series' name (which drags too) and fold;
+            # its maximise is the action above.
+            self.dock.decorate("graph", self._graph.header, self._graph.series_label,
+                               buttons=("fold",), before=self._graph.more_button)
             self._graph_context_source = None
             self._sync_graph_context()
         return self._graph
@@ -375,16 +351,26 @@ class VolumePresenter:
         self._graph.set_context(self._contexts.get(source) if source else None)
 
     def _grow_graph(self, pixels: int) -> None:
-        """Give the graph pane ``pixels`` if it has less, never more than
+        """Give the time course ``pixels`` if it has less, never more than
         three fifths of the viewer (the images stay the point)."""
-        sizes = self.vsplit.sizes()
-        if len(sizes) < 2 or not self.graph_host.isVisible():
+        if not self.dock.is_shown("graph") or self.dock.maximised:
             return
-        total = sum(sizes)
+        rect = self.dock._rects.get("graph")
+        across = self.panel_side("graph") in ("left", "right")
+        total = self.dock.width() if across else self.dock.height()
+        have = (rect.width() if across else rect.height()) if rect is not None else 0
         want = min(int(pixels), int(total * 0.6))
-        if sizes[-1] >= want:
+        if have >= want or total <= 0:
             return
-        self.vsplit.setSizes([total - want] + [0] * (len(sizes) - 2) + [want])
+        if self.ctx.scene.layout.dock is None:
+            from .. import fonts
+            from ..dock_area import HANDLE_PX
+
+            # The graph's length is its share of the room left by the handle
+            # between it and the views (and a pixel for rounding).
+            room = max(1, total - fonts.px(HANDLE_PX))
+            self.views.graph_share = min(0.6, max(self.views.graph_share, (want + 1) / room))
+            self.views.apply()
 
     # ------------------------------------------------------------------
     # Mode switching
@@ -428,15 +414,9 @@ class VolumePresenter:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Could not open the 3-D view: %s", exc)
                 scene.mode = mode = "multi"
-        page = self._page(mode)
-        if page is self.tiles:
-            self.tiles.apply()
-        self.pages.setCurrentWidget(page)
-        # The graph below or beside the views.
-        want = (Qt.Orientation.Horizontal if scene.layout.graph == "right"
-                else Qt.Orientation.Vertical)
-        if self.vsplit.orientation() != want:
-            self.vsplit.setOrientation(want)
+        if mode == "mosaic":
+            self._ensure_mosaic()
+        self.views.apply()
         if self._render is not None and self._render.isVisible():
             self._render.refresh_volume()
 
@@ -448,26 +428,26 @@ class VolumePresenter:
         if show:
             self._ensure_graph()
             if self._graph_window is not None:
-                self.graph_host.setVisible(False)
                 if self._graph_window.isHidden():
                     self._graph_window.show()
-            elif not self.graph_host.isVisible():
-                self.graph_host.setVisible(True)
-                self.restore_sizes("volume.graph", self.vsplit, [0.7, 0.3])
-        else:
-            if self._graph_window is not None:
-                self.set_graph_detached(False, apply=False)
-            self.graph_host.setVisible(False)
-        # Maximised: the views give the panel all the room (never with the
-        # panel in its own window, which would leave the viewer empty).
-        hide_views = bool(show and self._graph_maximized and self._graph_window is None)
-        if self.pages.isHidden() != hide_views:
-            self.pages.setVisible(not hide_views)
+        elif self._graph_window is not None:
+            self.set_graph_detached(False, apply=False)
+        was = self.dock.is_shown("graph")
+        self.dock.set_shown("graph", show and self._graph_window is None)
+        if was != self.dock.is_shown("graph") and self.ctx.scene.layout.dock is None:
+            # An arrangement made for the window is made for what it shows.
+            self.views.apply()
+
+    @property
+    def _graph_maximized(self) -> bool:
+        """The time course has the whole viewer."""
+        return self.dock.maximised == "graph"
 
     def set_graph_maximized(self, on: bool) -> None:
         """The time course alone in the viewer, or beside the views again."""
-        self._graph_maximized = bool(on)
-        self.apply_graph()
+        if on and not self.dock.is_shown("graph"):
+            return
+        self.dock.set_maximised("graph" if on else "")
         self.viewer.refresh_actions()
 
     def set_graph_detached(self, on: bool, *, apply: bool = True) -> None:
@@ -483,7 +463,8 @@ class VolumePresenter:
             win.resize(max(size.width(), 640), max(size.height(), 320))
             win.closed.connect(lambda: self.set_graph_detached(False))
             self._graph_window = win
-            self._graph_maximized = False
+            if self._graph_maximized:
+                self.dock.set_maximised("")
         elif not on and self._graph_window is not None:
             win, self._graph_window = self._graph_window, None
             if self._graph is not None:
@@ -514,34 +495,201 @@ class VolumePresenter:
         }.get(name, lambda: None)()
 
     def _widget_layout(self) -> QWidget:
-        """What is shown, in ONE menu: a single plane (axial, coronal,
-        sagittal) or a layout of several views. The button names what is on
-        screen, with its icon; the keys (A, C, S, M, P, D) still switch."""
-        from ... import icons
-
+        """What is shown and how it is arranged, in ONE menu in the toolbar,
+        by levels (round 6 of the sensor maps, request 3): what the viewer
+        shows, ticked (a plane, the three planes, the planes with the 3-D,
+        the 3-D, one large view, a mosaic); under the one ticked, how its
+        views are arranged, each arrangement drawn as a diagram; where the
+        time course and the quality panel go; the user's own arrangement,
+        kept; a legend of the diagrams' colours. Any panel can also be
+        dragged by the grip before its name."""
         btn = QPushButton("Layout")
         btn.setObjectName("tb-btn-toggle")
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setIconSize(QSize(16, 16))
-        btn.setToolTip("What the viewer shows: one plane, the three planes, the planes "
-                       "with the 3-D, the 3-D alone, one large view, or a mosaic of "
-                       "slices. More in Controls > Layout and Mosaic.")
+        btn.setToolTip("What the viewer shows (one plane, the three planes, the planes with "
+                       "the 3-D, the 3-D alone, one large view, a mosaic) and how it is "
+                       "arranged. Drag any view, the time course or the quality panel by the "
+                       "grip before its name to put it anywhere.")
         menu = popup_menu(btn)
         menu.setToolTipsVisible(True)
-        for action_id in PLANE_ACTIONS:
-            menu.addAction(self.viewer.action(action_id))
-        menu.addSeparator()
-        for action_id in LAYOUT_ACTIONS:
-            menu.addAction(self.viewer.action(action_id))
-        menu.addSeparator()
-        options = menu.addAction("Layout and mosaic options...")
-        options.setIcon(icons.icon("controls"))
-        options.setToolTip("The arrangement, the planes shown, the large view, the "
-                           "mosaic: in the advanced controls")
-        options.triggered.connect(lambda: self.open_section("layout"))
+        menu.setProperty("marks-current", True)
+        menu.aboutToShow.connect(lambda m=menu: self._fill_layout_menu(m))
+        keep_open(menu, after=lambda m=menu: self._fill_layout_menu(m))
+        self._fill_layout_menu(menu)
         btn.setMenu(menu)
         self.layout_button = btn
+        self._layout_menu = menu
         return btn
+
+    def _layout_colours(self) -> dict:
+        """The panels in a layout diagram: the views in the dim ink, the time
+        course and the quality panel in two plot colours."""
+        theme = self.ctx.theme
+        return {"graph": theme.series(1), "quality": theme.series(3)}
+
+    #: The action of the view each mode shows (a plane's for one plane).
+    MODE_ACTIONS = {"multi": "view.multi", "combo": "view.combo", "3d": "view.3d",
+                    "hero": "view.hero", "mosaic": "view.mosaic"}
+    #: The labels of the menu's rows, lined up.
+    LAYOUT_ROW_LABELS = ("Arrange", "Planes", "Large view", "It shows", "Time course",
+                         "Quality")
+
+    def _fill_layout_menu(self, menu: QMenu) -> None:
+        """The Layout menu, rebuilt from the scene each time it opens and
+        after each choice."""
+        from ....viz import dock as dk
+        from ...combo_popup import menu_section
+        from .. import layout_menu as lm
+
+        menu.clear()
+        # The ticks read the scene as it is now (a choice just made in this
+        # menu is in the scene before the viewer has been told).
+        self.viewer.refresh_actions()
+        scene = self.ctx.scene
+        lay = scene.layout
+        theme = self.ctx.theme
+        colours = self._layout_colours()
+        tiles, hero = self.views.shown_views() if self.source is not None else (["axial"], "")
+        panels = [k for k in ("graph", "quality") if self.dock.is_shown(k)]
+        shown = set(tiles) | set(panels)
+        own = lay.dock is not None
+        label_px = lm.label_width(self.LAYOUT_ROW_LABELS)
+
+        def refill() -> None:
+            if not sip.isdeleted(menu) and menu.isVisible():
+                self._fill_layout_menu(menu)
+
+        def tree(**kw) -> dk.DockNode:
+            arrangement = kw.get("arrangement", lay.arrangement)
+            if arrangement == "auto":
+                arrangement = self.views.adaptive(tiles)
+            return dk.volume_tree(tiles, hero=bool(hero), hero_fraction=lay.hero_fraction,
+                                  hero_side=kw.get("hero_side", lay.hero_side),
+                                  arrangement=arrangement,
+                                  graph=kw.get("graph", lay.graph),
+                                  quality=kw.get("quality", lay.quality))
+
+        def row(label, choices) -> None:
+            lm.diagram_row(menu, label, choices, theme, spec=dk.VOLUME, colours=colours,
+                           shown=shown, label_px=label_px, after=refill)
+
+        def pills(label, choices, exclusive=True) -> None:
+            lm.pill_row(menu, label, choices, exclusive=exclusive, label_px=label_px,
+                        after=refill)
+
+        current = self.MODE_ACTIONS.get(scene.mode, f"view.{scene.plane}")
+        menu_section(menu, "View")
+        for action_id in PLANE_ACTIONS + LAYOUT_ACTIONS:
+            act = self.viewer.action(action_id)
+            act.setProperty("keep_open", True)
+            menu.addAction(act)
+            if action_id != current:
+                continue
+            several = len(tiles) > 1
+            if scene.mode in ("multi", "combo") and several:
+                row("Arrange", [
+                    lm.Choice("auto", "Adaptive", tree(arrangement="auto"),
+                              not own and lay.arrangement == "auto",
+                              tip="Whichever of a row, a column or a grid makes the images "
+                                  "largest for the viewer's shape, made again when it "
+                                  "changes",
+                              run=lambda: self.ctx.run("layout.set", arrangement="auto")),
+                    *[lm.Choice(key, text, tree(arrangement=key),
+                                not own and lay.arrangement == key, tip=tip,
+                                run=lambda k=key: self.ctx.run("layout.set", arrangement=k))
+                      for key, text, tip in (
+                          ("row", "Row", "The views side by side"),
+                          ("column", "Column", "The views above each other"),
+                          ("grid", "Grid", "The views in rows and columns"))]])
+            if scene.mode in ("multi", "combo"):
+                pills("Planes", [
+                    lm.Choice(plane, plane.capitalize(), checked=plane in lay.planes,
+                              tip=f"Show the {plane} plane (at least one plane stays)",
+                              run=lambda p=plane: self._toggle_plane(p))
+                    for plane in ("sagittal", "coronal", "axial")], exclusive=False)
+            if scene.mode == "hero" and several:
+                row("Large view", [
+                    lm.Choice(side, side.capitalize(), tree(hero_side=side),
+                              not own and lay.hero_side == side,
+                              tip=f"The large view on the {side}, the others beside it",
+                              run=lambda k=side: self.ctx.run("layout.set", hero_side=k))
+                    for side in ("left", "right", "top", "bottom")])
+            if scene.mode == "hero":
+                pills("It shows", [
+                    lm.Choice(key, text, checked=lay.hero == key,
+                              enabled=key != "render" or self.render_allowed(),
+                              tip=tip,
+                              run=lambda k=key: self.ctx.run("layout.set", hero=k))
+                    for key, text, tip in (
+                        ("", "Chosen plane", "The plane chosen with A, C or S"),
+                        ("sagittal", "Sagittal", "The sagittal plane, large"),
+                        ("coronal", "Coronal", "The coronal plane, large"),
+                        ("axial", "Axial", "The axial plane, large"),
+                        ("render", "3-D", "The 3-D rendering, large"))])
+        if panels:
+            menu_section(menu, "Panels")
+            for panel, label, order in (
+                    ("graph", "Time course", ("bottom", "top", "left", "right")),
+                    ("quality", "Quality", ("right", "left", "bottom", "top"))):
+                if panel not in panels:
+                    continue
+                noun = "time course" if panel == "graph" else "quality panel"
+                chosen = lay.graph if panel == "graph" else lay.quality
+                row(label, [
+                    lm.Choice(side, _EDGE_WORDS[side], tree(**{panel: side}),
+                              not own and chosen == side,
+                              tip=f"The {noun} {_EDGE_TIPS[side]}",
+                              run=lambda k=side, key=panel: self.ctx.run(
+                                  "layout.set", **{key: k}))
+                    for side in order])
+        yours = lay.dock if own else lay.custom
+        menu_section(menu, "Your arrangement")
+        if yours is not None:
+            lm.diagram_row(menu, "", [lm.Choice(
+                "own", "As you dragged", yours, own,
+                tip="The panels where you dragged them (kept for this kind of image); a "
+                    "choice above gives an arrangement made for the window",
+                run=lambda: self.ctx.run("layout.dock", own=True))],
+                theme, spec=dk.VOLUME, colours=colours, shown=shown, indent=0, after=refill)
+            forget = menu.addAction("Forget your arrangement",
+                                    lambda: self.ctx.run("layout.dock", forget=True))
+            forget.setProperty("keep_open", True)
+            forget.setToolTip("Drop the arrangement you made by dragging; drag a panel to "
+                              "make another")
+        else:
+            hint = menu.addAction("Drag a panel by the grip before its name")
+            hint.setEnabled(False)
+        if lay.folded:
+            menu_section(menu, "Folded")
+            for key in lay.folded:
+                menu.addAction(f"Open {dk.VOLUME_TITLES.get(key, key)}",
+                               lambda k=key: self.dock.set_folded(k, False))
+        menu.addSeparator()
+        legend = [("Views", theme.dim)]
+        legend += [(dk.VOLUME_TITLES[k], colours[k]) for k in ("graph", "quality")
+                   if k in panels]
+        lm.legend_row(menu, legend)
+        options = menu.addAction("Mosaic options...")
+        options.setIcon(self._icon("controls"))
+        options.setToolTip("The plane, the grid of slices and their range: in the advanced "
+                           "controls")
+        options.triggered.connect(lambda: self.open_section("mosaic"))
+
+    def _icon(self, name: str):
+        from ... import icons
+
+        return icons.icon(name)
+
+    def _toggle_plane(self, plane: str) -> None:
+        planes = list(self.ctx.scene.layout.planes)
+        if plane in planes:
+            if len(planes) == 1:
+                return                      # never none
+            planes.remove(plane)
+        else:
+            planes = [p for p in ("sagittal", "coronal", "axial") if p in planes + [plane]]
+        self.ctx.run("layout.set", planes=planes)
 
     def save_mosaic_figure(self, path: Optional[Path] = None, *, scale: Optional[float] = None,
                            transparent: Optional[bool] = None) -> Optional[Path]:
@@ -824,6 +972,9 @@ class VolumePresenter:
         if not name:
             return
         state = presets.snapshot(self.ctx.scene, has_series=self._has_series())
+        # The QC parameters too (round 6, 9g): the view's QC plots and maps
+        # read back as they were made.
+        state["qc"] = self._qc_state()
         self.ctx.settings_hub.update(lambda s: s.view_presets.__setitem__(name, state))
         self.viewer.status_message.emit(f"Saved the view {name!r}")
 
@@ -834,10 +985,59 @@ class VolumePresenter:
         state = self.ctx.settings.view_presets.get(name)
         if state is None:
             return False
+        state = dict(state)
+        qc = state.pop("qc", None)
+        self._apply_qc_config(qc)
         self.viewer.apply_state(presets.applicable(state, self.ctx.scene,
                                                    has_series=self._has_series()))
         self.ctx.qstore.flush()
+        self._apply_quality_state(qc)
         return True
+
+    def _qc_state(self) -> dict:
+        """The QC of the view on screen, as a preset or a scene keeps it:
+        the methods and thresholds (Settings > Quality control), whether the
+        quality panel is open, which of its maps are shown, the noise."""
+        from ....viz.settings import qc_config
+
+        return {"config": qc_config(self.ctx.settings).model_dump(mode="json"),
+                "panel": bool(self._quality_open),
+                "maps": sorted(self._shown_evidence()),
+                "noise": self._noise_look is not None}
+
+    def _apply_qc_config(self, qc) -> None:
+        """A preset's or scene's QC parameters made the checks' (only when
+        they differ: a change computes nothing by itself)."""
+        if not isinstance(qc, dict) or not isinstance(qc.get("config"), dict):
+            return
+        from ....qc.config import QcConfig
+        from ....viz.settings import qc_config
+
+        try:
+            wanted = QcConfig.model_validate(qc["config"])
+        except ValueError:
+            return
+        if wanted == qc_config(self.ctx.settings):
+            return
+
+        def put(st) -> None:
+            st.qc_methods, st.qc_bold = wanted.methods, wanted.bold
+            st.qc_anat, st.qc_dwi = wanted.anat, wanted.dwi
+
+        self.ctx.settings_hub.update(put)
+
+    def _apply_quality_state(self, qc) -> None:
+        """The quality panel as a preset or scene had it: opened on its check
+        (read back when kept), its maps shown again when the result is in."""
+        if not isinstance(qc, dict) or not qc.get("panel"):
+            return
+        from ....qc import live
+
+        if self.source is None or live.kind_of(self.source) is None:
+            return
+        self._pending_evidence = [str(k) for k in qc.get("maps") or []]
+        self._pending_noise = bool(qc.get("noise"))
+        self.check_quality()
 
     def delete_view(self, name: str) -> None:
         if name in self.ctx.settings.view_presets:
@@ -862,6 +1062,7 @@ class VolumePresenter:
         if not name or root is None or self.source is None or self.viewer.read_only:
             return None
         data = scenes.snapshot(self.ctx.scene, self.ctx.store.sources, root, name)
+        data["qc"] = self._qc_state()
         path = scenes.save(root, data)
         self.viewer.status_message.emit(
             f"Saved the scene {name!r} in the dataset ({scenes.SCENES.as_posix()})")
@@ -896,6 +1097,7 @@ class VolumePresenter:
         root = Path(data.get("_root") or ".")
         view = dict(data.get("view") or {})
         cursor = (view.pop("cursor", None) or {}).get("world")
+        self._apply_qc_config(data.get("qc"))
         self.viewer.apply_state(presets.applicable(view, self.ctx.scene,
                                                    has_series=self._has_series()))
         base = data.get("base_display")
@@ -922,6 +1124,7 @@ class VolumePresenter:
             else:
                 gone.append(item["path"])
         self.ctx.qstore.flush()
+        self._apply_quality_state(data.get("qc"))
         message = f"Opened the scene {data.get('name', '')!r}"
         if gone:
             message += (f"; its overlay{'s are' if len(gone) > 1 else ' is'} gone: "
@@ -1062,7 +1265,7 @@ class VolumePresenter:
             "display.crosshair": scene.display.crosshair,
             "space": scene.display.space,
             "graph": scene.graph_visible,
-            "graph.beside": scene.layout.graph == "right",
+            "graph.beside": self.panel_side("graph") in ("left", "right"),
             "graph.maximized": bool(self._graph_maximized and scene.graph_visible),
             "graph.detached": self._graph_window is not None,
             "clip.active": bool(clip and clip.active),
@@ -1076,7 +1279,7 @@ class VolumePresenter:
             "qc.checkable": bool(has and src.fully_loaded and self._quality_kind() is not None),
             "qc.noise": bool(self._noise_look is not None),
             "qc.panel": bool(self._quality_open),
-            "qc.below": scene.layout.quality == "bottom",
+            "qc.below": self.panel_side("quality") in ("bottom", "top"),
             "qc.maximized": bool(self._quality_max and self._quality_window is None),
             "qc.detached": self._quality_window is not None,
             "volume.deface": bool(has and not src.is_4d and not src.is_rgb
@@ -1609,8 +1812,8 @@ class VolumePresenter:
             self._ask_view_name()
             return True
         if name == "graph_beside":
-            self.ctx.run("layout.set",
-                         graph="bottom" if self.ctx.scene.layout.graph == "right" else "right")
+            self.arrange_panel("graph", "bottom" if self.panel_side("graph") in (
+                "left", "right") else "right")
             return True
         if name == "graph_maximize":
             self.set_graph_maximized(not self._graph_maximized)
@@ -1635,8 +1838,8 @@ class VolumePresenter:
                 self.check_quality()
             return True
         if name == "quality_below":
-            self.ctx.run("layout.set", quality="right"
-                         if self.ctx.scene.layout.quality == "bottom" else "bottom")
+            self.arrange_panel("quality", "right" if self.panel_side("quality") in (
+                "bottom", "top") else "bottom")
             return True
         if name == "quality_maximize":
             self.set_quality_maximized(not self._quality_max)
@@ -1750,7 +1953,8 @@ class VolumePresenter:
         tag = self._overlay_job({**look, "origin": f"qc:{which}"})
         self.viewer.loading_changed.emit(True, f"Computing the {TITLES[which].lower()}")
         self.ctx.jobs.start(tag, self._generation, quality_overlay, src, which,
-                            config=self.qc_config())
+                            config=self.qc_config(),
+                            cache_root=self.ctx.cache_root(self.scene_root()))
         return True
 
     # ------------------------------------------------------------------
@@ -1759,12 +1963,15 @@ class VolumePresenter:
 
     #: The base layer's look before "Show the noise" (None: not shown).
     _noise_look: Optional[dict] = None
+    #: The check's maps and the noise a preset or scene shows, once its
+    #: result is in (round 6, 9g).
+    _pending_evidence: list = []
+    _pending_noise: bool = False
     #: Check quality was asked for while the image was still opening.
     _pending_quality: bool = False
 
     _quality_panel = None
     _quality_open = False
-    _quality_max = False
     _quality_window = None
     _quality_result = None
     #: Map key -> the layer that shows it (one each, shown and hidden).
@@ -1788,58 +1995,49 @@ class VolumePresenter:
             panel.plots.connect(self._quality_plots)
             panel.save.connect(lambda: self.save_quality(self._quality_result))
             panel.close_requested.connect(lambda: self.set_quality_open(False))
+            # Its grip before its title (which drags too) and fold; its
+            # maximise is the action above.
+            title = next((w for w in panel.header.findChildren(QLabel)
+                          if w.objectName() == "viz-track-title"), None)
+            if title is not None:
+                self.dock.decorate("quality", panel.header, title, buttons=("fold",),
+                                   before=panel.more_button)
+            self.quality_host.layout().addWidget(panel)
             self._quality_panel = panel
         return self._quality_panel
+
+    @property
+    def _quality_max(self) -> bool:
+        """The quality panel has the whole viewer."""
+        return self.dock.maximised == "quality"
 
     def set_quality_open(self, on: bool) -> None:
         self._quality_open = bool(on)
         if not on:
             if self._quality_window is not None:
                 self.set_quality_detached(False, apply=False)
-            self._quality_max = False
+            if self._quality_max:
+                self.dock.set_maximised("")
         self.apply_quality()
         self.viewer.refresh_actions()
 
     def apply_quality(self) -> None:
-        """The panel where the layout puts it, or nowhere."""
+        """The panel where the arrangement puts it, or nowhere."""
         panel = self._quality_panel
-        right, below = self.quality_right, self.quality_below
-        if not self._quality_open or panel is None:
-            right.setVisible(False)
-            below.setVisible(False)
-            self.vsplit.setVisible(True)
-            self.qsplit.setVisible(True)
-            return
-        if self._quality_window is not None:
-            right.setVisible(False)
-            below.setVisible(False)
-            self.vsplit.setVisible(True)
-            self.qsplit.setVisible(True)
-            return
-        on_below = self.ctx.scene.layout.quality == "bottom"
-        host, other = (below, right) if on_below else (right, below)
-        if panel.parentWidget() is not host:
-            host.layout().addWidget(panel)
-        panel.setVisible(True)
-        first = host.isHidden()
-        other.setVisible(False)
-        host.setVisible(True)
-        if first:
-            if on_below:
-                self.restore_sizes("volume.quality_below", self.qouter, [0.62, 0.38])
-            else:
-                self.restore_sizes("volume.quality", self.qsplit, [0.68, 0.32])
-        # Maximised: the panel alone, the views and time course out of the way.
-        if on_below:
-            self.qsplit.setVisible(not self._quality_max)
-            self.vsplit.setVisible(True)
-        else:
-            self.vsplit.setVisible(not self._quality_max)
-            self.qsplit.setVisible(True)
+        show = bool(self._quality_open and panel is not None and self._quality_window is None)
+        if show and panel.parentWidget() is not self.quality_host:
+            self.quality_host.layout().addWidget(panel)
+        if show:
+            panel.setVisible(True)
+        was = self.dock.is_shown("quality")
+        self.dock.set_shown("quality", show)
+        if was != show and self.ctx.scene.layout.dock is None:
+            self.views.apply()
 
     def set_quality_maximized(self, on: bool) -> None:
-        self._quality_max = bool(on)
-        self.apply_quality()
+        if on and not self.dock.is_shown("quality"):
+            return
+        self.dock.set_maximised("quality" if on else "")
         self.viewer.refresh_actions()
 
     def set_quality_detached(self, on: bool, *, apply: bool = True) -> None:
@@ -1854,17 +2052,57 @@ class VolumePresenter:
             win.resize(max(panel.width(), 520), max(panel.height(), 640))
             win.closed.connect(lambda: self.set_quality_detached(False))
             self._quality_window = win
-            self._quality_max = False
+            if self._quality_max:
+                self.dock.set_maximised("")
         elif not on and self._quality_window is not None:
             win, self._quality_window = self._quality_window, None
             win.closed.disconnect()
             if self._quality_panel is not None:
-                self.quality_right.layout().addWidget(self._quality_panel)
+                self.quality_host.layout().addWidget(self._quality_panel)
             win.close()
             win.deleteLater()
         if apply:
             self.apply_quality()
         self.viewer.refresh_actions()
+
+    # -- the arrangement (round 5, request 10) --------------------------------------
+
+    def _dock_moved(self, panel: str, target: str, side: str) -> None:
+        """A panel dropped: the arrangement on screen with it moved becomes
+        the user's own (one undoable step, remembered for this kind)."""
+        from ....viz import dock as dk
+
+        tree = dk.insert(self.views.tree(), panel, target, side, spec=dk.VOLUME)
+        self.ctx.run("layout.dock", layout=tree.model_dump())
+
+    def _dock_changed(self) -> None:
+        """A panel maximised or given back by its own icon: the actions say so."""
+        self.viewer.refresh_actions()
+
+    def arrange_panel(self, panel: str, side: str) -> None:
+        """``panel`` along the viewer's ``side`` edge: in an arrangement made
+        for the window, its choice; in the user's own, moved there."""
+        from ....viz import dock as dk
+
+        lay = self.ctx.scene.layout
+        if lay.dock is None and panel in ("graph", "quality"):
+            key = "graph" if panel == "graph" else "quality"
+            self.ctx.run("layout.set", **{key: side})
+            return
+        tree = dk.insert(self.views.tree(), panel, "", side, spec=dk.VOLUME)
+        self.ctx.run("layout.dock", layout=tree.model_dump())
+
+    def panel_side(self, panel: str) -> str:
+        """The edge of the views ``panel`` runs along (``bottom``, ``top``,
+        ``left``, ``right``): in an arrangement made for the window, its
+        choice; in the user's own, where it is ("" when along none)."""
+        from ....viz import dock as dk
+
+        lay = self.ctx.scene.layout
+        if lay.dock is None:
+            return lay.graph if panel == "graph" else lay.quality
+        shown = [k for k in dk.VOLUME_PANELS if self.dock.is_shown(k)]
+        return dk.edge_of(lay.dock, panel, dk.VOLUME, shown=shown)
 
     def qc_config(self):
         """The methods and thresholds of Settings > Quality control."""
@@ -1901,15 +2139,22 @@ class VolumePresenter:
             return False
         if again:
             live.forget(src)
+            # "Check again" checks again: the kept result goes too.
+            from ....viz import qc_cache
+
+            qc_cache.drop(self.ctx.cache_root(self.scene_root()), src.path, live.KEPT)
         got = live.cached(src, self.qc_config())
         if got is not None:
             self._quality_result = got
             self.show_quality(got)
             return True
-        panel.set_busy(f"Checking the quality of {src.path.name}")
+        root = self.ctx.cache_root(self.scene_root())
+        kept = live.has_kept(root, src.path, self.qc_config())
+        panel.set_busy(f"Reading the kept quality check of {src.path.name}" if kept
+                       else f"Checking the quality of {src.path.name}")
         sidecar = dict(self.bids.sidecar) if self.bids is not None else {}
         self.ctx.jobs.start("quality", self._generation, live.result_for, src, sidecar,
-                            config=self.qc_config())
+                            config=self.qc_config(), root=root)
         return True
 
     def _follow_quality(self) -> None:
@@ -1927,7 +2172,10 @@ class VolumePresenter:
                 "PDw, T2starw) and diffusion images."))
             return
         got = live.cached(src, self.qc_config())
-        if got is not None or self.ctx.settings.qc.on_open:
+        kept = got is None and live.has_kept(self.ctx.cache_root(self.scene_root()),
+                                             src.path, self.qc_config())
+        if got is not None or kept or self.ctx.settings.qc.on_open:
+            # A kept check is read back at once (round 6, request 7).
             self.check_quality()
         else:
             panel.set_empty(src.path.name)
@@ -1948,6 +2196,15 @@ class VolumePresenter:
         except Exception:  # noqa: BLE001 - the comparison is a bonus
             log.debug("could not read the dataset's quality results", exc_info=True)
             context = {}
+        # The maps a preset or scene had shown, once its result is in.
+        pending, self._pending_evidence = self._pending_evidence, []
+        for key in pending:
+            if key in result.maps or key.split(":", 1)[0] in result.maps:
+                self.toggle_evidence(key, True)
+        if self._pending_noise:
+            self._pending_noise = False
+            if self._noise_look is None:
+                self.set_noise(True)
         panel.set_result(result, src.path.name, context=context,
                          shown=self._shown_evidence(), noise_on=self._noise_look is not None,
                          plots_on=bool(self.ctx.scene.graph_visible and self.ctx.scene.graph.qc),
@@ -2227,12 +2484,30 @@ class VolumePresenter:
         return self._render
 
     def figure_widget(self) -> QWidget:
-        """What a screenshot shows: the views (and the graph, when it is
-        open), never a panel or an editor. The mosaic's figure is its canvas."""
-        page = self.pages.currentWidget()
+        """What a screenshot shows: the views and the time course as they
+        are arranged (the quality panel left out). The mosaic's figure is
+        its canvas."""
+        page = self._mosaic_page
         if self.ctx.scene.mode == "mosaic" and page is not None and hasattr(page, "canvas"):
             return page.canvas
-        return self.vsplit
+        return self.dock
+
+    def figure_crop(self):
+        """The part of :meth:`figure_widget` a screenshot keeps: every shown
+        view and the time course, never the quality panel (None: all)."""
+        from PyQt6.QtCore import QRect
+
+        if self.ctx.scene.mode == "mosaic" or not self.dock.is_shown("quality") \
+                or self._quality_max:
+            return None
+        rects = [r for k, r in self.dock._rects.items()
+                 if k != "quality" and self.dock.is_shown(k)]
+        if not rects:
+            return None
+        box = QRect(rects[0])
+        for r in rects[1:]:
+            box = box.united(r)
+        return box
 
     # -- the side column ----------------------------------------------------
 
@@ -2337,18 +2612,15 @@ class VolumePresenter:
             return [self._render] if self._render is not None and self._render.isVisible() else []
         if kind == "graph":
             return [self._graph] if self._graph is not None and self._graph.isVisible() else []
-        page = self.pages.currentWidget()
-        if page is None:
-            return []
         if kind == "mosaic":
             from ..canvases.mosaic import MosaicCanvas
 
-            return [w for w in page.findChildren(MosaicCanvas) if w.isVisible()]
-        if page is self.tiles:
-            return [w for t in self.tiles.tiles
-                    if t != "render" and (w := self.tiles.widget_for(t)) is not None
-                    and w.isVisible()]
-        return []
+            page = self._mosaic_page
+            return [w for w in page.findChildren(MosaicCanvas) if w.isVisible()] \
+                if page is not None else []
+        return [w for t in self.views.tiles
+                if t in PLANES and (w := self.views.slice_canvas(t)) is not None
+                and w.isVisible()]
 
     # ------------------------------------------------------------------
     # Footer

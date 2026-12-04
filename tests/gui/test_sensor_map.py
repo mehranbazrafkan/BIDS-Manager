@@ -38,6 +38,21 @@ def _write(path: Path, names, montage: bool) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def earlier_defaults():
+    """These tests were written for the field over the head, coil tiles and
+    QC's findings marked by hand: the defaults before round 6 (no head,
+    each coil its own square, what QC finds marked at once), put back
+    through what the viewer remembers. Imported, it applies there too."""
+    from bidsmgr.gui.viz.bridge import SettingsHub
+
+    def put(st) -> None:
+        st.traces_state["meeg"] = {"sensor_view": {"outline": "inside", "style": "tiles"}}
+        st.qc.mark_found = False
+
+    SettingsHub.instance().update(put)
+
+
 @pytest.fixture
 def placed(tmp_path) -> Path:
     return _write(tmp_path / "sub-01_task-rest_eeg.fif", NAMES, True)
@@ -111,7 +126,7 @@ def test_a_click_shows_the_channel(qtbot, placed):
     k = NAMES.index("Cz")
     xs, ys = canvas._to_px(canvas._square, canvas.xy[k, 0], canvas.xy[k, 1])
     assert canvas.sensor_at(float(xs), float(ys)) == k
-    assert canvas.describe(k).startswith("Cz: ")
+    assert canvas.describe(k).startswith("Cz, EEG electrode: "), "its type said (round 6)"
     canvas.clicked.emit(("Cz",))
     viewer.qstore.flush()
     assert viewer.scene.traces.focus.channel == "Cz"
@@ -147,14 +162,20 @@ def test_a_qc_measure(qtbot, placed):
     assert "Amplitude at the time cursor" in titles and "QUALITY MEASURES" in titles
     viewer.run("traces.sensors", show="std_z")
     viewer.qstore.flush()
-    assert panel.canvas.message.startswith("Run QC")
+    # Round 5, request 8: without QC the map is the amplitude, ready to use,
+    # never an empty panel saying to run QC.
+    assert panel.measure().key == "signal"
+    qtbot.waitUntil(lambda: bool(panel.canvas.scales) and not panel.canvas.message,
+                    timeout=10_000)
     viewer.trigger("traces.quality")
     qtbot.waitUntil(lambda: p.quality_result() is not None, timeout=30_000)
     viewer.qstore.flush()
     canvas = panel.canvas
     qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
     assert canvas.caption == "EEG: STD, robust z-score within the type" and canvas.signed
-    assert panel.value_button.text().startswith("STD, robust z-score")
+    assert panel._value_title.startswith("STD, robust z-score")
+    shown = panel.value_button.text()
+    assert panel._value_title.startswith(shown.rstrip("\u2026")), "the title, elided to its room"
     offered = [m.key for m in panel.available_measures("eeg")]
     assert offered[0] == "signal" and {"std", "ptp", "std_z", "ptp_z", "slope"} <= set(offered)
     assert "head_mm" not in offered, "no head distance for EEG"
@@ -205,17 +226,28 @@ def test_the_three_outlines_and_names(qtbot, placed):
     assert np.linalg.norm(canvas.grid.boundary, axis=1).min() > 1.0, "and the map with them"
     viewer.run("traces.sensor_view", outline="none", names=True)
     viewer.qstore.flush()
-    qtbot.waitUntil(lambda: canvas._image is not None, timeout=10_000)
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and bool(canvas.scales), timeout=10_000)
     assert canvas.outline == {}, "no head"
+    assert {c for box in canvas.boxes for c in box.channels} == set(NAMES), \
+        "with no head the sensors are boxes by default, one per electrode"
+    assert canvas.regions["Fp1"] == ("left", "frontal"), "edged by brain region"
+    canvas.resize(900, 900)
     canvas.repaint()
-    assert canvas.labels[NAMES.index("Cz")] == "Cz"
     assert canvas.names_drawn >= len(NAMES) // 2, "the names painted"
     panel._fill_display_menu()
     titles = _menu_titles(panel.display_menu)
     assert {"Sensors inside the head", "Sensors around the head, as placed",
-            "Sensor layout, no head", "Channel names", "Colour map"} <= set(titles)
+            "Sensor layout, no head", "Sensors as boxes", "Brain regions", "Channel names",
+            "Colour map"} <= set(titles)
     checked = [a.text() for a in panel.display_menu.actions() if a.isChecked()]
-    assert "Sensor layout, no head" in checked and "Channel names" in checked
+    assert {"Sensor layout, no head", "Sensors as boxes", "Brain regions",
+            "Channel names"} <= set(checked)
+    # Boxes off: a field again, over the sensors' hull.
+    viewer.run("traces.sensor_view", boxes_bare=False)
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "field" and canvas._image is not None,
+                    timeout=10_000)
+    assert canvas.outline == {} and canvas.labels[NAMES.index("Cz")] == "Cz"
 
 
 def test_one_colour_map_for_every_value(qtbot, placed):
@@ -272,10 +304,13 @@ def test_hidden_from_its_corner_and_with_the_traces(qtbot, placed):
     assert not viewer.scene.traces.sensors and not p.sensor_panel.isVisible()
     viewer.trigger("traces.sensors")
     viewer.qstore.flush()
-    p._maximise_qc(True)
-    assert not p.map_split.isVisible(), "QC maximised takes the map's room too"
-    p._maximise_qc(False)
     assert p.sensor_panel.isVisible()
+    big = p.dock._buttons["sensors"]["max"]
+    big.click()
+    assert p.sensor_panel.geometry() == p.dock.rect() and p._traces_holder.isHidden(), \
+        "maximised (round 4, request 6): the whole viewer's room"
+    big.click()
+    assert p._traces_holder.isVisible() and p.sensor_panel.width() < p.dock.width()
 
 
 def test_remembered_for_the_next_recording(qtbot, placed, tmp_path):
@@ -348,3 +383,107 @@ def test_without_a_gpu_the_map_stays_2d(qtbot, placed):
     panel._fill_display_menu()
     titles = _menu_titles(panel.display_menu)
     assert "3-D VIEW" not in titles and "No transparency" not in titles
+
+
+@pytest.fixture
+def triplets(tmp_path) -> Path:
+    """A Neuromag-like helmet: 18 locations, each a magnetometer (``MEGxx1``)
+    and two planar gradiometers (``MEGxx2``, ``MEGxx3``) at one place."""
+    rng = np.random.default_rng(2)
+    names, types, places = [], [], []
+    for k in range(18):
+        theta, phi = np.deg2rad(15 + 25 * (k % 3)), 2 * np.pi * k / 18
+        d = np.array([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
+        for j, kind in ((1, "mag"), (2, "grad"), (3, "grad")):
+            names.append(f"MEG{k + 1:02d}{j}")
+            types.append(kind)
+            places.append(d)
+    info = mne.create_info(names, SFREQ, types, verbose=False)
+    with info._unlock():
+        for ch, d in zip(info["chs"], places):
+            ex = np.cross([0.0, 0.0, 1.0], d)
+            ex = ex / np.linalg.norm(ex) if np.linalg.norm(ex) > 1e-6 else np.array([1.0, 0, 0])
+            ch["loc"][:3] = 0.11 * d
+            ch["loc"][3:6] = ex
+            ch["loc"][6:9] = np.cross(d, ex)
+            ch["loc"][9:12] = d
+        info["dev_head_t"] = mne.transforms.Transform("meg", "head", np.eye(4))
+    n = int(20 * SFREQ)
+    scale = np.array([2e-13 if t == "mag" else 4e-12 for t in types])
+    data = rng.normal(0, 1, (len(names), n)) * scale[:, None]
+    path = tmp_path / "sub-05_task-rest_meg.fif"
+    mne.io.RawArray(data, info, verbose=False).save(str(path), verbose=False)
+    return path
+
+
+def test_both_meg_types_as_dots_or_boxes_each_on_its_own_scale(qtbot, triplets):
+    """Rounds 3 and 4: one type list, and where a system has both MEG types
+    at shared locations, "MEG mag and grad": never a field (one field cannot
+    mix two units) but each channel its own value on its type's scale, two
+    colour bars. On a head they are dots (round 4, request 1: the inside and
+    around outlines for both types), with no head boxes of three cells; the
+    display menu switches boxes on and off for both, as for one type."""
+    viewer = _loaded(qtbot, triplets)
+    panel = viewer.presenter.sensor_panel
+    viewer.run("traces.sensors", value=True, ch_type="meg")
+    viewer.qstore.flush()
+    combo = panel.type_combo
+    assert [combo.itemData(i) for i in range(combo.count())] == ["mag", "grad", "meg"]
+    assert combo.itemText(2) == "MEG mag and grad"
+    canvas = panel.canvas
+    qtbot.waitUntil(lambda: canvas.mode == "dots" and len(canvas.scales) == 2,
+                    timeout=20_000)
+    assert viewer.scene.traces.sensor_view.outline == "inside"
+    assert canvas.outline, "on the head"
+    assert [s.kind for s in canvas.scales] == ["mag", "grad"]
+    assert canvas.scale_of("mag").unit == "fT" and canvas.scale_of("grad").unit == "fT/cm"
+    assert len(canvas.boxes) == 18 and all(len(b.channels) == 3 for b in canvas.boxes)
+    assert all(b.channels[-1].endswith("1") for b in canvas.boxes), \
+        "each location's gradiometers, then its magnetometer"
+    assert len(canvas.channel_values) == 54
+    assert canvas.describe_channel("MEG012").endswith("fT/cm")
+    canvas.resize(500, 500)
+    canvas.repaint()
+    box = canvas.boxes[0]
+    cell = canvas._rect(canvas._square, box.cells[2])
+    assert canvas.sensor_at(cell.center().x(), cell.center().y()) == box.channels[2], \
+        "a dot is hovered and clicked as its channel"
+    # Around the head as placed: dots too.
+    viewer.run("traces.sensor_view", outline="around")
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "dots" and len(canvas.scales) == 2, timeout=10_000)
+    # Boxes on the head, from the display menu (enabled for both types).
+    panel._fill_display_menu()
+    boxes = next(a for a in panel.display_menu.actions() if a.text() == "Sensors as boxes")
+    assert boxes.isEnabled() and not boxes.isChecked()
+    boxes.trigger()
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and len(canvas.scales) == 2, timeout=10_000)
+    assert viewer.scene.traces.sensor_view.boxes_head
+    # With no head, boxes by default.
+    viewer.run("traces.sensor_view", outline="none", boxes_head=False)
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "boxes" and not canvas.outline, timeout=10_000)
+    # One type again: its own map, one scale.
+    viewer.run("traces.sensor_view", outline="inside")
+    viewer.run("traces.sensors", ch_type="grad")
+    viewer.qstore.flush()
+    qtbot.waitUntil(lambda: canvas.mode == "field" and canvas.scale is not None
+                    and canvas.scale.kind == "grad", timeout=20_000)
+    assert len(canvas.scales) <= 1
+
+
+def test_the_participants_mri_is_offered_only_with_a_gpu(qtbot, placed):
+    """The T1w in 3-D (round 3, request 6) is drawn on the graphics card:
+    without one the menu offers coregistration only where a recording has
+    its fiducials, and never the T1w's display (checked on a GPU in
+    ``test_meeg3d_gpu.py``, its lookup in ``test_coreg_dialog.py``)."""
+    viewer = _loaded(qtbot, placed)
+    panel = viewer.presenter.sensor_panel
+    viewer.run("traces.sensors", value=True)
+    viewer.qstore.flush()
+    _map_shown(qtbot, viewer)
+    panel._fill_display_menu()
+    titles = _menu_titles(panel.display_menu)
+    assert "T1w: skin" not in titles and "Cut away" not in titles
+    assert viewer.scene.traces.sensor_view.mri == "skin", "the default, for a GPU"

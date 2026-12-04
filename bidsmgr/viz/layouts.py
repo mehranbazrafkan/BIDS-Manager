@@ -182,20 +182,24 @@ def tile_rects(n: int, width: float, height: float, *, arrangement: str = "auto"
                hero_side: str = "left", gap: float = 2.0) -> list[Rect]:
     """Rectangles ``(x, y, w, h)`` for ``n`` tiles in a ``width`` x
     ``height`` page. With ``hero`` the FIRST tile takes ``hero_fraction`` of
-    the width (side ``left``) or height (``top``) and the rest share the
-    remainder in a column or row."""
+    the width (side ``left`` or ``right``) or height (``top`` or ``bottom``)
+    on that side, and the rest share the remainder in a column or row."""
     if n <= 0:
         return []
     if hero and n > 1:
         f = min(max(float(hero_fraction), 0.2), 0.9)
-        if hero_side == "top":
-            big = (0.0, 0.0, width, height * f - gap / 2)
-            rest = _cells(n - 1, 1, n - 1, 0.0, height * f + gap / 2, width,
-                          height * (1 - f) - gap / 2, gap)
+        if hero_side in ("top", "bottom"):
+            big_h, rest_h = height * f - gap / 2, height * (1 - f) - gap / 2
+            big_y, rest_y = ((0.0, height * f + gap / 2) if hero_side == "top"
+                             else (height * (1 - f) + gap / 2, 0.0))
+            big = (0.0, big_y, width, big_h)
+            rest = _cells(n - 1, 1, n - 1, 0.0, rest_y, width, rest_h, gap)
         else:
-            big = (0.0, 0.0, width * f - gap / 2, height)
-            rest = _cells(n - 1, n - 1, 1, width * f + gap / 2, 0.0,
-                          width * (1 - f) - gap / 2, height, gap)
+            big_w, rest_w = width * f - gap / 2, width * (1 - f) - gap / 2
+            big_x, rest_x = ((0.0, width * f + gap / 2) if hero_side == "left"
+                             else (width * (1 - f) + gap / 2, 0.0))
+            big = (big_x, 0.0, big_w, height)
+            rest = _cells(n - 1, n - 1, 1, rest_x, 0.0, rest_w, height, gap)
         return [big] + rest
     if arrangement == "auto":
         arrangement = choose_arrangement(n, width, height, aspect, gap)

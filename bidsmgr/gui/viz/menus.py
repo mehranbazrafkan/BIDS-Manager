@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint
+from typing import Callable, Optional
+
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
 from PyQt6.QtWidgets import QMenu, QWidget
 
 #: What a right click on a slice offers, in order; "" is a separator.
@@ -34,6 +36,73 @@ def submenu(menu: QMenu, title: str) -> QMenu:
     return add_submenu(menu, title)
 
 
+class _StayOpen(QObject):
+    """The event filter of :func:`keep_open`."""
+
+    def __init__(self, menu: QMenu, after: Optional[Callable[[], None]]) -> None:
+        super().__init__(menu)
+        self._after = after
+        #: The item a press inside the menu started on (None: no press yet).
+        self._pressed = None
+
+    def eventFilter(self, menu, event) -> bool:  # noqa: N802 - Qt naming
+        kind = event.type()
+        if kind in (QEvent.Type.Show, QEvent.Type.Hide):
+            self._pressed = None
+            return False
+        if kind == QEvent.Type.MouseButtonPress:
+            # A click is a press AND a release on the same item, both in the
+            # menu. The release of the click that OPENED the menu lands on
+            # whatever item is under the pointer, with no press here: it
+            # used to trigger that item (round 6: the layout menu put a
+            # three-plane view back to axial, the display menu the map back
+            # inside the head, just by being opened).
+            self._pressed = (menu.actionAt(event.position().toPoint())
+                             if event.button() == Qt.MouseButton.LeftButton else None)
+            return False
+        if kind == QEvent.Type.MouseButtonRelease:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            action = menu.actionAt(event.position().toPoint())
+            pressed, self._pressed = self._pressed, None
+            if action is None or action is not pressed:
+                # Not a click on it: swallowed when the item would have
+                # stayed open, so Qt does not trigger it either.
+                return stays_open(action)
+        elif kind == QEvent.Type.KeyPress and event.key() in (
+                Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            action = menu.activeAction()
+        else:
+            return False
+        if not stays_open(action):
+            return False
+        action.trigger()
+        if self._after is not None:
+            self._after()
+        return True
+
+
+def stays_open(action) -> bool:
+    """Whether a click on ``action`` leaves its menu open: a setting (a
+    checkable item, or one marked ``keep_open``), enabled, not a submenu."""
+    if action is None or not action.isEnabled() or action.menu() is not None \
+            or action.isSeparator():
+        return False
+    mark = action.property("keep_open")
+    return bool(mark) if mark is not None else action.isCheckable()
+
+
+def keep_open(menu: QMenu, after: Optional[Callable[[], None]] = None) -> QMenu:
+    """``menu`` stays open when one of its settings is clicked (a checkable
+    item, or an action whose ``keep_open`` property is true), so several are
+    chosen in one visit; a click outside, Esc or the button that opened it
+    closes it, and an item that opens something else (a dialog) still does.
+    ``after`` runs after each such click, to bring the open menu's ticks and
+    enabled items up to date. Apply it to each submenu too."""
+    menu.installEventFilter(_StayOpen(menu, after))
+    return menu
+
+
 def viewer_context_menu(ctx, parent: QWidget, at: QPoint) -> None:
     viewer = parent
     while viewer is not None and not getattr(viewer, "_is_viz_viewer", False):
@@ -52,4 +121,5 @@ def viewer_context_menu(ctx, parent: QWidget, at: QPoint) -> None:
     menu.exec(at)
 
 
-__all__ = ["SLICE_MENU", "popup_menu", "submenu", "viewer_context_menu"]
+__all__ = ["SLICE_MENU", "keep_open", "popup_menu", "stays_open", "submenu",
+           "viewer_context_menu"]
