@@ -61,6 +61,7 @@ def images(palette: dict[str, str]) -> dict[str, str]:
         "icon_radio": _svg(_DOT.format(c=on)),
         "icon_chevron_down": _chevron("down", palette["dim"]),
         "icon_chevron_down_hover": _chevron("down", palette["text"]),
+        "icon_chevron_down_disabled": _chevron("down", palette["muted"]),
         "icon_chevron_up": _chevron("up", palette["dim"]),
         "icon_chevron_right": _chevron("right", palette["dim"]),
     }

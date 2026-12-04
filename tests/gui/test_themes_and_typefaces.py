@@ -215,6 +215,10 @@ def test_the_stylesheet_images_are_drawn_in_the_theme(tmp_path, monkeypatch) -> 
         assert path.is_file() and path.read_text(encoding="utf-8").startswith("<svg")
     tick = Path(tokens["icon_check"][5:-2]).read_text(encoding="utf-8")
     assert PALETTES["paper"]["primary_btn_text"] in tick
+    disabled_arrow = Path(
+        tokens["icon_chevron_down_disabled"][5:-2]
+    ).read_text(encoding="utf-8")
+    assert PALETTES["paper"]["muted"] in disabled_arrow
 
 
 def test_the_typefaces_are_bundled_and_used(qapp) -> None:

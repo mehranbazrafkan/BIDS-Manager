@@ -183,6 +183,13 @@ QComboBox {
 }
 QComboBox:hover { border-color: $accent_border; }
 QComboBox:focus, QComboBox:on { border-color: $accent; }
+/* Disabled dropdowns need their own rule: without it a disabled combo kept
+ * the bright input border and chevron and looked still clickable. */
+QComboBox:disabled {
+    background: $surface;
+    color: $muted;
+    border-color: $border;
+}
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: right center;
@@ -195,6 +202,7 @@ QComboBox::down-arrow {
     margin-right: 4px;
 }
 QComboBox::down-arrow:hover, QComboBox::down-arrow:on { image: $icon_chevron_down_hover; }
+QComboBox::down-arrow:disabled { image: $icon_chevron_down_disabled; }
 QComboBox QAbstractItemView {
     background: $surface2;
     color: $text;
@@ -1730,7 +1738,7 @@ QPushButton#val-ai:disabled {
  * AI explanation dialog
  * ------------------------------------------------------------------ */
 QLabel#ai-fact {
-    font-family: "SF Mono","Menlo","Monaco","Consolas",monospace;
+    font-family: "JetBrains Mono";
     font-size: 10px;
     color: $text;
 }
