@@ -1551,6 +1551,21 @@ class TestSettings:
         # service already knows where it is.
         assert not hasattr(dialog, "_ai_url")
 
+    def test_the_dataset_export_offers_prompt_logs_and_raw_json(
+        self, qtbot,
+    ):
+        from bidsmgr.gui.settings_dialog import SettingsDialog
+
+        dialog = SettingsDialog(AppSettings())
+        qtbot.addWidget(dialog)
+
+        assert dialog._ai_full_data_btn.text() == (
+            "Save prompt logs for all warnings and errors"
+        )
+        assert dialog._ai_issues_btn.text() == (
+            "Save all warnings and errors"
+        )
+
     def test_the_wheel_scrolls_the_page_instead_of_changing_a_dropdown(
         self, qtbot,
     ):

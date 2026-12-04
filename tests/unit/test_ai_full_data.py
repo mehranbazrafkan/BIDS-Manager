@@ -22,6 +22,7 @@ from bidsmgr.gui.ai_full_data import (
     FORMAT,
     collect_requests,
     export_folder,
+    export_issue_records,
     export_records,
 )
 
@@ -130,8 +131,18 @@ def test_each_export_gets_a_new_timestamped_folder(tmp_path):
     second = export_folder(str(tmp_path / "logs"), tmp_path / "ds")
 
     assert first.parent.name == "full-data"
-    assert first.name.startswith("ds-")
+    assert first.name.startswith("prompt logs-ds-")
     assert first != second
+
+
+def test_the_issue_json_folder_names_the_export_kind(tmp_path):
+    folder = export_folder(
+        str(tmp_path / "logs"), tmp_path / "test",
+        prefix="errors and warnings",
+    )
+
+    assert folder.parent.name == "full-data"
+    assert folder.name.startswith("errors and warnings-test-")
 
 
 def test_export_writes_one_log_per_finding_and_a_manifest(tmp_path):
@@ -169,6 +180,46 @@ def test_export_writes_one_log_per_finding_and_a_manifest(tmp_path):
     assert manifest["findings"] == 3
     assert manifest["saved"] == 3
     assert manifest["dataset"] == str(tmp_path)
+
+
+def test_issue_export_writes_only_one_json_payload_per_finding(tmp_path):
+    result = export_issue_records(
+        collect_requests(_report()), tmp_path, str(tmp_path / "logs"),
+    )
+
+    assert result["saved"] == 3
+    assert result["failed"] == []
+    assert result["aborted"] == ""
+
+    folder = Path(result["folder"])
+    assert folder.name.startswith("errors and warnings-")
+    files = sorted(folder.glob("*.json"))
+    assert len(files) == 3
+    assert list(folder.glob("*.log")) == []
+    assert not (folder / "manifest.json").exists()
+
+    payloads = [json.loads(p.read_text(encoding="utf-8")) for p in files]
+    assert [p["message"] for p in payloads] == [
+        "Bad field", "Folder", "Dataset",
+    ]
+    assert payloads[0]["path"] == "sub-01/anat/sub-01_T1w.json"
+    assert payloads[0]["datatype"] == "anat"
+    assert payloads[1]["scope"] == "folder"
+    assert payloads[2]["scope"] == "dataset"
+
+
+def test_duplicate_findings_still_get_their_own_json_file(tmp_path):
+    report = ValidationReport(dataset_issues=[
+        _issue(message="Same"),
+        _issue(message="Same"),
+    ])
+
+    result = export_issue_records(
+        collect_requests(report), tmp_path, str(tmp_path / "logs"),
+    )
+
+    assert result["saved"] == 2
+    assert len(list(Path(result["folder"]).glob("*.json"))) == 2
 
 
 def test_the_file_finding_gets_the_file_digest(tmp_path):

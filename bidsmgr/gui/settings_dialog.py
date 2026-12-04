@@ -2073,6 +2073,22 @@ class SettingsDialog(QDialog):
             "left out; accepted findings are included."
         )
         self._ai_full_data_btn.clicked.connect(self._export_full_data)
+        self._ai_issues_btn = QPushButton(
+            "Save all warnings and errors"
+        )
+        self._ai_issues_btn.setToolTip(
+            "Write every error and warning in the current validation report "
+            "as one JSON object per file — no prompt, no retrieval, no AI "
+            "answer.\n\n"
+            "The JSON is the finding payload the agent would receive: "
+            "severity, rule id, message, file or folder, datatype, suffix, "
+            "field and the other finding details. Files land in an "
+            "“errors and warnings” folder inside the chat-log path.\n\n"
+            "Open the dataset in the Editor and run “Validate dataset” "
+            "first. Each run gets its own timestamped folder. Mirrored "
+            "duplicates are left out; accepted findings are included."
+        )
+        self._ai_issues_btn.clicked.connect(self._export_issue_json)
         self._ai_full_data_open = QPushButton("Open folder")
         self._ai_full_data_open.setEnabled(False)
         self._ai_full_data_open.setToolTip(
@@ -2080,12 +2096,13 @@ class SettingsDialog(QDialog):
         )
         self._ai_full_data_open.clicked.connect(self._open_full_data_folder)
         export_row.addWidget(self._ai_full_data_btn, 0)
+        export_row.addWidget(self._ai_issues_btn, 0)
         export_row.addWidget(self._ai_full_data_open, 0)
         export_row.addStretch(1)
         form.addRow("Dataset export:", export_row)
 
         self._ai_full_data_info = QLabel(
-            "One prompt log per error and warning, without an AI answer."
+            "Prompt logs or raw finding JSON, one file per error and warning."
         )
         self._ai_full_data_info.setWordWrap(True)
         self._ai_full_data_info.setStyleSheet("color: #8b949e;")
@@ -2099,6 +2116,7 @@ class SettingsDialog(QDialog):
         self._ai_full_data_bar.setRange(0, 1)
         form.addRow("", self._ai_full_data_bar)
         self._ai_full_data_worker = None
+        self._ai_issue_worker = None
         self._ai_full_data_dir = Path()
 
         # -- how much it is allowed to write ---------------------------
@@ -2476,8 +2494,7 @@ class SettingsDialog(QDialog):
         """
         from .ai_full_data import ExportWorker, collect_requests, start_export
 
-        worker = self._ai_full_data_worker
-        if worker is not None and worker.isRunning():
+        if self._export_running():
             return
         if not agent_service.service().is_running():
             self._full_data_message(
@@ -2500,7 +2517,7 @@ class SettingsDialog(QDialog):
                 "The current validation report has no errors or warnings."
             )
             return
-        self._ai_full_data_btn.setEnabled(False)
+        self._set_export_buttons_enabled(False)
         self._ai_full_data_bar.setRange(0, len(requests))
         self._ai_full_data_bar.setValue(0)
         self._ai_full_data_bar.setVisible(True)
@@ -2518,13 +2535,63 @@ class SettingsDialog(QDialog):
         worker.finished_with.connect(self._full_data_finished)
         self._ai_full_data_worker = start_export(worker)
 
+    def _export_issue_json(self) -> None:
+        """Write every error and warning as one raw JSON object per file."""
+        from .ai_full_data import IssueJsonWorker, collect_requests, start_export
+
+        if self._export_running():
+            return
+        root, report = self._current_dataset()
+        if root is None or report is None:
+            self._full_data_message(
+                "Open a dataset in the Editor and run “Validate dataset” "
+                "first: there is no validation report to export.",
+                warning=True,
+            )
+            return
+        requests = collect_requests(report)
+        if not requests:
+            self._full_data_message(
+                "The current validation report has no errors or warnings."
+            )
+            return
+        self._set_export_buttons_enabled(False)
+        self._ai_full_data_bar.setRange(0, len(requests))
+        self._ai_full_data_bar.setValue(0)
+        self._ai_full_data_bar.setVisible(True)
+        self._full_data_message(
+            f"Saving {len(requests)} warnings and errors as JSON…"
+        )
+        worker = IssueJsonWorker(
+            requests, root, self._ai_chat_log_dir.text().strip(),
+        )
+        worker.progress.connect(self._issue_progress)
+        worker.finished_with.connect(self._issue_finished)
+        self._ai_issue_worker = start_export(worker)
+
+    def _export_running(self) -> bool:
+        return any(
+            worker is not None and worker.isRunning()
+            for worker in (self._ai_full_data_worker, self._ai_issue_worker)
+        )
+
+    def _set_export_buttons_enabled(self, enabled: bool) -> None:
+        self._ai_full_data_btn.setEnabled(enabled)
+        self._ai_issues_btn.setEnabled(enabled)
+
     def _full_data_progress(self, done: int, total: int) -> None:
         self._ai_full_data_bar.setValue(done)
         self._full_data_message(f"Writing {done} of {total} prompt logs…")
 
+    def _issue_progress(self, done: int, total: int) -> None:
+        self._ai_full_data_bar.setValue(done)
+        self._full_data_message(
+            f"Writing {done} of {total} warning/error JSON files…"
+        )
+
     def _full_data_finished(self, result: dict) -> None:
         self._ai_full_data_worker = None
-        self._ai_full_data_btn.setEnabled(True)
+        self._set_export_buttons_enabled(True)
         self._ai_full_data_bar.setVisible(False)
         folder = str(result.get("folder") or "")
         if folder:
@@ -2549,6 +2616,32 @@ class SettingsDialog(QDialog):
                 f" {len(failed)} could not be built; the manifest lists "
                 "which and why."
             )
+        self._full_data_message(text)
+
+    def _issue_finished(self, result: dict) -> None:
+        self._ai_issue_worker = None
+        self._set_export_buttons_enabled(True)
+        self._ai_full_data_bar.setVisible(False)
+        folder = str(result.get("folder") or "")
+        if folder:
+            self._ai_full_data_dir = Path(folder)
+        self._ai_full_data_open.setEnabled(
+            bool(folder) and Path(folder).is_dir()
+        )
+        saved = int(result.get("saved") or 0)
+        failed = result.get("failed") or []
+        aborted = str(result.get("aborted") or "")
+        where = folder or "the export folder"
+        if aborted:
+            self._full_data_message(
+                f"Saved {saved} warning/error JSON files to {where}, then "
+                f"stopped: {aborted}",
+                warning=True,
+            )
+            return
+        text = f"Saved {saved} warning/error JSON files to {where}."
+        if failed:
+            text += f" {len(failed)} could not be written."
         self._full_data_message(text)
 
     def _full_data_message(self, text: str, *, warning: bool = False) -> None:

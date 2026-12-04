@@ -1,19 +1,22 @@
-"""Export the request side of every validation finding.
+"""Export every validation finding, either as a prompt log or as raw JSON.
 
-Settings → AI Agent offers one button that writes a prompt log for every
-error and warning in the current validation report: the complete system
-prompt the agent would send (instructions, issue context, retrieved BIDS
-knowledge, and the optional dataset structure and file digest) followed by
-the user prompt, with no answer generated and no model loaded.
+Settings → AI Agent offers two dataset exports:
 
-The point is a dataset, not a conversation. Each UTF-8 ``.log`` file is the
-input half of a fine-tuning pair and can be read exactly as the model would
-receive it. The retrieved evidence shows where the knowledge base helped
-and where it did not, so the same files serve a knowledge-base review.
+* **Save prompt logs for all warnings and errors** writes the complete
+  system prompt the agent would send (instructions, issue context,
+  retrieved BIDS knowledge, and the optional dataset structure and file
+  digest) followed by the user prompt, with no answer generated.
+* **Save all warnings and errors** writes the finding payload itself as one
+  JSON object per file, without prompts, retrieval or an AI answer.
+
+The prompt logs are the input half of a fine-tuning pair and can be read
+exactly as the model would receive them. The raw JSON is the plain data a
+script or another tool can consume.
 
 Every export gets its own timestamped folder inside the chat-log path, so
-a run that has been annotated is never overwritten by the next one. One
-``.log`` file per finding, plus a JSON manifest describing the run.
+a run that has been annotated is never overwritten by the next one. Prompt
+logs also get a JSON manifest describing the run; the raw export writes
+only one JSON file per finding.
 """
 
 from __future__ import annotations
@@ -107,17 +110,24 @@ def collect_requests(report: ValidationReport) -> list[FindingRequest]:
     return requests
 
 
-def export_folder(folder: str | Path, root: str | Path) -> Path:
+def export_folder(
+    folder: str | Path,
+    root: str | Path,
+    *,
+    prefix: str = "prompt logs",
+) -> Path:
     """A new folder for one export, inside the chat-log path.
 
     Timestamped so re-running never overwrites logs that have been
-    reviewed or annotated; the dataset's own folder name makes a run
-    recognisable without opening its manifest. A second export in the
-    same second gets a numeric suffix rather than sharing the folder.
+    reviewed or annotated; the prefix says which kind of export it is and
+    the dataset's own folder name makes a run recognisable without
+    opening its manifest. A second export in the same second gets a
+    numeric suffix rather than sharing the folder.
     """
     stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
     name = _UNSAFE.sub("-", Path(root).name).strip("-._")[:60] or "dataset"
-    base = logs_dir(folder) / "full-data" / f"{name}-{stamp}"
+    label = str(prefix or "").strip() or "export"
+    base = logs_dir(folder) / "full-data" / f"{label}-{name}-{stamp}"
     path = base
     index = 2
     while path.exists():
@@ -216,6 +226,71 @@ def export_records(
     return result
 
 
+def export_issue_records(
+    requests: list[FindingRequest],
+    root: str | Path,
+    folder: str | Path,
+    *,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> dict:
+    """Write one JSON object per finding, with no prompt or agent work.
+
+    The file body is exactly ``FindingRequest.payload``: the same compact
+    issue object the agent receives as ``context``. No manifest is added,
+    so every ``.json`` in the run folder belongs to one warning or error.
+    """
+    root_path = Path(root)
+    run_dir = export_folder(
+        folder, root_path, prefix="errors and warnings",
+    )
+    result: dict[str, Any] = {
+        "folder": str(run_dir),
+        "saved": 0,
+        "failed": [],
+        "aborted": "",
+        "total": len(requests),
+    }
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        result["aborted"] = f"Could not create {run_dir}: {exc}"
+        return result
+
+    for done, request in enumerate(requests, start=1):
+        if should_stop is not None and should_stop():
+            result["aborted"] = "Export cancelled."
+            break
+        try:
+            # The index keeps duplicate findings as separate files while
+            # the stem still says which rule and file the object is about.
+            target = run_dir / (
+                f"{done:04d}-{file_stem(request.key)}.json"
+            )
+            target.write_text(
+                json.dumps(
+                    request.payload,
+                    ensure_ascii=False,
+                    indent=2,
+                    default=str,
+                ) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            result["saved"] += 1
+        except OSError as exc:
+            result["failed"].append({"key": request.key, "error": str(exc)})
+        except Exception as exc:                       # pragma: no cover
+            log.exception("could not export issue JSON for %s", request.key)
+            result["failed"].append({
+                "key": request.key,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+        if on_progress is not None:
+            on_progress(done, len(requests))
+    return result
+
+
 class ExportWorker(QThread):
     """Build and write the full data off the GUI thread.
 
@@ -274,14 +349,63 @@ class ExportWorker(QThread):
         self.finished_with.emit(result)
 
 
+class IssueJsonWorker(QThread):
+    """Write the raw finding JSON off the GUI thread.
+
+    No agent and no model are involved, but a report can still hold
+    thousands of findings; keeping the writes off the GUI thread means the
+    Settings page does not freeze while the folder is filled.
+    """
+
+    progress = pyqtSignal(int, int)
+    finished_with = pyqtSignal(object)
+
+    def __init__(
+        self,
+        requests: list[FindingRequest],
+        root: str | Path,
+        folder: str | Path,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._requests = requests
+        self._root = root
+        self._folder = folder
+        self._stop = False
+
+    def stop(self) -> None:
+        """Ask the loop to stop after the finding in flight."""
+        self._stop = True
+
+    def run(self) -> None:
+        try:
+            result = export_issue_records(
+                self._requests,
+                self._root,
+                self._folder,
+                on_progress=self.progress.emit,
+                should_stop=lambda: self._stop,
+            )
+        except Exception as exc:                       # pragma: no cover
+            log.exception("issue JSON export failed")
+            result = {
+                "folder": "",
+                "saved": 0,
+                "failed": [],
+                "aborted": f"{type(exc).__name__}: {exc}",
+                "total": len(self._requests),
+            }
+        self.finished_with.emit(result)
+
+
 #: Workers outlive the Settings dialog they were started from: closing the
 #: page while a large report is being written should finish the write, not
 #: kill it. The set is what keeps them alive; a signal into a destroyed
 #: dialog is dropped by Qt, which is the right outcome.
-_RUNNING: set[ExportWorker] = set()
+_RUNNING: set[QThread] = set()
 
 
-def start_export(worker: ExportWorker) -> ExportWorker:
+def start_export(worker: QThread) -> QThread:
     """Start one prepared export and keep it alive until done."""
     _RUNNING.add(worker)
     worker.finished_with.connect(
@@ -407,8 +531,10 @@ __all__ = [
     "FORMAT",
     "ExportWorker",
     "FindingRequest",
+    "IssueJsonWorker",
     "collect_requests",
     "export_folder",
+    "export_issue_records",
     "export_records",
     "start_export",
 ]
