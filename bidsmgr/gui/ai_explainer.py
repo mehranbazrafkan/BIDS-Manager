@@ -1227,6 +1227,9 @@ def llm_config_payload(settings: Any) -> dict:
         "system_prompt": str(
             getattr(settings, "ai_system_prompt", "") or ""
         ).strip(),
+        "summarization_prompt": str(
+            getattr(settings, "ai_summarization_prompt", "") or ""
+        ).strip(),
         "use_knowledge_base": bool(
             getattr(settings, "ai_use_knowledge_base", True)
         ),

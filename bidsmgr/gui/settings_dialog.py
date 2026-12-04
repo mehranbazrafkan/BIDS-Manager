@@ -125,8 +125,8 @@ class _ScrollSafeComboBox(QComboBox):
         event.accept()
 
 
-def _installed_system_prompt() -> str:
-    """The built-in prompt shipped with the installed agent.
+def _installed_prompt_constant(name: str) -> str:
+    """Read one built-in prompt constant from the installed agent source.
 
     The Settings page shows the built-in wording rather than an empty box,
     but it must not keep a second copy of that wording: a stale copy would
@@ -151,8 +151,7 @@ def _installed_system_prompt() -> str:
         if value is None:
             continue
         if not any(
-            isinstance(target, ast.Name)
-            and target.id == "BIDS_SYSTEM_PROMPT"
+            isinstance(target, ast.Name) and target.id == name
             for target in targets
         ):
             continue
@@ -162,6 +161,16 @@ def _installed_system_prompt() -> str:
             return ""
         return text.strip() if isinstance(text, str) else ""
     return ""
+
+
+def _installed_system_prompt() -> str:
+    """The built-in answer-writing prompt shipped with the installed agent."""
+    return _installed_prompt_constant("BIDS_SYSTEM_PROMPT")
+
+
+def _installed_summarization_prompt() -> str:
+    """The built-in Stage A prompt shipped with the installed agent."""
+    return _installed_prompt_constant("BIDS_SUMMARIZATION_PROMPT")
 
 
 def _indented(child: QWidget, *, indent: int = 22) -> QWidget:
@@ -2024,6 +2033,39 @@ class SettingsDialog(QDialog):
         prompt_row.addLayout(prompt_actions)
         form.addRow("System prompt:", prompt_row)
 
+        summarization_row = QVBoxLayout()
+        summarization_row.setSpacing(4)
+        self._ai_summarization_prompt = QPlainTextEdit()
+        self._ai_summarization_prompt.setMinimumHeight(150)
+        self._ai_summarization_prompt.setPlaceholderText(
+            "The built-in summarization prompt is not available. Start or "
+            "update the AI agent to load it."
+        )
+        self._ai_summarization_prompt.setToolTip(
+            "The instructions for Stage A, which condenses the finding, file "
+            "digest, dataset structure and retrieved knowledge before the "
+            "final answer is written.\n\n"
+            "The built-in summarization prompt is shown here. Edit it and "
+            "save to use your own wording; the agent receives it on the next "
+            "question. If you leave the built-in text unchanged, the agent "
+            "keeps using its built-in prompt, so later updates still apply."
+        )
+        self._ai_summarization_prompt_builtin = ""
+        reset_summarization_btn = QPushButton("Reset to built-in")
+        reset_summarization_btn.setToolTip(
+            "Replace the editor contents with the latest built-in "
+            "summarization instructions."
+        )
+        reset_summarization_btn.clicked.connect(
+            self._reset_ai_summarization_prompt
+        )
+        summarization_actions = QHBoxLayout()
+        summarization_actions.addStretch(1)
+        summarization_actions.addWidget(reset_summarization_btn, 0)
+        summarization_row.addWidget(self._ai_summarization_prompt)
+        summarization_row.addLayout(summarization_actions)
+        form.addRow("Summarization prompt:", summarization_row)
+
         self._ai_use_knowledge = QCheckBox(
             "Use the BIDS knowledge base when explaining findings"
         )
@@ -2423,6 +2465,11 @@ class SettingsDialog(QDialog):
         self._ai_system_prompt_builtin = _installed_system_prompt()
         if not self._ai_system_prompt.toPlainText().strip():
             self._reset_ai_system_prompt()
+        self._ai_summarization_prompt_builtin = (
+            _installed_summarization_prompt()
+        )
+        if not self._ai_summarization_prompt.toPlainText().strip():
+            self._reset_ai_summarization_prompt()
         self._ai_python.setText(python)
         # Only the interpreter is written: the rest of the page has not
         # been saved yet, and a full save here would persist the copy
@@ -3233,6 +3280,16 @@ class SettingsDialog(QDialog):
         self._ai_system_prompt.setPlainText(self._ai_system_prompt_builtin)
         self._ai_system_prompt.document().setModified(False)
 
+    def _reset_ai_summarization_prompt(self) -> None:
+        """Put the latest built-in Stage A prompt back in the editor."""
+        latest = _installed_summarization_prompt()
+        if latest:
+            self._ai_summarization_prompt_builtin = latest
+        self._ai_summarization_prompt.setPlainText(
+            self._ai_summarization_prompt_builtin
+        )
+        self._ai_summarization_prompt.document().setModified(False)
+
     def _set_agent_model(self, name: str) -> None:
         """Select ``name``, adding it if the agent's list omits it."""
         name = (name or "").strip()
@@ -3408,6 +3465,14 @@ class SettingsDialog(QDialog):
             stored_prompt or self._ai_system_prompt_builtin
         )
         self._ai_system_prompt.document().setModified(False)
+        stored_summarization = str(s.ai_summarization_prompt or "").strip()
+        self._ai_summarization_prompt_builtin = (
+            _installed_summarization_prompt()
+        )
+        self._ai_summarization_prompt.setPlainText(
+            stored_summarization or self._ai_summarization_prompt_builtin
+        )
+        self._ai_summarization_prompt.document().setModified(False)
         self._ai_use_knowledge.setChecked(bool(s.ai_use_knowledge_base))
         self._ai_dataset_structure.setChecked(
             bool(s.ai_include_dataset_structure)
@@ -3583,6 +3648,16 @@ class SettingsDialog(QDialog):
         prompt_text = self._ai_system_prompt.toPlainText().strip()
         builtin_text = self._ai_system_prompt_builtin.strip()
         s.ai_system_prompt = "" if prompt_text == builtin_text else prompt_text
+        summarization_text = (
+            self._ai_summarization_prompt.toPlainText().strip()
+        )
+        summarization_builtin = (
+            self._ai_summarization_prompt_builtin.strip()
+        )
+        s.ai_summarization_prompt = (
+            "" if summarization_text == summarization_builtin
+            else summarization_text
+        )
         s.ai_use_knowledge_base = self._ai_use_knowledge.isChecked()
         s.ai_include_dataset_structure = (
             self._ai_dataset_structure.isChecked()

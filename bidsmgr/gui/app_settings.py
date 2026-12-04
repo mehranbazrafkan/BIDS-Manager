@@ -147,6 +147,7 @@ KEYS = {
     "ai_enable_thinking": "ai/enable_thinking",
     "ai_temperature":   "ai/temperature",    # answer variety
     "ai_system_prompt": "ai/system_prompt",  # "" = built-in prompt
+    "ai_summarization_prompt": "ai/summarization_prompt",  # "" = built-in
     "ai_use_knowledge_base": "ai/use_knowledge_base",
     "ai_include_dataset_structure": "ai/include_dataset_structure",
     "ai_include_file_content": "ai/include_file_content",
@@ -448,6 +449,9 @@ class AppSettings:
     # agent's built-in BIDS prompt, so updating that default stays
     # possible for anyone who has not deliberately written a replacement.
     ai_system_prompt: str = ""
+    # Custom evidence-summarization instructions for Stage A. Empty means
+    # the agent's built-in summarization prompt.
+    ai_summarization_prompt: str = ""
     # Whether the agent may consult its BIDS knowledge base. Off is a true
     # off switch: no knowledge file is read and no embedding model is loaded.
     ai_use_knowledge_base: bool = True
@@ -827,6 +831,10 @@ class AppSettings:
         out.ai_system_prompt = _as_str(
             s.value(KEYS["ai_system_prompt"]), out.ai_system_prompt,
         )
+        out.ai_summarization_prompt = _as_str(
+            s.value(KEYS["ai_summarization_prompt"]),
+            out.ai_summarization_prompt,
+        )
         out.ai_use_knowledge_base = _as_bool(
             s.value(KEYS["ai_use_knowledge_base"]),
             out.ai_use_knowledge_base,
@@ -976,6 +984,9 @@ class AppSettings:
         s.setValue(KEYS["ai_max_new_tokens"], int(self.ai_max_new_tokens))
         s.setValue(KEYS["ai_temperature"], float(self.ai_temperature))
         s.setValue(KEYS["ai_system_prompt"], self.ai_system_prompt)
+        s.setValue(
+            KEYS["ai_summarization_prompt"], self.ai_summarization_prompt
+        )
         # Scan rules as JSON blobs.
         s.setValue(KEYS["user_hints"], json.dumps(self.user_hints))
         s.setValue(KEYS["scan_exclusions"], json.dumps(self.scan_exclusions))

@@ -826,6 +826,7 @@ class TestPushingConfig:
         s.ai_enable_thinking = True
         s.ai_temperature = 0.4
         s.ai_system_prompt = "Custom instructions."
+        s.ai_summarization_prompt = "Custom summarization."
         s.ai_use_knowledge_base = False
         s.ai_include_dataset_structure = False
         s.ai_include_file_content = False
@@ -839,6 +840,7 @@ class TestPushingConfig:
             "enable_thinking": True,
             "temperature": 0.4,
             "system_prompt": "Custom instructions.",
+            "summarization_prompt": "Custom summarization.",
             "use_knowledge_base": False,
             "include_dataset_structure": False,
             "include_file_content": False,
@@ -866,6 +868,7 @@ class TestPushingConfig:
         s = AppSettings()
         s.ai_quantization = "4bit"
         s.ai_system_prompt = "Custom instructions."
+        s.ai_summarization_prompt = "Custom summarization."
         s.ai_use_knowledge_base = False
         s.ai_include_dataset_structure = False
         s.ai_include_file_content = False
@@ -873,6 +876,7 @@ class TestPushingConfig:
         assert server.config["quantization"] == "none"
         assert server.config["max_new_tokens"] == 250
         assert server.config["system_prompt"] == "Custom instructions."
+        assert server.config["summarization_prompt"] == "Custom summarization."
         assert server.config["use_knowledge_base"] is False
         assert server.config["include_dataset_structure"] is False
         assert server.config["include_file_content"] is False

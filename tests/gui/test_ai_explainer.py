@@ -1530,6 +1530,7 @@ class TestSettings:
         s.ai_enable_thinking = True
         s.ai_temperature = 0.35
         s.ai_system_prompt = "Custom instructions."
+        s.ai_summarization_prompt = "Custom summarization."
         s.ai_use_knowledge_base = False
         s.ai_include_dataset_structure = False
         s.ai_include_file_content = False
@@ -1546,6 +1547,10 @@ class TestSettings:
         assert dialog._ai_think.isChecked()
         assert dialog._ai_temperature.value() == pytest.approx(0.35)
         assert dialog._ai_system_prompt.toPlainText() == "Custom instructions."
+        assert (
+            dialog._ai_summarization_prompt.toPlainText()
+            == "Custom summarization."
+        )
         assert not dialog._ai_use_knowledge.isChecked()
         assert not dialog._ai_dataset_structure.isChecked()
         assert not dialog._ai_file_content.isChecked()
@@ -1640,6 +1645,49 @@ class TestSettings:
         dialog._reset_ai_system_prompt()
         assert dialog._ai_system_prompt.toPlainText() == "BUILT-IN PROMPT"
 
+    def test_the_latest_builtin_summarization_prompt_is_shown(
+        self, qtbot, monkeypatch,
+    ):
+        from bidsmgr.gui import settings_dialog
+
+        monkeypatch.setattr(
+            settings_dialog, "_installed_summarization_prompt",
+            lambda: "BUILT-IN SUMMARY",
+        )
+        dialog = settings_dialog.SettingsDialog(AppSettings())
+        qtbot.addWidget(dialog)
+
+        assert (
+            dialog._ai_summarization_prompt_builtin == "BUILT-IN SUMMARY"
+        )
+        assert (
+            dialog._ai_summarization_prompt.toPlainText()
+            == "BUILT-IN SUMMARY"
+        )
+
+        dialog._ai_summarization_prompt.setPlainText("Edited summary prompt.")
+        dialog._reset_ai_summarization_prompt()
+        assert (
+            dialog._ai_summarization_prompt.toPlainText()
+            == "BUILT-IN SUMMARY"
+        )
+
+    def test_an_untouched_builtin_summarization_prompt_is_not_stored(
+        self, qtbot, monkeypatch,
+    ):
+        from bidsmgr.gui import settings_dialog
+
+        monkeypatch.setattr(
+            settings_dialog, "_installed_summarization_prompt",
+            lambda: "BUILT-IN SUMMARY",
+        )
+        dialog = settings_dialog.SettingsDialog(AppSettings())
+        qtbot.addWidget(dialog)
+
+        dialog._on_save()
+
+        assert AppSettings.load().ai_summarization_prompt == ""
+
     def test_an_untouched_builtin_prompt_is_not_stored_as_an_override(
         self, qtbot, monkeypatch,
     ):
@@ -1672,6 +1720,26 @@ class TestSettings:
 
         assert settings_dialog._installed_system_prompt() == "Read from disk."
 
+    def test_both_builtin_prompts_are_read_from_the_installed_agent(
+        self, tmp_path, monkeypatch,
+    ):
+        from bidsmgr.gui import settings_dialog
+
+        (tmp_path / "system_prompt.py").write_text(
+            'BIDS_SYSTEM_PROMPT = """\\nAnswer prompt.\\n"""\n'
+            'BIDS_SUMMARIZATION_PROMPT = """\\nSummary prompt.\\n"""\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            settings_dialog.agent_installer, "install_dir", lambda: tmp_path,
+        )
+
+        assert settings_dialog._installed_system_prompt() == "Answer prompt."
+        assert (
+            settings_dialog._installed_summarization_prompt()
+            == "Summary prompt."
+        )
+
     def test_saving_writes_the_model_knobs_back(self, qtbot):
         from bidsmgr.gui.settings_dialog import SettingsDialog
 
@@ -1686,6 +1754,9 @@ class TestSettings:
         dialog._ai_think.setChecked(True)
         dialog._ai_temperature.setValue(1.25)
         dialog._ai_system_prompt.setPlainText("Custom instructions.")
+        dialog._ai_summarization_prompt.setPlainText(
+            "Custom summarization."
+        )
         dialog._ai_use_knowledge.setChecked(False)
         dialog._ai_dataset_structure.setChecked(False)
         dialog._ai_file_content.setChecked(False)
@@ -1702,6 +1773,7 @@ class TestSettings:
         assert after.ai_enable_thinking is True
         assert after.ai_temperature == pytest.approx(1.25)
         assert after.ai_system_prompt == "Custom instructions."
+        assert after.ai_summarization_prompt == "Custom summarization."
         assert after.ai_use_knowledge_base is False
         assert after.ai_include_dataset_structure is False
         assert after.ai_include_file_content is False
