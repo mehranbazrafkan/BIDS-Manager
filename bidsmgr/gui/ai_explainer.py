@@ -1227,6 +1227,9 @@ def llm_config_payload(settings: Any) -> dict:
         "system_prompt": str(
             getattr(settings, "ai_system_prompt", "") or ""
         ).strip(),
+        "use_knowledge_base": bool(
+            getattr(settings, "ai_use_knowledge_base", True)
+        ),
         "include_dataset_structure": bool(
             getattr(settings, "ai_include_dataset_structure", True)
         ),

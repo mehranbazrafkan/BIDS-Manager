@@ -1530,6 +1530,7 @@ class TestSettings:
         s.ai_enable_thinking = True
         s.ai_temperature = 0.35
         s.ai_system_prompt = "Custom instructions."
+        s.ai_use_knowledge_base = False
         s.ai_include_dataset_structure = False
         s.ai_include_file_content = False
         dialog = SettingsDialog(s)
@@ -1545,6 +1546,7 @@ class TestSettings:
         assert dialog._ai_think.isChecked()
         assert dialog._ai_temperature.value() == pytest.approx(0.35)
         assert dialog._ai_system_prompt.toPlainText() == "Custom instructions."
+        assert not dialog._ai_use_knowledge.isChecked()
         assert not dialog._ai_dataset_structure.isChecked()
         assert not dialog._ai_file_content.isChecked()
         # There is deliberately no URL field: the process that starts the
@@ -1684,6 +1686,7 @@ class TestSettings:
         dialog._ai_think.setChecked(True)
         dialog._ai_temperature.setValue(1.25)
         dialog._ai_system_prompt.setPlainText("Custom instructions.")
+        dialog._ai_use_knowledge.setChecked(False)
         dialog._ai_dataset_structure.setChecked(False)
         dialog._ai_file_content.setChecked(False)
 
@@ -1699,6 +1702,7 @@ class TestSettings:
         assert after.ai_enable_thinking is True
         assert after.ai_temperature == pytest.approx(1.25)
         assert after.ai_system_prompt == "Custom instructions."
+        assert after.ai_use_knowledge_base is False
         assert after.ai_include_dataset_structure is False
         assert after.ai_include_file_content is False
 

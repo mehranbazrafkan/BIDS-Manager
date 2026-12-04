@@ -147,6 +147,7 @@ KEYS = {
     "ai_enable_thinking": "ai/enable_thinking",
     "ai_temperature":   "ai/temperature",    # answer variety
     "ai_system_prompt": "ai/system_prompt",  # "" = built-in prompt
+    "ai_use_knowledge_base": "ai/use_knowledge_base",
     "ai_include_dataset_structure": "ai/include_dataset_structure",
     "ai_include_file_content": "ai/include_file_content",
 }
@@ -447,6 +448,9 @@ class AppSettings:
     # agent's built-in BIDS prompt, so updating that default stays
     # possible for anyone who has not deliberately written a replacement.
     ai_system_prompt: str = ""
+    # Whether the agent may consult its BIDS knowledge base. Off is a true
+    # off switch: no knowledge file is read and no embedding model is loaded.
+    ai_use_knowledge_base: bool = True
     # Whether the condensed project tree travels with a finding. It helps
     # path/folder questions but costs prompt tokens, so it is a switch.
     ai_include_dataset_structure: bool = True
@@ -823,6 +827,10 @@ class AppSettings:
         out.ai_system_prompt = _as_str(
             s.value(KEYS["ai_system_prompt"]), out.ai_system_prompt,
         )
+        out.ai_use_knowledge_base = _as_bool(
+            s.value(KEYS["ai_use_knowledge_base"]),
+            out.ai_use_knowledge_base,
+        )
         out.ai_include_dataset_structure = _as_bool(
             s.value(KEYS["ai_include_dataset_structure"]),
             out.ai_include_dataset_structure,
@@ -916,6 +924,7 @@ class AppSettings:
             ("ask_for_star",             self.ask_for_star),
             ("ai_enabled",               self.ai_enabled),
             ("ai_enable_thinking",       self.ai_enable_thinking),
+            ("ai_use_knowledge_base",    self.ai_use_knowledge_base),
             ("ai_include_dataset_structure",
              self.ai_include_dataset_structure),
             ("ai_include_file_content",

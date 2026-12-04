@@ -2024,6 +2024,21 @@ class SettingsDialog(QDialog):
         prompt_row.addLayout(prompt_actions)
         form.addRow("System prompt:", prompt_row)
 
+        self._ai_use_knowledge = QCheckBox(
+            "Use the BIDS knowledge base when explaining findings"
+        )
+        self._ai_use_knowledge.setToolTip(
+            "Lets the agent look up relevant BIDS documentation for the "
+            "finding before it answers: rule definitions, field meanings and "
+            "context from the bundled knowledge base.\n\n"
+            "Uncheck it to answer only from the finding, the optional "
+            "dataset structure and the optional file content. With it off, "
+            "the agent does not open the knowledge-base file and does not "
+            "load the embedding model, so answers are faster and need less "
+            "memory but are less grounded."
+        )
+        form.addRow("", self._ai_use_knowledge)
+
         self._ai_dataset_structure = QCheckBox(
             "Send the dataset structure (condensed tree) to the agent"
         )
@@ -3393,6 +3408,7 @@ class SettingsDialog(QDialog):
             stored_prompt or self._ai_system_prompt_builtin
         )
         self._ai_system_prompt.document().setModified(False)
+        self._ai_use_knowledge.setChecked(bool(s.ai_use_knowledge_base))
         self._ai_dataset_structure.setChecked(
             bool(s.ai_include_dataset_structure)
         )
@@ -3567,6 +3583,7 @@ class SettingsDialog(QDialog):
         prompt_text = self._ai_system_prompt.toPlainText().strip()
         builtin_text = self._ai_system_prompt_builtin.strip()
         s.ai_system_prompt = "" if prompt_text == builtin_text else prompt_text
+        s.ai_use_knowledge_base = self._ai_use_knowledge.isChecked()
         s.ai_include_dataset_structure = (
             self._ai_dataset_structure.isChecked()
         )
